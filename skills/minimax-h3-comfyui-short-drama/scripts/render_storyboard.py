@@ -59,7 +59,7 @@ def main():
         fr = frames_for(seg.duration)
         def shown(obj, attached=True):                  # what is bound, and whether a picture really goes with it
             return obj.name + ("" if (obj.reference_images and attached) else "（无图，只有文字）")
-        refs = [shown(ep.char(c)) for c in seg.character_ids] + \
+        refs = [shown(ep.char(c, seg)) for c in seg.character_ids] + \
                [shown(ep.scene(seg.scene_id), getattr(seg, "use_scene_reference", True))] + \
                [shown(next(p for p in ep.props if p.id == pid)) for pid in seg.prop_ids]
         chars = sum(spoken_chars(d.text) for sh in seg.shots for d in sh.dialogue)

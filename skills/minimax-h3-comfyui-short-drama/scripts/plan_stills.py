@@ -103,6 +103,20 @@ def view_prompt(look: str, style: str, view: str) -> str:
             f"true-to-life colors. Clean frame containing only the depicted subject.")
 
 
+def variant_prompt(look: dict, kind: str) -> str:
+    """Another look of the same person (assets/image-prompts.md section 7): an edit of the frozen picture, so the face
+    is the one already chosen. `outfit` fills the template's "Change only the clothing to ..."; `edit` is a sentence
+    of one's own in its place (an age, a hairstyle)."""
+    change = str(look.get("edit") or "").strip()
+    if not change:
+        change = f"Change only the clothing to {str(look.get('outfit') or '').strip().rstrip('. ')}."
+    elif change[-1] not in ".!?":
+        change += "."
+    keep = "same face, skin, hairstyle, body proportions and height" if not look.get("edit") else "same face, skin and body proportions"
+    return (f"Keep exactly the same person as Picture 1: {keep}. {change} Same view, same pose, same pure white background, "
+            f"same lighting." + (" Head and shoulders only, the face filling the frame." if kind == "face" else ""))
+
+
 def master_prompt(desc: str, style: str, ratio: str) -> str:
     place = desc.rstrip(". ")
     if is_anime(style):
@@ -352,6 +366,33 @@ class Plan:
                          self.prompt_file(f"{cid}_{v}", view_prompt(look, self.style, v), f"{look}|{self.style}|{v}"), 3, cand, v, images=[paths[src]],
                          size=(1024, 1024) if v == "face" else (1024, 1536), needs=[paths[src]])
             c["_back"] = paths.get("back")
+            # other looks of the same person (a costume, an age): each picture is an EDIT of the frozen one of its kind -
+            # never a new bust from text, which would be a new face. Pictures a look shares with the entry (the frozen
+            # face) are the entry's own and are not planned a second time
+            c["_looks"] = {}
+            for vname, look_v in (c.get("variants") or {}).items() if isinstance(c.get("variants"), dict) else []:
+                if not isinstance(look_v, dict):
+                    continue
+                own = [r for r in look_v.get("reference_images") or [] if r not in refs]
+                c["_looks"][vname] = {"_face": pick(own, "face") or paths["face"], "sheet_phrase": (look_v.get("sheet_phrase") or "").strip(),
+                                      "_full": pick(own, "full") or next((r for r in own if "face" not in Path(r).stem.lower()), None)}
+                c["_front"] |= set(own)
+                if not own:
+                    self.notes.append(f"character {cid}, look {vname}: reference_images names no picture of its own - list the frozen "
+                                      f"face first and this look's full-body picture after it (e.g. {(base / f'{cid}_{vname}_full.png').as_posix()})")
+                    continue
+                if not (str(look_v.get("outfit") or "").strip() or str(look_v.get("edit") or "").strip()):
+                    self.notes.append(f"character {cid}, look {vname}: no `outfit` (what she wears instead, as it goes after \"Change only "
+                                      f"the clothing to\") and no `edit` sentence - its picture(s) {', '.join(own)} cannot be planned")
+                    continue
+                for dest in own:
+                    kind = "face" if "face" in Path(dest).stem.lower() else "full"
+                    src = paths[kind]
+                    self.add("B3", f"{cid}, look {vname}: {kind} (an edit of the frozen {kind} picture - the same person)", dest,
+                             "qwen_edit2511_1ref.api.json",
+                             self.prompt_file(f"{cid}_{vname}_{kind}", variant_prompt(look_v, kind),
+                                              f"{look_v.get('outfit')}|{look_v.get('edit')}|{kind}"),
+                             3, cand, f"{vname}_{kind}", images=[src], size=(1024, 1024) if kind == "face" else (1024, 1536), needs=[src])
 
     def scenes(self):
         for s in self.raw.get("scenes", []):
@@ -383,15 +424,31 @@ class Plan:
     def frame_inputs(self, text: str, seg: dict, shot: dict, carried: str | None) -> tuple[list, list]:
         """Which file each "Picture N" of a frame prompt is, read from its own sentences."""
         chars = {c["id"]: c for c in self.raw.get("characters", [])}
-        props = {p["id"]: p for p in self.raw.get("props", [])}
-        scene = next((s for s in self.raw.get("scenes", []) if s["id"] == seg.get("scene_id")), None)
         got: dict[int, str] = {}
         problems: list[str] = []
+        outfits: dict[str, tuple[str, str]] = {}                  # who wears another look here -> (its name, its full-body picture)
+        for cid, vname in (seg.get("wardrobe") or {}).items() if isinstance(seg.get("wardrobe"), dict) else []:
+            worn = (chars.get(cid) or {}).get("_looks", {}).get(vname)       # the person as dressed in this segment
+            if worn is None:
+                continue
+            if worn.get("_full"):
+                outfits[cid] = (vname, worn["_full"])
+            if worn["sheet_phrase"]:
+                chars[cid] = {**chars[cid], "sheet_phrase": worn["sheet_phrase"], "_face": worn["_face"]}
+            else:
+                chars[cid] = {**chars[cid], "_face": worn["_face"]}
+                if norm(chars[cid].get("sheet_phrase", "")) and norm(chars[cid]["sheet_phrase"]) in norm(text):
+                    problems.append(f"{cid} wears the look `{vname}` in this segment, and the frame prompt quotes the character's own "
+                                    f"sheet_phrase - the other outfit. Give the variant a sheet_phrase (the same person in this "
+                                    f"garment) and quote that in the frame prompt")
+        props = {p["id"]: p for p in self.raw.get("props", [])}
+        scene = next((s for s in self.raw.get("scenes", []) if s["id"] == seg.get("scene_id")), None)
         m = re.search(r"Keep everything in Picture (\d)", text)
         if m:
             got[int(m.group(1))] = carried or "<the picture chosen in the step before>"
         on_screen = [c for c in (shot.get("on_screen_characters") or seg.get("character_ids") or []) if c in chars]
         used: set[str] = set()
+        said: list[tuple[int, str]] = []                          # (where in the text, who) - an outfit sentence belongs to the person before it
         for m in re.finditer(r"same (?:person|character) as Picture (\d)(?:[^().]*\(([^)]*)\))?", text):
             n, look = int(m.group(1)), norm(m.group(2) or "")
             hit = next((cid for cid, c in chars.items() if look and norm(c.get("sheet_phrase", "")) and
@@ -408,6 +465,7 @@ class Plan:
                 problems.append(f"Picture {n}: cannot tell which character it is - set image{n} by hand")
                 continue
             used.add(hit)
+            said.append((m.start(), hit))
             # the person the shot looks past: a face picture gets painted onto the back of the head, so the back view goes in
             # when there is one (in the storyboard's reference_images, or planned with --back)
             turned = set(re.findall(r"shoulder of \{([A-Za-z0-9_-]+)\}", shot.get("framing", "") or ""))
@@ -415,6 +473,26 @@ class Plan:
                 got[n] = chars[hit]["_back"]
             else:
                 got[n] = chars[hit].get("_face") or f"<{hit} face>"
+        # another look of a person (a costume): its full-body picture is what shows the garment - the frozen face shows the
+        # other collar, and a garment drawn from the words alone comes out differently in every frame
+        dressed: set[str] = set()
+        for m in re.finditer(r"(?:outfit|clothes|clothing|costume|garment|dress) (?:that is |as )?(?:shown|worn|seen) in Picture (\d)", text):
+            n = int(m.group(1))
+            who = next((cid for pos, cid in reversed(said) if pos < m.start() and cid in outfits), None) \
+                or next((cid for cid in on_screen if cid in outfits and cid not in dressed), None)
+            if who is None:
+                problems.append(f"Picture {n}: the prompt points at an outfit picture, but nobody in this frame wears another look "
+                                f"with a full-body picture of its own in this segment (the segment's `wardrobe`, the character's "
+                                f"`variants`) - set image{n} by hand")
+                continue
+            dressed.add(who)
+            got.setdefault(n, outfits[who][1])
+        for cid in on_screen:
+            if cid in outfits and cid in used and cid not in dressed:
+                problems.append(f"{cid} wears the look `{outfits[cid][0]}` in this segment and the prompt gives the edit model no "
+                                f"picture of that outfit: the garment is then drawn from the words and differs from frame to "
+                                f"frame. Add it - \"..., wearing the outfit shown in Picture N: same cut, color and fabric\" "
+                                f"(assets/image-prompts.md section 6); it takes {Path(outfits[cid][1]).name}")
         for m in re.finditer(r"(?:exact item|exact object|same object|item) shown in Picture (\d)", text):
             n = int(m.group(1))
             if n in got:
@@ -536,6 +614,8 @@ def render(plan: Plan, episode: str) -> tuple[str, int, int]:
     titles = {"A": f"A. {plan.t2i['label']} (text to picture): busts, scene masters, props",
               "B1": "B. Qwen-Image-Edit-2511: views made from the chosen bust",
               "B2": "B. Qwen-Image-Edit-2511: views made from the chosen full-body picture",
+              "B3": "B. Qwen-Image-Edit-2511: other looks of a character (a costume, an age) - edits of the frozen pictures, "
+                    "after those are chosen",
               "C": "C. Qwen-Image-Edit-2511: first frames and keyframes (after the faces, props and scene crops exist)"}
     todo = sum(i["n"] for i in plan.items if not i["have"])
     done = sum(1 for i in plan.items if i["have"])
@@ -550,7 +630,7 @@ def render(plan: Plan, episode: str) -> tuple[str, int, int]:
                   f"{sid}'s `first_frame_prompt` (and its first shot) to the observed ending and run plan_stills.py again - the picture "
                   f"is then listed to make again. If it still fits: `plan_stills.py {episode} --fits {c['picture']}`.", ""]
     crops = plan.crops()
-    for phase in ("A", "B1", "B2", "C"):
+    for phase in ("A", "B1", "B2", "B3", "C"):
         part = [i for i in plan.items if i["phase"] == phase]
         if not part:
             continue
@@ -673,7 +753,8 @@ def main():
     if plan.remembered:
         print(f"  as chosen in an earlier run (kept in {plan.record_file}): {', '.join(plan.remembered)} - give the option again to change "
               f"it, --forget to drop them all")
-    for phase, label in (("A", plan.t2i["label"]), ("B1", "Edit-2511, from the bust"), ("B2", "Edit-2511, from the full body"), ("C", "Edit-2511, frames")):
+    for phase, label in (("A", plan.t2i["label"]), ("B1", "Edit-2511, from the bust"), ("B2", "Edit-2511, from the full body"),
+                         ("B3", "Edit-2511, other looks of a character"), ("C", "Edit-2511, frames")):
         part = [i for i in plan.items if i["phase"] == phase and not i["have"]]
         if part:
             print(f"  {label}: {len(part)} picture(s), {sum(i['n'] for i in part)} candidates")

@@ -58,6 +58,43 @@
       "type": "string",
       "description": "How prompts call this person: \"the grey-haired doctor in the white coat\". Default: \"the\" + the head of identity_phrase (\"the man in his fifties\"). People are never called by name in a prompt."
      },
+     "variants": {
+      "type": "object",
+      "description": "Other looks of the SAME person - a costume, an age - keyed by a name of your choice (\"gown\"). A segment puts one on with its `wardrobe`. The face is the entry's own: each look's picture is made by editing the frozen full-body picture (plan_stills.py plans it), never from text.",
+      "additionalProperties": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "identity_phrase": {
+         "type": "string",
+         "description": "The same person in this look, written like the entry's identity_phrase: \"a woman in her early thirties with short black hair, a floor-length dark green evening gown, and a thin silver watch\"."
+        },
+        "short_phrase": {
+         "type": "string",
+         "description": "How prompts call the person in this look: \"the woman in the dark green evening gown\"."
+        },
+        "reference_images": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "description": "The frozen face picture of the entry first, then this look's full-body picture (e.g. assets/lin_lan_gown_full.png)."
+        },
+        "outfit": {
+         "type": "string",
+         "description": "What is worn instead, as it goes after \"Change only the clothing to\": \"a floor-length dark green silk evening gown with bare shoulders\". plan_stills.py writes the edit prompt from it."
+        },
+        "edit": {
+         "type": "string",
+         "description": "A sentence of your own for that edit, in place of the clothing sentence (an age, a hairstyle): \"Make her about twenty years older: grey hair, deeper lines around the eyes.\""
+        },
+        "sheet_phrase": {
+         "type": "string",
+         "description": "The long look of the person in this garment, for the frame prompts of the segments that wear it (the entry's sheet_phrase with the garment changed)."
+        }
+       }
+      }
+     },
      "pronoun": {
       "type": "string",
       "enum": [
@@ -442,6 +479,13 @@
        "maximum": 3
       },
       "description": "Per-segment picture budget: {character_id: how many of that character's reference pictures to attach in this segment}. Default: all (at most 3). 1 = the first picture only (the face); 0 = none - the person is then written in words. Use it when a segment would carry more than 6 references."
+     },
+     "wardrobe": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "{character_id: name of one of that character's `variants`}: the look worn in THIS segment - its phrases and reference pictures replace the entry's own in the prompt. One look per person per segment (no change of clothes inside a segment); a person not named wears the entry's own look."
      }
     }
    }

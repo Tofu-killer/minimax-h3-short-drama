@@ -128,6 +128,10 @@ def keep_locked_lines(new: dict, before: dict | None) -> str:
     return ""
 
 
+DELIVERY = {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080), "4:3": (1440, 1080), "3:4": (1080, 1440),
+            "21:9": (2520, 1080)}
+
+
 def keep_hand_edits(new: dict, before: dict | None, picked: bool, rule) -> list[str]:
     """An entry is built again (--pick, --overwrite). Returns what to tell about the hand edits of the earlier entry.
 
@@ -160,6 +164,24 @@ def keep_hand_edits(new: dict, before: dict | None, picked: bool, rule) -> list[
     if before.get("match") is False:
         new["match"] = False
         said.append('"match": false of the earlier entry stays (this segment is not evened out with its neighbours)')
+    for key in ("focus_x", "focus_y"):                        # which part of the picture a crop keeps: set by hand
+        if before.get(key) is not None:
+            new[key] = before[key]
+            said.append(f'"{key}": {before[key]} of the earlier entry stays')
+    # a line spoken again by the user ("audio" on the line): the recording belongs to the words, not to the clip
+    dubbed = [ln for ln in before.get("lines") or [] if ln.get("audio")]
+    for old_ln in dubbed:
+        now_ln = next((ln for ln in new.get("lines") or []
+                       if ln.get("speaker") == old_ln.get("speaker") and ln.get("text") == old_ln.get("text")), None)
+        if now_ln is None:
+            said.append(f'the recording {old_ln["audio"]} of the earlier entry is NOT carried over: its line ("{str(old_ln.get("text"))[:12]}") '
+                        f"is no longer in the storyboard as it was")
+            continue
+        now_ln["audio"] = old_ln["audio"]
+        if old_ln.get("audio_shift"):
+            now_ln["audio_shift"] = old_ln["audio_shift"]
+        said.append(f'the recording of the line "{str(old_ln.get("text"))[:12]}" stays ({old_ln["audio"]}) - it is laid where the '
+                    f"line is spoken in the clip, so time the lines of this entry again (retime_subtitles.py) before mixing")
     was = {k: before.get(k) for k in ("in_frame", "out_frame", "l_cut")}
     now = {k: new.get(k) for k in was}
     if None in (was["in_frame"], was["out_frame"]):
@@ -201,8 +223,11 @@ def main():
                     help="a rough cut before the second pass: every segment uses the take the storyboard records as accepted "
                          "(the draft itself) instead of a clip from --selects. Give it its own file: --out edit/<episode>_rough.edl.json")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fps", type=float, default=24.0)
-    ap.add_argument("--size", default="1920x1080", help="delivery size WxH")
+    ap.add_argument("--fps", type=float, help="default: what the edit list at --out already has, else 24")
+    ap.add_argument("--size", help="delivery size WxH. Default: the size the edit list at --out already has; for a new edit list "
+                                   "the storyboard's `ratio` at 1080 lines (16:9 -> 1920x1080, 9:16 -> 1080x1920, 1:1 -> 1080x1080, "
+                                   "4:3 -> 1440x1080, 3:4 -> 1080x1440, 21:9 -> 2520x1080). A second version of a finished film in "
+                                   "another shape is a second edit list: --out edit/<episode>_9x16.edl.json --size 1080x1920")
     ap.add_argument("--lead-trim-frames", type=int, default=2)
     ap.add_argument("--freeze-tail", type=float, default=1.0, help="seconds of declared end freeze to cut")
     ap.add_argument("--freeze-tail-all", action="store_true", help="cut the freeze tail on every segment, not only end_hold ones")
@@ -215,16 +240,45 @@ def main():
     ep_path = Path(a.episode)
     ep = json.loads(ep_path.read_text(encoding="utf-8"))
     names = {c["id"]: c.get("name", c["id"]) for c in ep.get("characters", [])}
-    w, h = (int(x) for x in a.size.lower().split("x"))
     out_path = Path(a.out)
-    # the earlier edit list: its entries are kept unless --overwrite / --pick rebuilds them; its name, ambience, music,
-    # loudness and subtitle record are the project's settings and stay in either case
+    # the earlier edit list: its entries are kept unless --overwrite / --pick rebuilds them; its name, size, frame rate,
+    # ambience, music, loudness and subtitle record are the project's settings and stay in either case
     prev = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
+    had = (int(prev["width"]), int(prev["height"])) if prev.get("width") and prev.get("height") else None
+    # a second edit list of the same episode (edit/ep01_9x16.edl.json, edit/ep01_rough.edl.json) is another film: its own
+    # name, so that its editor draft and its files do not land on those of the first
+    own_name = out_path.name[:-len(".edl.json")] if out_path.name.endswith(".edl.json") else out_path.stem
+    second = own_name != ep_path.stem and own_name.startswith(ep_path.stem)
+    if a.size:
+        try:
+            w, h = (int(x) for x in a.size.lower().split("x"))
+        except ValueError:
+            sys.exit(f"--size takes WIDTHxHEIGHT in pixels, e.g. 1920x1080 or 1080x1920 - got {a.size}")
+        if had and had != (w, h):
+            print(f"note: the delivery size of {out_path} changes from {had[0]}x{had[1]} to {w}x{h}. Subtitles are laid out for a "
+                  f"frame size: run retime_subtitles.py on this edit list again before mixing."
+                  + ("" if second else f" (To keep the {had[0]}x{had[1]} film and make this one beside it, give the new one its own "
+                                       f"file: copy this edit list to {out_path.parent / (ep_path.stem + f'_{w}x{h}.edl.json')} and "
+                                       f"run this command on the copy)"))
+    elif had:
+        w, h = had
+    else:
+        w, h = DELIVERY.get(str(ep.get("ratio") or ""), (1920, 1080))
+        if (w, h) != (1920, 1080):
+            print(f"delivery size {w}x{h} (the storyboard's ratio is {ep.get('ratio')}; --size sets another)")
+    a.fps = a.fps or float(prev.get("fps") or 24.0)
     before = {s["id"]: s for s in prev.get("segments", [])}
     old = {} if a.overwrite else before
 
     if not a.selects and not a.accepted:
-        sys.exit("give --selects <folder with one chosen clip per segment>, or --accepted for a rough cut from the accepted takes")
+        # an edit list that already has every segment (or gets the rest named with --pick) needs no folder to look in:
+        # its entries are kept and checked again, only the settings given on this command line change
+        named = {item.partition("=")[0].strip() for item in a.pick}
+        open_ = [seg["id"] for seg in ep["segments"] if seg["id"] not in before and seg["id"] not in named]
+        if open_:
+            sys.exit("give --selects <folder with one chosen clip per segment>, or --accepted for a rough cut from the accepted takes"
+                     + (f" - {out_path} has no entry yet for {', '.join(open_[:6])}{' ...' if len(open_) > 6 else ''}"
+                        f" (--pick <segment>=<clip> names a clip directly)" if before or named else ""))
     selects = Path(a.selects) if a.selects else Path("(no --selects folder)")
     picks = {}
     for item in a.pick:
@@ -362,7 +416,14 @@ def main():
         if not in_selects(clip) or len(candidates(selects, sid)) > 1:
             also_there(seg, clip)
 
-    edl = {"name": prev.get("name") or ep_path.stem, "title": ep.get("title", ""), "fps": a.fps, "width": w, "height": h,
+    name = prev.get("name") or (own_name if second else ep_path.stem)
+    if second and name == ep_path.stem:
+        # a copy of the episode's first edit list, still carrying that list's name
+        name = own_name
+        print(f"note: this edit list is named {own_name} from now on (it carried the name of {ep_path.stem}'s first edit list, "
+              f"which it was copied from): its editor draft gets that name and does not land on the other one")
+    edl = {"name": name,
+           "title": ep.get("title", ""), "fps": a.fps, "width": w, "height": h,
            "episode": str(ep_path),                          # mix_episode.py compares the clips with it again, at mix time
            "segments": segments,
            "ambience": prev.get("ambience", {}),

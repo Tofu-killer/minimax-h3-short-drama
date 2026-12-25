@@ -109,6 +109,14 @@ Keep exactly the same character as Picture 1: same face, hairstyle, outfit, line
 The object in {his/her} {left/right} hand is the exact item shown in Picture {P}: same shape, color and markings, no other item is substituted.
 ```
 
+**这个人在这一段穿的是另一身**（分镜里这一段写了 `wardrobe`，`../references/storyboard-and-assets.md` §3）——脸照旧用冻结的头肩图，衣服指向变体的全身图（`{V}` 是它的编号），把模板里这个人的那一句换成：
+
+```text
+Keep exactly the same person as Picture 1: same face and hairstyle ({LOOK of this variant, verbatim}), wearing the outfit shown in Picture {V}: same cut, color and fabric.
+```
+
+括号里抄变体的 `sheet_phrase`（不是角色原来那句）。脸 + 衣服 + 场景裁切占满 3 个输入位；这个人和另一个人同框时照下面那条分两步。不给衣服这张图，衣服就是照文字画的，每一段的首帧各画各的。（这条是按「参考图里有什么就出什么」定的，没有在真模型上比过。）
+
 **两个人 + 道具同框**（3 个输入位不够，分两步）：先用上面的模板出「两人 + 场景」；再用 `qwen_edit2511_2ref`，`image1` = 刚出的那张、`image2` = 道具图：
 
 ```text
@@ -125,7 +133,7 @@ text, watermark, caption, collage, split panels, extra person, extra fingers, wa
 
 ## 7. 换装 / 年龄子资产（编辑已冻结的单视图）
 
-_Qwen-Image-Edit-2511，Picture 1 = 已冻结的正面全身；侧 / 背再用 §2 从变体全身派生，每套变体也是一组单人单视图_
+_Qwen-Image-Edit-2511，Picture 1 = 已冻结的正面全身；侧 / 背再用 §2 从变体全身派生，每套变体也是一组单人单视图。分镜里在角色的 `variants` 下登记了变体（`outfit` = 下面的 `{NEW OUTFIT}`）之后，`plan_stills.py` 会照这一句写提示词、排命令_
 
 **两种风格共用**
 

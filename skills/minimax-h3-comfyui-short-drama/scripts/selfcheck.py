@@ -22,6 +22,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -78,15 +79,19 @@ def script(name: str, args: list[str], cwd: Path, ok_codes=(0,)) -> tuple[bool, 
 
 def stand_in_comfyui(video: bytes):
     """A stand-in for ComfyUI's HTTP interface: just enough of it to take a job and hand a file back, and - like the
-    releases to come - it answers under /api only. -> (server, state); state["seen"] lists every request made."""
+    releases to come - it answers under /api only. -> (server, state); state["seen"] lists every request made.
+    Every job's file has a name and content of its own, as on a real server (the counter in the name goes up, and the
+    same picture gets a few bytes that differ): two takes are never the same file."""
     import http.server
     import re
+    import struct
     import threading
     import time
     import urllib.parse
     import uuid
 
-    state: dict = {"seen": [], "uploads": set(), "jobs": {}, "freed": 0}
+    # "fail": the jobs (counted from 1 as they are queued) that end in an error; "hang": no job finishes any more
+    state: dict = {"seen": [], "uploads": set(), "jobs": {}, "freed": 0, "fail": set(), "hang": False}
     # SaveVideo as ComfyUI 0.37.2 reports it: a choice brings further inputs with it (format -> codec -> encoding -> crf)
     nothing = {"key": "auto", "inputs": {"required": {}}}
 
@@ -158,21 +163,30 @@ def stand_in_comfyui(video: bytes):
                 if not job:
                     return self.answer(200, {})
                 job["asked"] += 1
-                if job["asked"] < 3:                # still running the first two times it is asked about
+                if state["hang"] or job["asked"] < 3:               # still running the first two times it is asked about
                     return self.answer(200, {})
+                if list(state["jobs"]).index(pid) + 1 in state["fail"]:
+                    job["asked"] = 99
+                    return self.answer(200, {pid: {"outputs": {}, "status": {"status_str": "error", "completed": False, "messages": [
+                        ["execution_start", {"prompt_id": pid, "timestamp": job["start"]}],
+                        ["execution_error", {"prompt_id": pid, "node_id": "0", "node_type": "SamplerCustomAdvanced",
+                                             "exception_type": "torch.OutOfMemoryError", "exception_message": "Allocation on device"}]]}}})
                 save = next((k for k, v in job["prompt"].items() if v.get("class_type") == "SaveVideo"), "5")
+                made = f"selftest_{list(state['jobs']).index(pid) + 1:05d}_.mp4"
                 return self.answer(200, {pid: {
-                    "outputs": {save: {"images": [{"filename": "selftest_00001_.mp4", "subfolder": "video", "type": "output"}], "animated": [True]}},
+                    "outputs": {save: {"images": [{"filename": made, "subfolder": "video", "type": "output"}], "animated": [True]}},
                     "status": {"status_str": "success", "completed": True, "messages": [
                         ["execution_start", {"prompt_id": pid, "timestamp": job["start"]}],
                         ["execution_success", {"prompt_id": pid, "timestamp": job["start"] + 2500}]]}}})
             if method == "GET" and path == "/queue":
-                running = [[n, pid, {}, {}, []] for n, (pid, job) in enumerate(state["jobs"].items()) if job["asked"] < 3]
+                running = [[n, pid, {}, {}, []] for n, (pid, job) in enumerate(state["jobs"].items())
+                           if job["asked"] < 3 or (state["hang"] and job["asked"] < 99)]
                 return self.answer(200, {"queue_running": running, "queue_pending": []})
             if method == "GET" and path == "/view":
                 name, kind = (query.get("filename") or [""])[0], (query.get("type") or [""])[0]
-                if kind == "output" and name == "selftest_00001_.mp4":
-                    return self.answer(200, video, "video/mp4")
+                made = re.fullmatch(r"selftest_(\d{5})_\.mp4", name)
+                if kind == "output" and made:        # the picture, and a `free` box that players skip: this job's own bytes
+                    return self.answer(200, video + struct.pack(">I4s", 16, b"free") + made[1].encode().ljust(8, b"."), "video/mp4")
                 if kind == "input" and name in state["uploads"]:
                     return self.answer(200, b"picture", "image/png")
                 return self.answer(404, {})
@@ -190,6 +204,518 @@ def stand_in_comfyui(video: bytes):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, state
+
+
+# ---- a finished episode in a project folder of its own, and what gets asked for once it is finished ------------------
+def small_project(root: Path, src: Path, url: str) -> list[str]:
+    """Two segments of one scene taken through every step in the order a user runs them: storyboard, prompts, drafts
+    (through the stand-in server), acceptance, edit list, subtitles, film. Each case below starts from a copy of it.
+    -> what went wrong on the way ([] = the episode is there)."""
+    py, notes = sys.executable, []
+    flow = HERE.parent / "assets" / "workflows" / "h3_ref2va_sage.api.json"
+    for d in ("episodes", "units"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src / "bible", root / "bible")
+
+    def shot(framing: str, action: str, text: str | None = None) -> dict:
+        d = {"index": 1, "start": 0, "framing": framing, "camera": "The camera holds a static shot", "action": action,
+             "on_screen_characters": ["hero"]}
+        if text:
+            d["dialogue"] = [{"speaker": "hero", "language": "Chinese", "text": text}]
+        return d
+    ep = {"title": "small", "ratio": "16:9", "style": "Live-action, cinematic",
+          "characters": [{"id": "hero", "name": "Hero", "identity_phrase": "a tall man in a grey coat",
+                          "short_phrase": "the man in the grey coat", "reference_images": ["bible/face.png"]}],
+          "scenes": [{"id": "room", "name": "the test room", "description": "A plain room with one window",
+                      "reference_images": ["bible/room.png"]}],
+          "segments": [
+              {"id": "s01", "duration": 4, "scene_id": "room", "character_ids": ["hero"],
+               "soundscape": "A steady electrical hum fills the room.",
+               "continuity": "Opening segment: establish the room and the grey coat.",
+               "end_state": "Hero stands at the window with his back to the door, hands at his sides.",
+               "shots": [shot("a wide shot of the room", "Hero walks from the door to the window and stops there, looking out.")]},
+              {"id": "s02", "duration": 4, "scene_id": "room", "character_ids": ["hero"],
+               "soundscape": "The hum continues under one calm voice.", "continuity": "@observed",
+               "end_state": "Hero stands at the window facing the door, hands in his coat pockets.",
+               "shots": [shot("a close-up on Hero's face", "Hero turns from the window toward the door and speaks one calm sentence.",
+                              "开始吧")]}]}
+    (root / "episodes/ep01.json").write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def step(name: str, *args: str):
+        r = run([py, str(HERE / name), *args], root)
+        if r.returncode != 0:
+            notes.append(f"{name} {' '.join(args)[:70]}: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+        return r
+    step("validate_episode.py", "episodes/ep01.json")
+    step("build_prompts.py", "episodes/ep01.json", "--out", "prompts/ep01", "--allow-planned")
+    for seg, seed in (("s01", 1001), ("s01", 1002), ("s02", 1001)):
+        step("comfy_submit.py", *draft_args(flow, seg, seed, url))
+    step("observe_take.py", str(take_clip(root, "s01", "s01_1002")), "--episode", "episodes/ep01.json", "--segment", "s01", "--as-planned",
+         "--out", "qc/observe")
+    step("build_prompts.py", "episodes/ep01.json", "--out", "prompts/ep01")
+    step("observe_take.py", str(take_clip(root, "s02", "s02_1001")), "--episode", "episodes/ep01.json", "--segment", "s02", "--as-planned",
+         "--out", "qc/observe")
+    step("make_edl.py", "episodes/ep01.json", "--out", "edit/ep01.edl.json", "--pick", f"s01={take_clip(root, 's01', 's01_1002')}",
+         "--pick", f"s02={take_clip(root, 's02', 's02_1001')}")
+    units = [{"text": c, "start": 1.5 + 0.3 * i, "end": 1.8 + 0.3 * i} for i, c in enumerate("开始吧")]
+    (root / "units/s02.units.json").write_text(json.dumps(units, ensure_ascii=False), encoding="utf-8")
+    step("retime_subtitles.py", "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units")
+    step("mix_episode.py", "edit/ep01.edl.json", "--out", "final/ep01.mp4", "--ass", "subs/ep01.ass", "--preset", "ultrafast")
+    return notes
+
+
+def draft_args(flow: Path, seg: str, seed: int, url: str, tag: str | None = None) -> list[str]:
+    """The arguments of one draft of the small project (comfy_submit.py)."""
+    return [str(flow), "--media", f"prompts/ep01/{seg}.media.json", "--out", f"takes/ep01/{seg}", "--tag", tag or seg, "--seed", str(seed),
+            "--batch", "1", "--server", url, "--poll", "0.2", "--no-preflight", "--log", "logs/takes.csv"]
+
+
+def take_clip(root: Path, seg: str, take: str) -> Path:
+    """The clip of a take of the small project, relative to the project root."""
+    folder = root / "takes/ep01" / seg / take
+    clip = next((f for f in sorted(folder.glob("*.mp4")) if "_trimmed" not in f.stem), folder / "missing.mp4")
+    return clip.relative_to(root)
+
+
+def batch_id(r) -> str:
+    return next((ln.split()[1].rstrip(":") for ln in r.stdout.splitlines() if ln.startswith("batch ")), "")
+
+
+def case_full_disk(root: Path, url: str, state: dict) -> list[str]:
+    """The disk is full: what the report sorts where, and what a deleted file does to the take it belonged to."""
+    py, notes = sys.executable, []
+    flow = HERE.parent / "assets" / "workflows" / "h3_ref2va_sage.api.json"
+    board = root / "episodes/ep01.json"
+    ep = json.loads(board.read_text(encoding="utf-8"))
+    ep["segments"][1]["status"] = "planned"                         # s02: a draft is there, nothing is chosen yet
+    ep["segments"][1].pop("accepted_take", None)
+    board.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    (root / "edit/ep01.edl.json").unlink()
+    takes = root / "takes/ep01"
+    for folder in (takes / "s01/s01_1001", takes / "s01/s01_1002", takes / "s02/s02_1001"):     # as --keep-latent leaves them
+        rec = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        for kind in ("video", "audio"):
+            (folder / f"h3_{kind}_00001_.latent").write_bytes(b"latent " * 4096)
+            rec["files"].append(str((folder / f"h3_{kind}_00001_.latent").relative_to(root)))
+        (folder / "run.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+    aside = takes / "s01/s01_1001/_prev_0a1b2c3d"
+    aside.mkdir()
+    (aside / "old.mp4").write_bytes(b"an earlier run" * 100)
+    chosen = root / take_clip(root, "s01", "s01_1002")
+    shutil.copyfile(chosen, chosen.with_name(chosen.stem + "_trimmed.mp4"))
+    (takes / "s02/s02_1003").mkdir()
+    (takes / "s02/s02_1003/run.json").write_text(json.dumps({"status": "error", "error": "out of memory"}), encoding="utf-8")
+    second = takes / "s01/s01_refine_1002"                          # a second pass of the accepted take, not yet in an edit
+    second.mkdir()
+    shutil.copyfile(chosen, second / "refined.mp4")
+    acc = ep["segments"][0]["accepted_take"]
+    (second / "run.json").write_text(json.dumps({"status": "success", "seed": acc.get("seed"), "segment": "s01", "second_pass": True,
+                                                 "inputs_sha": acc.get("inputs_sha"), "files": ["takes/ep01/s01/s01_refine_1002/refined.mp4"]}),
+                                     encoding="utf-8")
+
+    def report() -> dict:
+        r = run([py, str(HERE / "disk_report.py"), "--json", "logs/disk.json"], root)
+        try:
+            d = json.loads((root / "logs/disk.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        return {"rc": r.returncode, "out": r.stdout, "keep": {k.split(" (")[0].split(",")[0]: v[0] for k, v in (d.get("keep") or {}).items()},
+                **{t: sorted((Path(x[0]).as_posix().split("takes/ep01/")[-1], x[2]) for x in (d.get("tiers") or {}).get(t, [])) for t in "ABC"}}
+    rep = report()
+    want_a = ["s01/s01_1001/_prev_0a1b2c3d", f"s01/s01_1002/{chosen.stem}_trimmed.mp4", "s02/s02_1003"]
+    if rep["rc"] != 0 or [x[0] for x in rep["A"]] != want_a \
+            or rep["B"] != [("s01/s01_1001", "a draft that was not chosen (s01 is accepted)")] \
+            or [x[0] for x in rep["C"]] != ["s01/s01_1002/h3_audio_00001_.latent", "s01/s01_1002/h3_video_00001_.latent"] \
+            or any("think twice" not in x[1] for x in rep["C"]) \
+            or rep["keep"].get("accepted takes") != 1 or rep["keep"].get("drafts of segments that are not accepted yet") != 1 \
+            or rep["keep"].get("second passes of an accepted take that no edit list uses yet") != 1 \
+            or "of that in .latent files" not in rep["out"]:
+        notes.append(f"disk_report.py: exit {rep['rc']}, A {rep['A']}, B {rep['B']}, C {rep['C']}, keep {rep['keep']}")
+    listed = run([py, str(HERE / "disk_report.py"), "--paths", "A"], root).stdout.split()
+    if sorted(x.split("takes/ep01/")[-1] for x in listed) != want_a:
+        notes.append(f"--paths A: {listed}")
+    r = run([py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out", "edit/ep01.edl.json", "--pick",
+             "s01=takes/ep01/s01/s01_refine_1002/refined.mp4", "--pick", f"s02={take_clip(root, 's02', 's02_1001')}"], root)
+    rep = report()
+    if r.returncode != 0 or any("the second pass is in an edit list" not in x[1] for x in rep["C"]) or len(rep["C"]) != 2 \
+            or rep["keep"].get("clips an edit list uses") != 2 or rep["B"] != [("s01/s01_1001", "a draft that was not chosen (s01 is accepted)")]:
+        notes.append(f"with the second pass in the edit: exit {r.returncode}, B {rep['B']}, C {rep['C']}, keep {rep['keep']}")
+
+    # what a deleted file does to its take: the latent gone leaves the take made; the clip gone is a take to make again -
+    # under another batch id, so that an approval given before the deletion does not start it
+    cmd = [py, str(HERE / "comfy_submit.py"), *draft_args(flow, "s01", 1002, url)]
+    before = run(cmd + ["--dry-run"], root)
+    forced = run(cmd + ["--dry-run", "--force"], root)
+    other = run(cmd + ["--dry-run", "--set", "124.steps=9"], root)
+    for f in (takes / "s01/s01_1002").glob("*.latent"):
+        f.unlink()
+    lighter = run(cmd + ["--dry-run"], root)
+    jobs = len(state["jobs"])
+    chosen.unlink()
+    gone = run(cmd + ["--dry-run"], root)
+    late = run(cmd + ["--confirm", batch_id(before)], root)
+    if "already finished with identical inputs" not in before.stdout or "kept latent is no longer" in before.stdout \
+            or "already finished with identical inputs" not in lighter.stdout or "its kept latent is no longer in the folder" not in lighter.stdout \
+            or not batch_id(before) or batch_id(lighter) != batch_id(before):
+        notes.append(f"a deleted latent: ids {batch_id(before)} {batch_id(lighter)}: {lighter.stdout.strip()[-300:]}")
+    if "will be queued" not in gone.stdout or "its files are no longer in the folder" not in gone.stdout \
+            or "This was the ACCEPTED take of s01 in episodes/ep01.json" not in gone.stdout or "accept it again" not in gone.stdout \
+            or batch_id(gone) in ("", batch_id(before)) or late.returncode != 2 or len(state["jobs"]) != jobs:
+        notes.append(f"a deleted clip: ids {batch_id(before)} {batch_id(gone)}, --confirm of the old id: exit {late.returncode}, "
+                     f"{len(state['jobs']) - jobs} job(s): {gone.stdout.strip()[-300:]} | {(late.stderr.strip() or late.stdout.strip())[-160:]}")
+    for r, what in ((forced, "this take finished before: made again"), (other, "(another workflow or other inputs than this run)")):
+        if "WARNING: this folder holds the ACCEPTED take of s01 in episodes/ep01.json" not in r.stdout or what not in r.stdout \
+                or "--tag s01_b" not in r.stdout or batch_id(r) in ("", batch_id(before)):
+            notes.append(f"a run into the accepted take's folder ({what[:24]}): {r.stdout.strip()[-300:]}")
+    return notes
+
+
+def case_vertical(root: Path, url: str) -> list[str]:
+    """A 9:16 version of a finished 16:9 film: a second edit list with its own name, subtitles laid out for the tall
+    frame, a film beside the first one - and a second pass that is not pressed into a frame of the other shape."""
+    py, notes = sys.executable, []
+    flows = HERE.parent / "assets" / "workflows"
+    first, tall = root / "edit/ep01.edl.json", root / "edit/ep01_9x16.edl.json"
+    edl = json.loads(first.read_text(encoding="utf-8"))
+    edl["segments"][0]["out_frame"] -= 7                              # a cut set by hand: it has to come along
+    first.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    cut = edl["segments"][0]["out_frame"]
+    shutil.copyfile(first, tall)
+    mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out"]
+    made = run(mk + ["edit/ep01_9x16.edl.json", "--size", "1080x1920"], root)
+    now = json.loads(tall.read_text(encoding="utf-8"))
+    if made.returncode != 0 or now.get("name") != "ep01_9x16" or (now.get("width"), now.get("height")) != (1080, 1920) \
+            or now["segments"][0]["out_frame"] != cut or "is named ep01_9x16 from now on" not in made.stdout \
+            or [e["video"] for e in now["segments"]] != [e["video"] for e in edl["segments"]]:
+        notes.append(f"the copy: exit {made.returncode}, name {now.get('name')}, {now.get('width')}x{now.get('height')}, s01 ends at "
+                     f"{now['segments'][0]['out_frame']} (set: {cut}): {(made.stderr.strip() or made.stdout.strip())[-240:]}")
+    again = run(mk + ["edit/ep01_9x16.edl.json"], root)
+    now = json.loads(tall.read_text(encoding="utf-8"))
+    one = json.loads(first.read_text(encoding="utf-8"))
+    if again.returncode != 0 or (now.get("width"), now.get("height"), now.get("name")) != (1080, 1920, "ep01_9x16") \
+            or "from now on" in again.stdout or (one.get("width"), one.get("height"), one.get("name", "ep01")) != (1920, 1080, "ep01") \
+            or one["segments"][0]["out_frame"] != cut:
+        notes.append(f"run again without --size: {now.get('name')} {now.get('width')}x{now.get('height')}; the first list "
+                     f"{one.get('name')} {one.get('width')}x{one.get('height')}: {again.stdout.strip()[-200:]}")
+    part = run(mk + ["edit/new.edl.json", "--pick", f"s01={take_clip(root, 's01', 's01_1002')}"], root)
+    if part.returncode == 0 or "has no entry yet for s02" not in (part.stderr + part.stdout) or (root / "edit/new.edl.json").exists():
+        notes.append(f"a new list with one clip: exit {part.returncode}: {(part.stderr.strip() or part.stdout.strip())[-200:]}")
+    mix = [py, str(HERE / "mix_episode.py"), "edit/ep01_9x16.edl.json", "--out", "final/ep01_9x16.mp4", "--preset", "ultrafast", "--ass"]
+    wide = run(mix + ["subs/ep01.ass"], root)
+    if wide.returncode != 2 or "was laid out for a 1920x1080 frame" not in (wide.stderr + wide.stdout) or (root / "final/ep01_9x16.mp4").exists():
+        notes.append(f"the 16:9 subtitles on the 9:16 film: exit {wide.returncode}: {(wide.stderr.strip() or wide.stdout.strip())[-200:]}")
+    sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01_9x16.edl.json", "--aligner", "units", "--units-dir", "units", "--out"]
+    laid = run(sub + ["subs/ep01_9x16"], root)
+    moved = run(sub + ["subs/ep01_9x16_m", "--margins", "0.3,0.1,0.1"], root)
+
+    def style(path: Path) -> list:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return []
+        res = [int(ln.split(":")[1]) for ln in text.splitlines() if ln.startswith(("PlayResX", "PlayResY"))]
+        row = next((ln.split(":", 1)[1].split(",") for ln in text.splitlines() if ln.startswith("Style:")), [])
+        return res + ([int(float(row[2]))] + [int(row[i]) for i in (-4, -3, -2)] if len(row) > 6 else [])   # size, left, right, bottom
+    if laid.returncode != 0 or "layout for 1080x1920: 58 px type, a line holds 14 characters" not in laid.stdout \
+            or style(root / "subs/ep01_9x16.ass") != [1080, 1920, 58, 54, 140, 461] \
+            or style(root / "subs/ep01_9x16_m.ass") != [1080, 1920, 58, 108, 108, 576] or style(root / "subs/ep01.ass")[:2] != [1920, 1080]:
+        notes.append(f"subtitles for the tall frame: exit {laid.returncode}, {style(root / 'subs/ep01_9x16.ass')}, with --margins "
+                     f"{style(root / 'subs/ep01_9x16_m.ass')}, the first film's {style(root / 'subs/ep01.ass')}: {laid.stdout.strip()[-200:]}")
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json", "--edl", "edit/ep01_9x16.edl.json"]
+    todo = run(status, root)
+    if "--out final/ep01_9x16.mp4 --ass subs/ep01_9x16.ass" not in todo.stdout or "--out final/ep01.mp4" in todo.stdout:
+        notes.append(f"the overview of the second list: {todo.stdout.strip()[-300:]}")
+    film = run(mix + ["subs/ep01_9x16.ass"], root)
+    size = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                "final/ep01_9x16.mp4"], root).stdout.strip()
+    try:
+        rep = json.loads((root / "final/ep01_9x16.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    done = run(status, root)
+    both = run([py, str(HERE / "project_status.py"), "episodes/ep01.json"], root)
+    if film.returncode != 0 or size != "1080,1920" or not rep.get("checks") or not all(rep["checks"].values()) \
+            or "final/ep01_9x16.mp4 belongs to this cut" not in done.stdout or "final/ep01.mp4" not in both.stdout \
+            or "ep01_9x16" in both.stdout:
+        notes.append(f"the 9:16 film: exit {film.returncode}, {size}, checks {rep.get('checks')}: {(film.stderr.strip() or film.stdout.strip())[-200:]} | "
+                     f"{done.stdout.strip()[-200:]}")
+    # the part of the wide picture a tall frame keeps: the middle unless the entry says otherwise - and a film mixed before
+    # that was set is mixed again the way it was mixed, with its subtitles
+    now = json.loads(tall.read_text(encoding="utf-8"))
+    for value in (1.4, 0.8):
+        now["segments"][0]["focus_x"] = value
+        tall.write_text(json.dumps(now, ensure_ascii=False, indent=1), encoding="utf-8")
+        tried = run([py, str(HERE / "mix_episode.py"), "edit/ep01_9x16.edl.json", "--out", "final/ep01_9x16.mp4", "--dry-run"], root)
+        if value > 1 and (tried.returncode == 0 or '"focus_x" in the edit list takes a number from 0 to 1' not in (tried.stderr + tried.stdout)):
+            notes.append(f"focus_x out of range: exit {tried.returncode}: {(tried.stderr.strip() or tried.stdout.strip())[-160:]}")
+    moved_on = run(status, root)
+    if tried.returncode != 0 or "final/ep01_9x16.mp4 - !!" not in moved_on.stdout \
+            or not re.search(r'mix_episode\.py"? edit/ep01_9x16\.edl\.json --out final/ep01_9x16\.mp4 --ass subs/ep01_9x16\.ass', moved_on.stdout):
+        notes.append(f"another part of the picture kept after the mix: exit {tried.returncode}: {moved_on.stdout.strip()[-300:]}")
+    # a second pass of a portrait take with the workflow's own landscape target is not queued
+    turn = [py, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va_refine.api.json"), "--media", "prompts/ep01/s01.media.json",
+            "--out", "takes/ep01/s01", "--tag", "s01_tall_refine", "--seed", "1002", "--server", url, "--no-preflight", "--dry-run",
+            "--set", "136.width=768", "--set", "136.height=1344"]
+    flat = run(turn, root)
+    upright = run(turn + ["--set", "300.width=1088", "--set", "300.height=1920"], root)
+    if flat.returncode != 2 or "is set to 1920x1088 (landscape), the first pass is 768x1344 (portrait)" not in flat.stderr \
+            or "--set 300.width=1088 --set 300.height=1920" not in flat.stderr or upright.returncode != 0 or not batch_id(upright):
+        notes.append(f"a portrait second pass: exits {flat.returncode} {upright.returncode}: {(flat.stderr.strip() or flat.stdout.strip())[-240:]} | "
+                     f"{(upright.stderr.strip() or upright.stdout.strip())[-160:]}")
+    return notes
+
+
+def band_db(path: Path, t0: float, t1: float, hz: int, cwd: Path) -> float:
+    """Mean level around one frequency in a stretch of a file's sound, in dB (-120 when it cannot be read)."""
+    import re
+    r = run(["ffmpeg", "-v", "info", "-nostats", "-i", str(path), "-vn", "-af",
+             f"atrim=start={t0:.3f}:end={t1:.3f},bandpass=f={hz}:width_type=h:w={max(20, hz // 12)},volumedetect", "-f", "null", "-"], cwd)
+    m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", r.stderr)
+    return float(m[1]) if m else -120.0
+
+
+def case_own_recording(root: Path) -> list[str]:
+    """One line spoken again by the user: the recording goes on the line, the clip's own sound gives way for exactly
+    that long, and a recording put where a whole segment's sound belongs is called what it is."""
+    py, notes = sys.executable, []
+    (root / "audio").mkdir(exist_ok=True)
+    # 0.3 s of room tone, then 0.9 s of "voice" (a tone the clips do not have)
+    made = run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.3", "-f", "lavfi", "-i",
+                "sine=frequency=1250:sample_rate=48000:duration=0.9", "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1,volume=0.5[a]",
+                "-map", "[a]", "audio/line.wav"], root)
+    edl_path = root / "edit/ep01.edl.json"
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    entry = edl["segments"][1]
+    line = entry["lines"][0]
+    start, end = float(line["start"]), float(line["end"])
+    seg_at = (edl["segments"][0]["out_frame"] - edl["segments"][0]["in_frame"]) / 24.0        # where s02 begins in the film
+    plain = root / "final/ep01.mp4"                                    # the film as it was mixed without the recording
+    line["audio"] = "audio/line.wav"
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    mix = [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.ass", "--preset", "ultrafast", "--out"]
+    said = run(mix + ["final/ep01_dub.mp4"], root)
+    try:
+        rep = json.loads((root / "final/ep01_dub.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    spots = next((s.get("line_audio") for s in rep.get("segments") or [] if s.get("id") == "s02"), None) or [{}]
+    heard = importlib.util.find_spec("numpy") is not None             # with numpy the first word is found in the file
+    lead = 0.3 if heard else 0.0
+    at = spots[0].get("at_s")
+    w0, w1 = seg_at + start + 0.15, seg_at + start + 0.75             # inside the line; q0-q1: s02 before the line
+    q0, q1 = seg_at + 0.2, seg_at + start - 0.3
+    dub = root / "final/ep01_dub.mp4"
+    lv = {"voice in": band_db(dub, w0, w1, 1250, root), "voice out": band_db(dub, q0, q1, 1250, root),
+          "clip in": band_db(dub, w0, w1, 180, root), "clip out": band_db(dub, q0, q1, 180, root),
+          "clip in before": band_db(plain, w0, w1, 180, root)}
+    if made.returncode != 0 or said.returncode != 0 or at is None or abs(at - (start - lead)) > 0.06 \
+            or "is spoken by audio/line.wav" not in said.stdout or spots[0].get("file") != "audio/line.wav" \
+            or abs(spots[0]["muted_s"][0] - start) > 0.01 or spots[0]["muted_s"][1] < end - 0.01:
+        notes.append(f"the recording on its line: exit {said.returncode}, placed {spots}, the line is {start}-{end} s: "
+                     f"{(said.stderr.strip() or said.stdout.strip())[-240:]}")
+    if not (lv["voice in"] > lv["voice out"] + 25 and lv["clip out"] > lv["clip in"] + 25 and lv["clip in before"] > lv["clip in"] + 25):
+        notes.append(f"what is heard (dB around the recording's 1250 Hz and the clip's 180 Hz, inside the line and before it): {lv}")
+    # the same file where a whole segment's sound belongs: it would play at the start of the segment
+    line.pop("audio")
+    entry["audio"] = "audio/line.wav"
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    whole = run(mix + ["final/ep01_whole.mp4", "--dry-run"], root)
+    if "the sound file line.wav is 1.2 s long" not in whole.stdout or "plays at the START of the segment" not in whole.stdout \
+            or "section 4b" not in whole.stdout:
+        notes.append(f"a line recording under \"audio\": {whole.stdout.strip()[-300:]}")
+    # the recording stays on its line when the entry is rebuilt and when the lines are timed again
+    entry.pop("audio")
+    line["audio"], line["audio_shift"] = "audio/line.wav", 0.2
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    run([py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"], root)
+    timed = json.loads(edl_path.read_text(encoding="utf-8"))["segments"][1]["lines"][0]
+    run([py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out", "edit/ep01.edl.json", "--pick",
+         f"s02={take_clip(root, 's02', 's02_1001')}"], root)
+    rebuilt = json.loads(edl_path.read_text(encoding="utf-8"))["segments"][1]["lines"][0]
+    untimed = run(mix + ["final/ep01_shift.mp4", "--dry-run"], root)
+    run([py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"], root)
+    at = float(json.loads(edl_path.read_text(encoding="utf-8"))["segments"][1]["lines"][0].get("start") or 0)
+    shifted = run(mix + ["final/ep01_shift.mp4", "--dry-run"], root)
+    if (timed.get("audio"), timed.get("audio_shift")) != ("audio/line.wav", 0.2) \
+            or (rebuilt.get("audio"), rebuilt.get("audio_shift")) != ("audio/line.wav", 0.2) or rebuilt.get("start") is not None \
+            or untimed.returncode != 2 or "has a recording (audio/line.wav) but no time" not in (untimed.stderr + untimed.stdout) \
+            or f"goes on {at + 0.2:.2f} s of the segment" not in shifted.stdout:
+        notes.append(f"the recording after the lines were timed again {timed} and the entry rebuilt {rebuilt}: exit {untimed.returncode}: "
+                     f"{(untimed.stderr.strip() or untimed.stdout.strip())[-160:]} | {shifted.stdout.strip()[-200:]}")
+    return notes
+
+
+def case_other_look(root: Path) -> list[str]:
+    """A character in other clothes for some segments: the same person in the storyboard, the prompt of those segments
+    names and shows the other look, the picture of it is planned as an edit of the frozen one."""
+    py, notes = sys.executable, []
+    shutil.copyfile(root / "bible/face.png", root / "bible/hero_full.png")
+    base = json.loads((root / "episodes/ep01.json").read_text(encoding="utf-8"))
+    for seg in base["segments"]:
+        seg.pop("accepted_take", None)
+        seg.pop("status", None)
+        seg.pop("observed_end_state", None)
+    hero = base["characters"][0]
+    hero["reference_images"] = ["bible/face.png", "bible/hero_full.png"]
+    hero["sheet_phrase"] = "a tall man in his forties with short grey hair, a long grey wool coat over a dark shirt"
+    hero["variants"] = {"gown": {
+        "outfit": "a dark green velvet dressing gown with a rope belt",
+        "identity_phrase": "a tall man in a dark green dressing gown", "short_phrase": "the man in the green dressing gown",
+        "sheet_phrase": "a tall man in his forties with short grey hair, a dark green velvet dressing gown with a rope belt",
+        "reference_images": ["bible/face.png", "bible/hero_gown_full.png"]}}
+    s2 = base["segments"][1]
+    s2.update({"wardrobe": {"hero": "gown"}, "continuity": "Later that night. Hero stands at the window with his back to the door.",
+               "first_frame": "bible/first_s02.png",
+               "first_frame_prompt": "Keep exactly the same person as Picture 1: same face and hairstyle (a tall man in his forties with "
+                                     "short grey hair, a dark green velvet dressing gown with a rope belt), wearing the outfit shown in "
+                                     "Picture 2: same cut, color and fabric. The room is the one in Picture 3: same walls, furniture "
+                                     "and light direction. New photo: a medium close-up, he stands at the window, turned toward the door."})
+    third = json.loads(json.dumps(base["segments"][0]))
+    third.update({"id": "s03", "continuity": "The next morning. Hero stands at the window with his back to the door."})
+    base["segments"].append(third)
+    board = root / "episodes/ep02.json"
+
+    def write(ep: dict, to: Path = board) -> None:
+        to.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    write(base)
+    val = run([py, str(HERE / "validate_episode.py"), "episodes/ep02.json"], root)
+    plan = run([py, str(HERE / "plan_stills.py"), "episodes/ep02.json"], root)
+    try:
+        listed = (root / "bible/stills_plan.md").read_text(encoding="utf-8")
+        asked = (root / "bible/prompts/hero_gown_full.txt").read_text(encoding="utf-8")
+    except OSError:
+        listed = asked = ""
+    edit_line = next((ln for ln in listed.splitlines() if "--tag gown_full" in ln), "")
+    frame_line = next((ln for ln in listed.splitlines() if "comfy_submit.py" in ln and "first_s02" in ln), "")
+    if val.returncode != 0 or "hero_gown_full.png" not in val.stdout or plan.returncode != 0 \
+            or "hero, look gown: full (an edit of the frozen full picture" not in listed \
+            or "qwen_edit2511_1ref.api.json" not in edit_line or "41.image=@bible/hero_full.png" not in edit_line \
+            or not asked.startswith("Keep exactly the same person as Picture 1") \
+            or "Change only the clothing to a dark green velvet dressing gown with a rope belt." not in asked \
+            or listed.count("hero_gown_full") < 2 or "hero_gown_face" in listed or "MAKE AGAIN" in listed:
+        notes.append(f"the other look's picture: validate {val.returncode}, plan {plan.returncode}: {edit_line[-240:]} | {asked[:120]} | "
+                     f"{(plan.stderr.strip() or plan.stdout.strip())[-160:]}")
+    if "41.image=@bible/face.png" not in frame_line or "42.image=@bible/hero_gown_full.png" not in frame_line \
+            or "43.image=@" not in frame_line or "wearing the outfit shown in Picture" in plan.stdout:
+        notes.append(f"the first frame of the segment in the other look: {frame_line[-300:]} | {plan.stdout.strip()[-200:]}")
+    bare = json.loads(json.dumps(base))                               # the frame prompt without the outfit sentence
+    bare["segments"][1]["first_frame_prompt"] = ("Keep exactly the same person as Picture 1: same face and hairstyle (a tall man in his "
+                                                 "forties with short grey hair, a dark green velvet dressing gown with a rope belt). The "
+                                                 "room is the one in Picture 2: same walls, furniture and light direction. New photo: a "
+                                                 "medium close-up, he stands at the window.")
+    write(bare, root / "episodes/ep02_bare.json")
+    plan_bare = run([py, str(HERE / "plan_stills.py"), "episodes/ep02_bare.json", "--out", "bible/plan_bare.md"], root)
+    told = plan_bare.stdout + ((root / "bible/plan_bare.md").read_text(encoding="utf-8") if (root / "bible/plan_bare.md").is_file() else "")
+    if "wearing the outfit shown in Picture" not in told or "hero_gown_full.png" not in told:
+        notes.append(f"a frame prompt that shows no outfit picture: {plan_bare.stdout.strip()[-300:]} {plan_bare.stderr.strip()[-200:]}")
+    shutil.copyfile(root / "bible/face.png", root / "bible/hero_gown_full.png")
+    shutil.copyfile(root / "bible/first_s03.png", root / "bible/first_s02.png")          # a picture of the canvas size
+    built = run([py, str(HERE / "build_prompts.py"), "episodes/ep02.json", "--out", "prompts/ep02", "--allow-planned"], root)
+    text, media = {}, {}
+    for sid in ("s01", "s02", "s03"):
+        try:
+            text[sid] = (root / f"prompts/ep02/{sid}.txt").read_text(encoding="utf-8")
+            media[sid] = json.dumps(json.loads((root / f"prompts/ep02/{sid}.media.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            text[sid] = media[sid] = ""
+    if built.returncode != 0 or "green dressing gown" not in text["s02"] or "grey coat" in text["s02"] \
+            or "hero_gown_full.png" not in media["s02"] or "hero_full.png" in media["s02"] \
+            or any("dressing gown" in text[k] or "grey coat" not in text[k] or "hero_gown" in media[k] or "hero_full.png" not in media[k]
+                   for k in ("s01", "s03")):
+        notes.append(f"the prompts: exit {built.returncode}: s02 {text['s02'][:200]!r} {media['s02'][:200]} | s03 {text['s03'][:160]!r}: "
+                     f"{(built.stderr.strip() or built.stdout.strip())[-160:]}")
+    # entries that cannot work are errors; a change of clothes in the middle of a continuing scene is pointed out
+    for name, change, expect, code in (
+            ("unknown", lambda e: e["segments"][1].update(wardrobe={"hero": "tuxedo"}), "tuxedo", 1),
+            ("stranger", lambda e: e["segments"][1].update(wardrobe={"nobody": "gown"}), "nobody", 1),
+            ("nameless", lambda e: [e["characters"][0]["variants"]["gown"].pop(k) for k in ("identity_phrase", "short_phrase")], "gown", 1),
+            ("same_scene", lambda e: e["segments"][1].update(continuity="@observed"), "the clothes change from one frame to the next", 0)):
+        bad = json.loads(json.dumps(base))
+        change(bad)
+        write(bad, root / f"episodes/ep02_{name}.json")
+        r = run([py, str(HERE / "validate_episode.py"), f"episodes/ep02_{name}.json"], root)
+        if (r.returncode != 0) != bool(code) or expect not in (r.stdout + r.stderr) or ("wardrobe" not in (r.stdout + r.stderr) and code and name != "nameless"):
+            notes.append(f"validate_episode.py on '{name}': exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-240:]}")
+    return notes
+
+
+def case_changed_after_acceptance(root: Path, url: str) -> list[str]:
+    """Two things done to an episode whose takes are accepted: another clip chosen for the first segment, and a line
+    of the second one changed. Each leaves the neighbour or the take to be looked at again, and says so until it is."""
+    py, notes = sys.executable, []
+    flow = HERE.parent / "assets" / "workflows" / "h3_ref2va_sage.api.json"
+    obs = [py, str(HERE / "observe_take.py"), "--episode", "episodes/ep01.json", "--out", "qc/observe"]
+    val = [py, str(HERE / "validate_episode.py"), "episodes/ep01.json"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+    board = root / "episodes/ep01.json"
+
+    def seg(sid: str) -> dict:
+        return next(s for s in json.loads(board.read_text(encoding="utf-8"))["segments"] if s["id"] == sid)
+    quiet = run(val, root)
+    # the other draft of s01 is chosen after all; it ends the way the plan says, so the words s02 opens from are the same
+    swapped = run(obs + [str(take_clip(root, "s01", "s01_1001")), "--segment", "s01", "--as-planned"], root)
+    warned, seen = run(val, root), run(status, root)
+    if "accepted beside another clip" in quiet.stdout or swapped.returncode != 0 \
+            or "CHECK THE CUT: s02 is already accepted, and it was accepted beside another clip of s01" not in swapped.stdout \
+            or "segment s02: it was accepted beside another clip of s01" not in warned.stdout \
+            or "look at the cut" not in seen.stdout:
+        notes.append(f"another clip for s01: exit {swapped.returncode}: {swapped.stdout.strip()[-240:]} | {warned.stdout.strip()[-240:]} | "
+                     f"{seen.stdout.strip()[-200:]}")
+    again = run(obs + [str(take_clip(root, "s02", "s02_1001")), "--segment", "s02", "--as-planned"], root)
+    cleared, seen = run(val, root), run(status, root)
+    if again.returncode != 0 or "accepted beside another clip" in cleared.stdout or "look at the cut" in seen.stdout \
+            or seg("s02")["accepted_take"].get("follows_clip") != seg("s01")["accepted_take"].get("sha256"):
+        notes.append(f"s02 confirmed beside the new clip: exit {again.returncode}: {cleared.stdout.strip()[-240:]} | {seen.stdout.strip()[-160:]}")
+    # the line of s02 is changed: first the storyboard alone, then its prompt is built again
+    ep = json.loads(board.read_text(encoding="utf-8"))
+    ep["segments"][1]["shots"][0]["dialogue"][0]["text"] = "现在开始"
+    board.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    drifted = run(status, root)
+    if "!!" not in drifted.stdout or "a `!!` line above waits for a decision: s02" not in drifted.stdout:
+        notes.append(f"the line changed in the storyboard: {drifted.stdout.strip()[-300:]}")
+    run([py, str(HERE / "build_prompts.py"), "episodes/ep01.json", "--out", "prompts/ep01", "--only", "s02"], root)
+    rebuilt = run(status, root)
+    if "built again after the take was accepted" not in rebuilt.stdout or "make drafts from the rebuilt prompt" not in rebuilt.stdout \
+            or "--tag s02_b" not in rebuilt.stdout:
+        notes.append(f"the prompt built again: {rebuilt.stdout.strip()[-400:]}")
+    # the draft of the new line goes beside the accepted take, under its own tag - into the accepted take's folder it would
+    # push that take aside
+    over = run([py, str(HERE / "comfy_submit.py"), *draft_args(flow, "s02", 1001, url), "--dry-run"], root)
+    beside = run([py, str(HERE / "comfy_submit.py"), *draft_args(flow, "s02", 1001, url, "s02_b"), "--dry-run"], root)
+    if "WARNING: this folder holds the ACCEPTED take of s02" not in over.stdout or "--tag s02_b" not in over.stdout \
+            or "WARNING" in beside.stdout or "will be queued" not in beside.stdout:
+        notes.append(f"the draft of the new line: {over.stdout.strip()[-240:]} | {beside.stdout.strip()[-160:]}")
+    # the old take kept on purpose: refused as it is, accepted with --stale-ok - and then it is no longer a prompt to redo
+    old = str(take_clip(root, "s02", "s02_1001"))
+    refused = run(obs + [old, "--segment", "s02", "--as-planned"], root)
+    kept = run(obs + [old, "--segment", "s02", "--as-planned", "--stale-ok"], root)
+    settled = run(status, root)
+    if refused.returncode == 0 or "EARLIER version" not in (refused.stderr + refused.stdout) or kept.returncode != 0 \
+            or not seg("s02")["accepted_take"].get("prompt_then") \
+            or "not the prompt the accepted take was made from" not in settled.stdout \
+            or "make drafts from the rebuilt prompt" in settled.stdout or "built again after the take was accepted" in settled.stdout:
+        notes.append(f"the old take kept with --stale-ok: exits {refused.returncode} {kept.returncode}, prompt_then "
+                     f"{seg('s02')['accepted_take'].get('prompt_then')}: {settled.stdout.strip()[-400:]}")
+    # the other way: the line is changed once more and the segment is made again. The draft goes beside the accepted take,
+    # the overview finds it, and once it is accepted the first take is still where it was and the edit is to be told
+    ep = json.loads(board.read_text(encoding="utf-8"))
+    ep["segments"][1]["shots"][0]["dialogue"][0]["text"] = "马上开始"
+    board.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    run([py, str(HERE / "build_prompts.py"), "episodes/ep01.json", "--out", "prompts/ep01", "--only", "s02"], root)
+    made = run([py, str(HERE / "comfy_submit.py"), *draft_args(flow, "s02", 1001, url, "s02_b")], root)
+    found = run(status, root)
+    fresh = take_clip(root, "s02", "s02_b_1001")
+    taken = run(obs + [str(fresh), "--segment", "s02", "--as-planned"], root)
+    after = run(status, root)
+    first = root / old
+    if made.returncode != 0 or "1 draft(s) were made from the rebuilt prompt (s02_b_1001)" not in found.stdout \
+            or taken.returncode != 0 or Path(seg("s02")["accepted_take"]["path"]).parent.name != "s02_b_1001" \
+            or not first.is_file() or any(x.name.startswith("_prev_") for x in first.parent.iterdir()) \
+            or "accepted: s02_b_1001" not in after.stdout or "rebuilt prompt" in after.stdout \
+            or "!! this is not the accepted take (s02_b_1001)" not in after.stdout:
+        notes.append(f"the segment made again from the new line: exits {made.returncode} {taken.returncode}: {found.stdout.strip()[-300:]} | "
+                     f"{after.stdout.strip()[-300:]}")
+    return notes
 
 
 def main():
@@ -807,7 +1333,7 @@ def main():
                 rec = json.loads((took / "run.json").read_text(encoding="utf-8")) if (took / "run.json").is_file() else {}
                 got = took / "selftest_00001_.mp4"
                 if r.returncode != 0 or rec.get("status") != "success" or rec.get("seconds") != 2.5 \
-                        or not got.is_file() or got.read_bytes() != video or "/free sent" not in r.stdout:
+                        or not got.is_file() or not got.read_bytes().startswith(video) or "/free sent" not in r.stdout:
                     notes.append(f"comfy_submit.py: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-240:]}")
                 jobs = len(state["jobs"])
                 r = run(cmd, work)                                   # the same command again: the take is there, nothing is queued
@@ -1210,8 +1736,8 @@ def main():
             m_thin = run([sys.executable, str(HERE / "mix_episode.py"), "edit/guard_b.edl.json", "--out", "final/g.mp4", "--dry-run",
                           "--fit", "contain"], work)
             told = told and f"WARN {s2['id']}: the clip is 432x768" in e12.stdout and "432x768:" not in e12.stdout \
-                and all("shows only the middle 32 % of its height" in x.stdout for x in (e12, m_cover)) \
-                and "leaves 68 % of the frame black (left and right)" in m_contain.stdout and "shows only the middle" not in m_contain.stdout \
+                and all("shows only 32 % of its height (the middle; another part with \"focus_y\"" in x.stdout for x in (e12, m_cover)) \
+                and "leaves 68 % of the frame black (left and right)" in m_contain.stdout and "--fit cover shows only" not in m_contain.stdout \
                 and "15 px left and right" in m_thin.stdout and "the clip is" not in m_thin.stdout
             # a rough cut made before the takes were chosen carries no warning of its own: the mix looks at the storyboard again
             rough = json.loads((work / "edit/guard_b.edl.json").read_text(encoding="utf-8"))
@@ -1785,6 +2311,167 @@ def main():
                                    f"{even.stdout.strip()[-300:]} {even.stderr.strip()[-200:]} | {off.stdout.strip()[-160:]} | {again.stdout.strip()[-200:]}")
         except Exception as e:  # noqa: BLE001
             record("neighbouring segments of one scene", "FAIL", f"{type(e).__name__}: {e}")
+        # a night of drafts: the waiting takes of an episode, queued one after another with nobody watching. Against the
+        # stand-in server: the preview and its saved plan, two failures in a row end the run, the same command goes on,
+        # a folder that holds another run is not pushed aside, a changed storyboard or other options need a new preview,
+        # the stop time, and a ComfyUI that is closed in the middle of a take
+        server = None
+        try:
+            import contextlib
+            import io
+            import time
+            shutil.copyfile(work / "ep.json", work / "ep_q.json")
+            run([sys.executable, str(HERE / "build_prompts.py"), "ep_q.json", "--out", "prompts_q", "--allow-planned"], work)
+            server, state = stand_in_comfyui((work / "selects" / "s01.mp4").read_bytes())
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            base = [sys.executable, str(HERE / "queue_episode.py"), "ep_q.json", "--prompts", "prompts_q", "--takes", "takes/q", "--drafts", "2",
+                    "--server", url, "--retry-wait", "0.2"]
+            tail = ["--", "--poll", "0.2", "--no-preflight"]
+            notes = []
+
+            def queue_id(r) -> str:
+                return next((ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("queue ")), "")
+            # another run already sits where the first seed of s01 would go: that take is named and left out
+            other = work / "takes/q/s01/s01_1001"
+            other.mkdir(parents=True)
+            (other / "clip.mp4").write_bytes(b"another run")
+            (other / "run.json").write_text(json.dumps({"status": "success", "fingerprint": "of another job", "files": [str(other / "clip.mp4")]}),
+                                            encoding="utf-8")
+
+            def untouched() -> bool:                 # the other run's file is where it was, with what it held
+                return (other / "clip.mp4").is_file() and (other / "clip.mp4").read_bytes() == b"another run"
+            pre = run(base + ["--dry-run"] + tail, work)
+            qid = queue_id(pre)
+            plan_file = work / f"logs/queue/ep_q_{qid}.json"
+            plan = json.loads(plan_file.read_text(encoding="utf-8")) if qid and plan_file.is_file() else {}
+            segs = [j["segment"] for j in plan.get("jobs", [])]
+            if pre.returncode != 0 or segs != ["s01", "s02", "s03"] or "6 take(s) -> 5 to run" not in pre.stdout \
+                    or "seed 1001 is NOT queued" not in pre.stdout or "holds another run" not in pre.stdout \
+                    or f"--confirm {qid}" not in pre.stdout or state["jobs"]:
+                notes.append(f"preview: exit {pre.returncode}, segments {segs}: {(pre.stderr.strip() or pre.stdout.strip())[-300:]}")
+            # the takes go where the overview was told to look (--takes), not beside it
+            if any(not t["folder"].startswith("takes/q/") for j in plan.get("jobs", []) for t in j["takes"]):
+                notes.append("takes planned outside the --takes folder")
+            state["fail"] = {2, 3}
+            night = run(base + ["--confirm", qid] + tail, work)
+            if night.returncode != 1 or "2 take(s) in a row failed" not in night.stdout or len(state["jobs"]) != 3 \
+                    or "1 made, 2 failed" not in night.stdout or not untouched():
+                notes.append(f"two failures in a row: exit {night.returncode}, {len(state['jobs'])} job(s): {night.stdout.strip()[-300:]}")
+            state["fail"] = set()
+            rest = run(base + ["--confirm", qid] + tail, work)
+            made = sorted(str(p.relative_to(work / "takes/q")) for p in (work / "takes/q").glob("*/*/run.json")
+                          if json.loads(p.read_text(encoding="utf-8")).get("status") == "success" and p.parent != other)
+            if rest.returncode != 0 or len(state["jobs"]) != 7 or len(made) != 5 or "4 made, 0 failed" not in rest.stdout \
+                    or not untouched() or any(p.name.startswith("_prev_") for p in other.iterdir()):
+                notes.append(f"the same command again: exit {rest.returncode}, {len(state['jobs'])} job(s), made {made}: {rest.stdout.strip()[-300:]}")
+            again = run(base + ["--confirm", qid] + tail, work)
+            told = run([sys.executable, str(HERE / "queue_episode.py"), "--report", str(plan_file)], work)
+            if again.returncode != 0 or "nothing to run" not in again.stdout or len(state["jobs"]) != 7 \
+                    or told.returncode != 0 or "s02   draft       2 there" not in told.stdout:
+                notes.append(f"a finished queue: exit {again.returncode} / {told.returncode}: {again.stdout.strip()[-160:]} | {told.stdout.strip()[-200:]}")
+            # the records are the ones a take made by hand has: comfy_submit.py's own preview finds them finished
+            plan = json.loads(plan_file.read_text(encoding="utf-8")) if plan_file.is_file() else {}
+            job2 = next((j for j in plan.get("jobs", []) if j["segment"] == "s02"), None)
+            if job2:
+                by_hand = run([sys.executable, str(HERE / "comfy_submit.py")] + job2["args"] + ["--batch", "2", "--dry-run", "--server", url,
+                                                                                               "--no-preflight"], work)
+                if by_hand.stdout.count("already finished with identical inputs") != 2:
+                    notes.append(f"comfy_submit.py does not find the queue's takes finished: {by_hand.stdout.strip()[-200:]}")
+            # another selection, or a storyboard that changed after the preview, is not what was approved
+            wider = run(base[:8] + ["3"] + base[9:] + ["--confirm", qid] + tail, work)
+            fresh = run(base + ["--seed", "3001", "--dry-run"] + tail, work)
+            qid2 = queue_id(fresh)
+            board = work / "ep_q.json"
+            kept = board.read_text(encoding="utf-8")
+            board.write_text(kept + "\n", encoding="utf-8")
+            moved = run(base + ["--seed", "3001", "--confirm", qid2] + tail, work)
+            board.write_text(kept, encoding="utf-8")
+            unknown = run(base + ["--confirm", "0" * 12] + tail, work)
+            if wider.returncode != 2 or "other options (drafts differ)" not in wider.stderr or moved.returncode != 2 \
+                    or "has changed since this queue was previewed" not in moved.stderr or unknown.returncode != 2 \
+                    or "no preview with the id" not in unknown.stderr or len(state["jobs"]) != 7:
+                notes.append(f"what was not approved ran, or was refused for another reason: exits {wider.returncode} {moved.returncode} "
+                             f"{unknown.returncode}: {wider.stderr.strip()[-120:]} | {moved.stderr.strip()[-120:]}")
+            # the stop time: no take starts after it (the clock is not waited for here - the run is given a time that has passed)
+            sys.path.insert(0, str(HERE))
+            import queue_episode
+            plan2 = json.loads((work / f"logs/queue/ep_q_{qid2}.json").read_text(encoding="utf-8"))
+            opts = argparse.Namespace(server=url, order="segment", min_free_gb=0.0, retry_wait=0.2, free_every=0, max_failures=2)
+            said = io.StringIO()
+            with in_dir(work), contextlib.redirect_stdout(said):
+                rc_late = queue_episode.run_plan(plan2, work / f"logs/queue/ep_q_{qid2}.json", opts, tail[1:], time.time() - 1)
+            if rc_late != 1 or "has passed" not in said.getvalue() or len(state["jobs"]) != 7:
+                notes.append(f"--until: {rc_late}, {len(state['jobs'])} job(s): {said.getvalue().strip()[-200:]}")
+            # ComfyUI closed in the middle of a take: the wait ends after a few refused connections, and the queue stops there
+            state["hang"] = True
+            proc = subprocess.Popen(base + ["--seed", "3001", "--confirm", qid2] + tail, cwd=work, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            for _ in range(100):
+                if len(state["jobs"]) > 7:
+                    break
+                time.sleep(0.1)
+            server.shutdown()
+            server.server_close()
+            server = None
+            try:
+                out_gone = proc.communicate(timeout=60)[0]
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out_gone = "still waiting after 60 s: " + proc.communicate()[0][-200:]
+            if proc.returncode != 1 or "is not running any more" not in out_gone or "does not answer" not in out_gone \
+                    or "0 made, 0 failed" not in out_gone:
+                notes.append(f"a server that went away: exit {proc.returncode}: {out_gone.strip()[-400:]}")
+            record("queue_episode.py (a night of drafts: preview and saved plan, stop after failures in a row, the same command goes on, "
+                   "another run's folder left alone, what was not approved refused, stop time, a ComfyUI that is closed)",
+                   "PASS" if not notes else "FAIL", "; ".join(notes)[:700])
+        except Exception as e:  # noqa: BLE001
+            record("queue_episode.py", "FAIL", f"{type(e).__name__}: {e}")
+        finally:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+
+        # ---- a finished episode, and what is asked for once it is finished: each case on its own copy of the project ---
+        server = None
+        try:
+            server, state = stand_in_comfyui((work / "selects" / "s01.mp4").read_bytes())
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            small = work / "small"
+            trouble = small_project(small / "base", work, url)
+            record("a small episode from storyboard to film, in a project folder of its own (the drafts through the stand-in server)",
+                   "PASS" if not trouble else "FAIL", "; ".join(trouble)[:700])
+            cases = (("disk", "a full disk (disk_report.py: what the film rests on, what nothing reads, what was not chosen; a deleted "
+                              "latent leaves its take made, a deleted clip is a take to make again under a new batch id; a run into "
+                              "the accepted take's folder is warned about)", lambda root: case_full_disk(root, url, state)),
+                     ("vertical", "a 9:16 version of a finished 16:9 film (a second edit list with its own name and its cuts kept, the "
+                                  "size kept on the next run, subtitles laid out for the tall frame, the first film's subtitles refused, "
+                                  "the overview names this list's own film; a portrait second pass is not pressed into a landscape frame)",
+                      lambda root: case_vertical(root, url)),
+                     ("recording", "one line spoken again by the user (the recording laid on the line, the clip's sound muted for that "
+                                   "long only, kept when the lines are timed again or the entry rebuilt; a line recording where a whole "
+                                   "segment's sound belongs is warned about)", case_own_recording),
+                     ("look", "a character in other clothes for some segments (the prompt of those segments names and shows the other "
+                              "look, the others stay as they were; its picture is planned as an edit of the frozen one, the first frame "
+                              "takes face and outfit from two pictures; entries that cannot work are errors)", case_other_look),
+                     ("changed", "changes after acceptance (another clip for one segment: the next one is to be looked at until it is "
+                                 "confirmed; a changed line: drafts from the rebuilt prompt under their own tag, or the old take kept on "
+                                 "purpose)", lambda root: case_changed_after_acceptance(root, url)))
+            for folder, title, case in cases:
+                if trouble:
+                    record(title.split(" (")[0], "FAIL", "the small episode it starts from was not made")
+                    continue
+                try:
+                    shutil.copytree(small / "base", small / folder)
+                    found = case(small / folder)
+                except Exception as e:  # noqa: BLE001
+                    found = [f"{type(e).__name__}: {e}"]
+                record(title, "PASS" if not found else "FAIL", "; ".join(found)[:900])
+        except Exception as e:  # noqa: BLE001
+            record("a small episode from storyboard to film", "FAIL", f"{type(e).__name__}: {e}")
+        finally:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
         if a.keep:
             print(f"files kept in {work}")
 

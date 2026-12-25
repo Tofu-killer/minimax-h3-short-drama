@@ -476,7 +476,7 @@ def build_ref2va(ep: Episode, seg: Segment) -> BuiltPrompt:
 
     # characters first (identity), then scene, then props
     for cid in seg.character_ids:
-        c = ep.char(cid)
+        c = ep.char(cid, seg)
         imgs = c.reference_images[:min(3, int((seg.character_refs or {}).get(cid, 3)))]      # per-segment budget
         if not imgs:
             continue
@@ -558,7 +558,7 @@ def build_ref2va(ep: Episode, seg: Segment) -> BuiltPrompt:
     # and the words that would have been the definition follow the first mention
     for cid in seg.character_ids:
         if cid not in labels:
-            c = ep.char(cid)
+            c = ep.char(cid, seg)
             labels[cid] = designation(c)
             subjects.append({"label": labels[cid], "person": True, **unpictured_look(c)})
     for pid in seg.prop_ids:
@@ -575,7 +575,7 @@ def build_ref2va(ep: Episode, seg: Segment) -> BuiltPrompt:
         if d.speaker == "narrator":
             return (f"The narrator ({sid}) says in an off-screen voiceover{delivery_phrase(d)}: {line} "
                     f"while the lips of everyone on screen remain completely closed.")
-        c = ep.char(d.speaker)
+        c = ep.char(d.speaker, seg)
         first = d.speaker not in voiced
         voiced.add(d.speaker)
         voice = ""
@@ -593,7 +593,7 @@ def build_ref2va(ep: Episode, seg: Segment) -> BuiltPrompt:
         return f"{who} says{delivery_phrase(d)}, {line}"
 
     def closure(d: Dialogue) -> str:
-        return f"{labels[d.speaker][0].upper() + labels[d.speaker][1:]} closes {possessive(ep.char(d.speaker))} lips."
+        return f"{labels[d.speaker][0].upper() + labels[d.speaker][1:]} closes {possessive(ep.char(d.speaker, seg))} lips."
 
     lead_line = style_sentence(seg.style)                   # official: only the style comes before [Shot 1]
     heads, parts, own = [], [], {}
@@ -671,7 +671,7 @@ def build_three_part(ep: Episode, seg: Segment) -> BuiltPrompt:
 
     # no <Subject N> labels in this layout and no names either (official examples: "the young woman", "the baker")
     sc = ep.scene(seg.scene_id)
-    labels = {cid: designation(ep.char(cid)) for cid in seg.character_ids}
+    labels = {cid: designation(ep.char(cid, seg)) for cid in seg.character_ids}
     labels.update({pid: prompt_name(ep.prop(pid), "prop") for pid in seg.prop_ids})
     labels[sc.id] = prompt_name(sc, "scene")
     speakers = speaker_ids(seg)
@@ -683,7 +683,7 @@ def build_three_part(ep: Episode, seg: Segment) -> BuiltPrompt:
         if d.speaker == "narrator":
             return (f"The narrator ({sid}) says in an off-screen voiceover{delivery_phrase(d)}: {line} "
                     f"while the lips of everyone on screen remain completely closed.")
-        c = ep.char(d.speaker)
+        c = ep.char(d.speaker, seg)
         tag = labels.get(d.speaker) or designation(c)         # heard but not bound to this segment
         who = tag[0].upper() + tag[1:]
         if d.speaker not in voiced and voice_tail(c):          # official: identify the voice where it is first heard
@@ -695,7 +695,7 @@ def build_three_part(ep: Episode, seg: Segment) -> BuiltPrompt:
         return f"{who} ({sid}) says{delivery_phrase(d)}: {line}"
 
     def closure(d: Dialogue) -> str:
-        return f"{labels[d.speaker][0].upper() + labels[d.speaker][1:]} closes {possessive(ep.char(d.speaker))} lips."
+        return f"{labels[d.speaker][0].upper() + labels[d.speaker][1:]} closes {possessive(ep.char(d.speaker, seg))} lips."
 
     # with a first frame the picture carries the look; without one the words after the first mention do
     subjects: list[dict] = []
@@ -709,7 +709,7 @@ def build_three_part(ep: Episode, seg: Segment) -> BuiltPrompt:
         subjects += [{"label": labels[cid], "person": True} for cid in seg.character_ids]
     else:
         for cid in seg.character_ids:
-            subjects.append({"label": labels[cid], "person": True, **unpictured_look(ep.char(cid))})
+            subjects.append({"label": labels[cid], "person": True, **unpictured_look(ep.char(cid, seg))})
     for pid in seg.prop_ids:
         subjects.append({"label": labels[pid], "look": ep.prop(pid).description.strip().rstrip(". ")})
     style = style_list(seg.style)
@@ -767,6 +767,6 @@ def dialogue_cues(ep: Episode, seg: Segment, offset: float) -> list[tuple[float,
         for j, d in enumerate(lines):
             start = offset + bounds[i] + j * span + 0.3
             end = offset + bounds[i] + (j + 1) * span - 0.1
-            name = "旁白" if d.speaker == "narrator" else ep.char(d.speaker).name
+            name = "旁白" if d.speaker == "narrator" else ep.char(d.speaker, seg).name
             cues.append((start, max(end, start + 0.5), name, d.text))
     return cues

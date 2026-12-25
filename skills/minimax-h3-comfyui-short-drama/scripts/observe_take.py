@@ -107,8 +107,12 @@ def check_take(take: Path, raw: dict, i: int) -> tuple[list[str], list[str], dic
     if len(take.resolve().parents) > 2:              # takes/<episode>/<segment>/<take>/<clip>  ->  prompts/<episode>/<segment>.media.json
         places.append(Path("prompts") / take.resolve().parents[2].name / f"{seg['id']}.media.json")
     media_json = next((c for c in places if c.exists()), None)
+    if media_json is not None and not wrong:
+        # the segment's prompt as it is at this moment: written into the storyboard with the acceptance, so that a prompt
+        # built again LATER can be told from one the take was knowingly accepted beside (--stale-ok)
+        rec["_prompt_now"] = take_records.media_inputs_sha(media_json)
     if rec.get("inputs_sha") and media_json is not None and not wrong:
-        now = take_records.media_inputs_sha(media_json)
+        now = rec["_prompt_now"]
         if now and now != rec["inputs_sha"]:
             detail = take_records.what_changed(rec, media_json, take.parent)
             voice = any("voice sample" in d and "was added" in d for d in detail)
@@ -237,13 +241,22 @@ def main():
                      f"at the full canvas gives another take. Make the drafts at the draft size and choose among those;\n"
                      f"  if this size is the one you work at on purpose, add --small-ok.")
         before = (seg.get("observed_end_state") or "").strip()
+        clip_before = (seg.get("accepted_take") or {}).get("sha256")
         seg["status"] = "accepted_with_deviation" if a.deviation else "accepted"
         seg["accepted_take"] = {"path": str(take), "sha256": sha256_file(take), "accepted_at": round(time.time(), 1)}
         for key in ("seed", "inputs_sha", "opens_from"):
             if rec.get(key) is not None and not wrong:
                 seg["accepted_take"][key] = rec[key]
+        if rec.get("_prompt_now") and not wrong:
+            seg["accepted_take"]["prompt_then"] = rec["_prompt_now"]
         state = handover(raw, i)
         if state:
+            # the clip of the segment before, as it is now: the one this take is accepted beside. A sentence can stay the
+            # same when that clip is replaced - the pictures on the two sides of the cut do not
+            beside = (raw["segments"][i - 1].get("accepted_take") or {}).get("sha256") \
+                if str(raw["segments"][i - 1].get("status") or "").startswith("accepted") else None
+            if beside:
+                seg["accepted_take"]["follows_clip"] = beside
             if "opens_from" not in seg["accepted_take"] and not stale:      # a take without that record: taken as made from the state of now
                 prev = raw["segments"][i - 1]
                 seg["accepted_take"]["opens_from"] = {"segment": prev["id"], "sha": take_records.text_sha(state),
@@ -280,6 +293,13 @@ def main():
                           f"(observe_take.py <the {nxt['id']} take> --episode {ep_path} --segment {nxt['id']} --as-planned or --write ... "
                           f"--stale-ok); if not, rebuild {nxt['id']} (build_prompts.py ... --only {nxt['id']}) and make its take again. "
                           f"validate_episode.py warns about it until then.")
+                elif clip_before and clip_before != seg["accepted_take"]["sha256"]:
+                    print(f"CHECK THE CUT: {nxt['id']} is already accepted, and it was accepted beside another clip of {a.segment} than "
+                          f"the one accepted now. The end state reads the same, so {nxt['id']}'s prompt still fits - but the words do "
+                          f"not say where exactly a hand or a shoulder is. Look at {a.segment} -> {nxt['id']} (contact_sheet.py --edl "
+                          f"<edit list> shows both sides of every cut): if they join, confirm it (observe_take.py <the {nxt['id']} "
+                          f"take> --episode {ep_path} --segment {nxt['id']} --as-planned or --write ...); if not, make {nxt['id']}'s "
+                          f"take again. validate_episode.py and project_status.py name it until then.")
             elif cont.startswith("@observed"):
                 first = nxt.get("first_frame")
                 print(f"next: {nxt['id']} opens from this state - rebuild its prompt: build_prompts.py {ep_path} --out <prompts dir> --only {nxt['id']}"

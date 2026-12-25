@@ -88,20 +88,67 @@ def default_font() -> str:
     return have[0] if have else "Noto Sans CJK SC"
 
 
-def wrap(text: str, limit: int = 18) -> str:
-    """At most two lines; break near the middle, preferring a punctuation mark."""
+def wrap(text: str, limit: int = 18, cap: int = 0) -> str:
+    """A line longer than `limit` characters is broken near the middle, preferring a punctuation mark. `cap` is the most
+    characters one line holds in the frame (0 = no bound): no piece gets longer than that, so a line too long for two
+    lines gets a third one instead of running out of the picture."""
     if len(text) <= limit:
         return text
-    mid = len(text) // 2
-    best = min((i for i, ch in enumerate(text) if ch in "，。！？、；：,.!?;: "), key=lambda i: abs(i - mid), default=None)
-    cut = best + 1 if best is not None and abs(best - mid) <= 6 else mid
-    return text[:cut].rstrip() + r"\N" + text[cut:].lstrip()
+    cap = cap or 10 ** 6
+    pieces, rest = [], text
+    for left in range(max(2, -(-len(text) // cap)), 1, -1):          # lines still to fill, this one included
+        mid = len(rest) // left
+        lo, hi = max(1, len(rest) - cap * (left - 1)), min(cap, len(rest) - (left - 1))
+        best = min((i for i, ch in enumerate(rest) if ch in "，。！？、；：,.!?;: " and lo <= i + 1 <= hi),
+                   key=lambda i: abs(i - mid), default=None)
+        cut = best + 1 if best is not None and abs(best - mid) <= 6 else min(max(mid, lo), hi)
+        pieces.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    return r"\N".join(pieces + [rest])
 
 
-def write_ass(path: Path, cues: list[dict], w: int, h: int, font: str, bilingual: bool) -> None:
-    k = h / 1080.0
+def wrap_words(text: str, limit: int) -> str:
+    """The second-language line: broken between words so that no piece is longer than `limit` letters."""
+    out, line = [], ""
+    for word in text.split():
+        if line and len(line) + 1 + len(word) > limit:
+            out.append(line)
+            line = word
+        else:
+            line = f"{line} {word}".strip()
+    return r"\N".join(out + [line])
+
+
+def layout(w: int, h: int, bilingual: bool, margins: tuple | None = None) -> dict:
+    """Type size, margins and line length for a frame of this shape.
+
+    A landscape frame gets the 1080p style scaled by its height (58 px type, 160 px at the sides, the line 64 px above
+    the bottom edge). In a portrait frame the SHORT side sets the type size - scaled by the height, the same style would
+    be 103 px on 1080x1920 and a line of 12 characters would fill the picture from edge to edge - and the margins are
+    those of a phone screen: what a platform draws over the picture (the caption and the account name below, the row of
+    buttons at the right) covers roughly the bottom quarter and a strip at the right, so the line sits 24 % up from the
+    bottom, 5 % in from the left and 13 % in from the right. `margins` = (bottom, left, right) as fractions of the
+    frame, to place it elsewhere."""
+    portrait = h > w
+    k = min(w, h) / 1080.0
     zh, en = int(round(58 * k)), int(round(36 * k))
-    mv_zh = int(round((96 if bilingual else 64) * k))
+    if margins is None and not portrait:
+        left = right = int(w * 160 / 1920)
+        low, high = int(round(52 * k)), int(round((96 if bilingual else 64) * k))
+    else:
+        bottom, l_, r_ = margins if margins is not None else (0.24, 0.05, 0.13)
+        left, right = int(round(w * l_)), int(round(w * r_))
+        low = int(round(h * bottom))
+        high = low + (int(round(44 * k)) if bilingual else 0)
+    room = w - left - right
+    cap = max(4, int(room / zh - 0.5))                   # full-width characters one line holds (half a character spare)
+    return {"k": k, "zh": zh, "en": en, "left": left, "right": right, "mv_zh": high, "mv_en": low,
+            "cap": cap, "limit": min(18, cap), "cap_en": max(8, int(room / (en * 0.55)))}
+
+
+def write_ass(path: Path, cues: list[dict], w: int, h: int, font: str, bilingual: bool, margins: tuple | None = None) -> dict:
+    lay = layout(w, h, bilingual, margins)
+    k, zh, en, mv_zh = lay["k"], lay["zh"], lay["en"], lay["mv_zh"]
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {w}
@@ -112,18 +159,22 @@ YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Zh,{font},{zh},&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,{max(1, round(3 * k))},{max(1, round(1 * k))},2,{int(160 * k)},{int(160 * k)},{mv_zh},1
-Style: En,Arial,{en},&H00F0F0F0,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,{max(1, round(2 * k))},{max(1, round(1 * k))},2,{int(160 * k)},{int(160 * k)},{int(round(52 * k))},1
+Style: Zh,{font},{zh},&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,{max(1, round(3 * k))},{max(1, round(1 * k))},2,{lay["left"]},{lay["right"]},{mv_zh},1
+Style: En,Arial,{en},&H00F0F0F0,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,{max(1, round(2 * k))},{max(1, round(1 * k))},2,{lay["left"]},{lay["right"]},{lay["mv_en"]},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    rows = []
+    rows, long = [], []
     for c in cues:
-        rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},Zh,{c.get('name', '')},0,0,0,,{wrap(c['text'])}")
+        text = wrap(c["text"], lay["limit"], lay["cap"])
+        if text.count(r"\N") > 1:
+            long.append(c)
+        rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},Zh,{c.get('name', '')},0,0,0,,{text}")
         if bilingual and c.get("en"):
-            rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},En,{c.get('name', '')},0,0,0,,{c['en']}")
+            rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},En,{c.get('name', '')},0,0,0,,{wrap_words(c['en'], lay['cap_en'])}")
     path.write_text(head + "\n".join(rows) + "\n", encoding="utf-8-sig")
+    return {**lay, "long": long}
 
 
 def main():
@@ -139,6 +190,10 @@ def main():
     ap.add_argument("--bilingual", action="store_true", help="add the lines' `en` text as a second ASS line")
     ap.add_argument("--font", default=default_font(),
                     help="font for the Chinese line in the .ass (default by platform: Microsoft YaHei / PingFang SC / Noto Sans CJK SC)")
+    ap.add_argument("--margins", metavar="BOTTOM,LEFT,RIGHT",
+                    help="where the line sits in the .ass, as fractions of the frame, e.g. 0.06,0.08,0.08. Default: for a landscape "
+                         "film the 1080p style (0.06 up from the bottom, 0.083 in from each side); for a portrait film 0.24,0.05,0.13 "
+                         "- clear of what a phone platform draws over the bottom quarter and the right edge")
     ap.add_argument("--no-refine", action="store_true",
                     help="keep the recogniser's word times as they are (default: pull each line's start and end to where the "
                          "voice actually rises and falls)")
@@ -146,6 +201,14 @@ def main():
     ap.add_argument("--hint", action="store_true", help="feed the locked text to whisper as a prompt (off by default: it made "
                                                         "whisper-small hallucinate on real takes)")
     a = ap.parse_args()
+    margins = None
+    if a.margins:
+        try:
+            margins = tuple(float(x) for x in a.margins.split(","))
+            if len(margins) != 3 or not all(0 <= x < 0.5 for x in margins):
+                raise ValueError
+        except ValueError:
+            sys.exit(f"--margins takes three fractions below 0.5: BOTTOM,LEFT,RIGHT (e.g. 0.06,0.08,0.08) - got {a.margins}")
 
     edl_path = Path(a.edl)
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
@@ -232,7 +295,8 @@ def main():
     srt = [f"{i}\n{srt_time(c['start'])} --> {srt_time(c['end'])}\n{c['text']}" + (f"\n{c['en']}" if a.bilingual and c.get("en") else "") + "\n"
            for i, c in enumerate(cues, 1)]
     Path(str(out) + ".srt").write_text("\n".join(srt), encoding="utf-8")
-    write_ass(Path(str(out) + ".ass"), cues, int(edl.get("width", 1920)), int(edl.get("height", 1080)), a.font, a.bilingual)
+    fw, fh = int(edl.get("width", 1920)), int(edl.get("height", 1080))
+    lay = write_ass(Path(str(out) + ".ass"), cues, fw, fh, a.font, a.bilingual, margins)
     Path(str(out) + ".cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
     if not a.no_write_back:
         seg_start = {p["id"]: p["start_s"] for p in plan}
@@ -265,6 +329,14 @@ def main():
     note = signals.subtitle_font_note(a.font, any("\u4e00" <= ch <= "\u9fff" for c in cues for ch in c["text"]))
     if note:
         print("WARN ", note)
+    if fh > fw or margins is not None:
+        print(f"layout for {fw}x{fh}: {lay['zh']} px type, a line holds {lay['cap']} characters, the line sits {lay['mv_en']} px above "
+              f"the bottom edge, {lay['left']} px in from the left and {lay['right']} px from the right"
+              + ("" if margins is not None else " (portrait: clear of what a phone platform draws over the picture - --margins places it elsewhere)"))
+    if lay["long"]:
+        print(f"WARN  {len(lay['long'])} line(s) need three rows or more in this {fw}x{fh} frame (one row holds {lay['cap']} "
+              f"characters): " + "; ".join(f"[{c['segment']}] {c['text'][:14]}... ({len(c['text'])} characters)" for c in lay["long"][:4])
+              + ". Three rows cover a lot of a face: shorten the line in the storyboard, or accept it")
     print(f"{len(cues)} cue(s), {review} need review -> {out}.srt / .ass / .cues.json"
           f"{'' if a.no_write_back else ' ; times written back to ' + str(edl_path)}"
           f"  [matching: {'pinyin' if speech.PHONETIC else 'exact characters - pip install pypinyin for homophone-proof matching'}]")

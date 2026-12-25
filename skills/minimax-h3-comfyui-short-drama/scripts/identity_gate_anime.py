@@ -172,7 +172,10 @@ def main():
         ep_path = Path(a.episode)
         ep = json.loads(ep_path.read_text(encoding="utf-8"))
         for c in ep.get("characters", []):
-            paths = [p if p.is_absolute() or p.exists() else ep_path.parent / p for p in map(Path, c.get("reference_images", []))]
+            pics = list(c.get("reference_images", []))           # the person's other looks are the same character
+            for look in (c.get("variants") or {}).values() if isinstance(c.get("variants"), dict) else []:
+                pics += [x for x in (look.get("reference_images") or []) if x not in pics] if isinstance(look, dict) else []
+            paths = [p if p.is_absolute() or p.exists() else ep_path.parent / p for p in map(Path, pics)]
             if paths:
                 refs[c["id"]] = paths
         seg_expect = {s["id"]: list(s.get("character_ids", [])) for s in ep.get("segments", [])}

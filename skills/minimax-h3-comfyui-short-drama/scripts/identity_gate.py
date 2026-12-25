@@ -290,8 +290,13 @@ def load_bible(a, engine: FaceEngine):
         ep_path = Path(a.episode)
         ep = json.loads(ep_path.read_text(encoding="utf-8"))
         for c in ep.get("characters", []):
+            # the person's other looks (a costume, an age) are the same face: their pictures join the entry's own, so a
+            # look whose picture drifted from the frozen face shows up as `bible_inconsistent` for that one person
+            pics = list(c.get("reference_images", []))
+            for look in (c.get("variants") or {}).values() if isinstance(c.get("variants"), dict) else []:
+                pics += [x for x in (look.get("reference_images") or []) if x not in pics] if isinstance(look, dict) else []
             refs[c["id"]] = [str(p if (p.is_absolute() or p.exists()) else ep_path.parent / p)      # JSON folder, or project root
-                             for p in map(Path, c.get("reference_images", []))]
+                             for p in map(Path, pics)]
         for s in ep.get("segments", []):
             seg_expect[s["id"]] = list(s.get("character_ids", []))
             seg_cuts[s["id"]] = [float(sh.get("start", 0)) for sh in s.get("shots", []) if float(sh.get("start", 0)) > 0]

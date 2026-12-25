@@ -63,6 +63,10 @@ def main():
         for f in c.reference_images:
             need(f"character {c.id}: reference image", f)
         need(f"character {c.id}: voice sample", c.voice_reference)
+        for vname, look in (c.variants or {}).items() if isinstance(c.variants, dict) else []:      # the same person in another look
+            for f in (look.get("reference_images") or []) if isinstance(look, dict) else []:
+                if f not in c.reference_images:
+                    need(f"character {c.id}, look {vname}: reference image", f)
     for sc in ep.scenes:
         for f in sc.reference_images:
             need(f"scene {sc.id}: reference image", f)
@@ -79,7 +83,7 @@ def main():
         problems += check_catalog(Path(a.episode), Path(a.catalog))
     # reference-slot budget: 9 images per segment (chars up to 3 each + scene + props); the builder would silently drop extras
     for seg in ep.segments:
-        n = sum(min(3, len(ep.char(c).reference_images)) for c in seg.character_ids)
+        n = sum(min(3, len(ep.char(c, seg).reference_images)) for c in seg.character_ids)
         n += 1 if ep.scene(seg.scene_id).reference_images else 0
         n += sum(1 for p in seg.prop_ids if ep.prop(p).reference_images)
         n += 1 if (seg.mode == "ref2va" and seg.first_frame) else 0

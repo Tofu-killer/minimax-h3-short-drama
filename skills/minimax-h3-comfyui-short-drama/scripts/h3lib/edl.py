@@ -54,7 +54,9 @@ def shape_notes(segments: list, width: int, height: int, fit: str = "") -> list[
         if lost <= 0.10:
             continue
         tall = w / h < width / height
-        cover = f"--fit cover shows only the middle {100 - round(lost * 100)} % of its {'height' if tall else 'width'}"
+        cover = (f"--fit cover shows only {100 - round(lost * 100)} % of its {'height' if tall else 'width'} (the middle; another part "
+                 f"with \"{'focus_y' if tall else 'focus_x'}\" on this entry of the edit list: 0 = the {'top' if tall else 'left'} edge, "
+                 f"1 = the {'bottom' if tall else 'right'} edge)")
         contain = f"--fit contain leaves {round(lost * 100)} % of the frame black ({'left and right' if tall else 'above and below'})"
         out.append(f"{seg.get('id', '?')}: the clip is {size} ({w / h:.2f}:1), the film {width}x{height} ({width / height:.2f}:1) - "
                    + (cover if fit == "cover" else contain if fit == "contain" else f"{cover}; {contain}")
@@ -98,7 +100,8 @@ def mix_is_stale(edl: dict, report_path=None, mix_path=None, edl_path=None) -> s
         sound = rep.get("sound_signature")                      # absent in reports written by an earlier version
         if sound and edl_path is not None and sound != sound_signature(edl, edl_path):
             return (f"{report_path} was mixed before the sound in the edit list changed (the music or an ambience bed - its file or "
-                    f"its settings -, a stem, a level, or the time of a line, which retime_subtitles.py or a hand edit set again): "
+                    f"its settings -, a stem, a level, the time of a line, which retime_subtitles.py or a hand edit set again, a "
+                    f"line's own recording - or the frame size, or the part of the picture a focus_x / focus_y keeps): "
                     f"run mix_episode.py again, then export once more")
         film, film_sha = rep.get("output"), rep.get("output_sha")          # the film itself: replaced, re-encoded, copied over?
         if film and film_sha:
@@ -154,7 +157,10 @@ def sound_signature(edl: dict, edl_path) -> str:
            "segments": [{"id": s.get("id"), "audio": s.get("audio"), "audio_sha": file_sig(s.get("audio")),
                          "nondialogue": s.get("nondialogue"), "nondialogue_sha": file_sig(s.get("nondialogue")),
                          "l_cut": s.get("l_cut"), "j_cut": s.get("j_cut"), "scene": s.get("scene"),
+                         # fields added later count only where they are set: the reports of earlier mixes stay valid
+                         **{k: s[k] for k in ("focus_x", "focus_y") if s.get(k) is not None},
                          "lines": [[ln.get("start"), ln.get("end"), ln.get("gain_db"), bool(ln.get("locked")), ln.get("needs_review")]
+                                   + ([ln["audio"], file_sig(ln["audio"]), ln.get("audio_shift")] if ln.get("audio") else [])
                                    for ln in s.get("lines") or []]}
                         for s in edl.get("segments", [])]}
     return hashlib.sha1(_json.dumps(key, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:12]

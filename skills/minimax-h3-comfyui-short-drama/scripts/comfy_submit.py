@@ -74,6 +74,7 @@ import json
 import math
 import mimetypes
 import re
+import socket
 import statistics
 import sys
 import time
@@ -914,7 +915,14 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
                 and not any(x.get("class_type") in (H3_HIRES, "MMH3SplitUpscale") for x in wf.values()):
             w, h = inp["width"], inp["height"]
             got = w / h
-            if abs(got / RATIOS[ratio] - 1) > 0.03:              # the grid sizes (1344x768, 960x544 ...) are within 2%: the mix crops them
+            if abs(got / RATIOS[ratio] - 1) > 0.03 and abs((h / w) / RATIOS[ratio] - 1) <= 0.03:
+                # the same canvas turned on its side is the episode's shape (1344x768 for a 9:16 episode)
+                nid = next((k for k, x in wf.items() if x is v), "<the H3 node>")
+                kept = round(100 * min(got, RATIOS[ratio]) / max(got, RATIOS[ratio]))
+                out.append(f"the canvas {w}x{h} lies the other way than the episode ({ratio}): make the take in the episode's shape - "
+                           f"--set {nid}.width={h} --set {nid}.height={w} (the same number of pixels, turned). Brought to {ratio} in "
+                           f"the edit instead, a {w}x{h} take keeps {kept} % of its {'width' if got > RATIOS[ratio] else 'height'}")
+            elif abs(got / RATIOS[ratio] - 1) > 0.03:            # the grid sizes (1344x768, 960x544 ...) are within 2%: the mix crops them
                 if got < RATIOS[ratio]:                          # taller than the episode: rows come off
                     keep = int(round(w / RATIOS[ratio] / 2)) * 2
                     how = f"crop {(h - keep) // 2} px top and bottom to {w}x{keep}, then scale"
@@ -1077,6 +1085,24 @@ def enlargement_advice(wf: dict, first_pass: tuple | None = None) -> list[str]:
     return out
 
 
+def turned_second_pass(wf: dict, first_pass: tuple | None = None) -> str:
+    """A second pass whose target size lies the other way than its first pass - a portrait take into the workflows' own
+    landscape 1920x1088. `first_pass` = (width, height) of the take a kept latent belongs to; without it the canvas on
+    the H3 node counts. '' when there is nothing to say."""
+    canvas = next((literals(wf, v.get("inputs", {})) for v in wf.values() if v.get("class_type") in (H3_REF, H3_I2V, H3_EMPTY)), {})
+    cw, ch = first_pass or (canvas.get("width"), canvas.get("height"))
+    for k, v in wf.items():
+        if v.get("class_type") not in (H3_HIRES, "H3LatentUpscaleLBH"):
+            continue
+        lit = literals(wf, v.get("inputs", {}))
+        w, h = lit.get("width"), lit.get("height")
+        if all(isinstance(x, int) and x > 0 for x in (w, h, cw, ch)) and (cw - ch) * (w - h) < 0:
+            return (f"{v['class_type']} [{k}] is set to {w}x{h} ({'landscape' if w > h else 'portrait'}), the first pass is {cw}x{ch} "
+                    f"({'landscape' if cw > ch else 'portrait'}): the second pass would press the picture into a frame of the other "
+                    f"shape. Turn the target - add --set {k}.width={h} --set {k}.height={w} - and run the preview again")
+    return ""
+
+
 STILL_SIZES = {(1024, 1024): "bust / face", (1024, 1536): "full body", (2688, 1536): "scene master / nine-grid", (2048, 2048): "prop",
                (1344, 768): "first frame / keyframe on the default canvas", (1536, 864): "first frame on the true 16:9 canvas",
                (864, 480): "first frame of a preview",
@@ -1132,6 +1158,9 @@ def job_steps(wf: dict) -> int:
     return 0
 
 
+ESTIMATED: dict = {}                 # the last estimate as numbers, for --plan-json
+
+
 def estimate(history: list[tuple[float, int, int, int]], frames: int, pixels: int, steps: int, n: int, where: str) -> str:
     """history: (seconds, frames, pixels, steps) of finished takes. Scaled to this job's size when the sizes are
     known; takes made with another step count (the same file with the Turbo switch off) are scaled by the steps."""
@@ -1151,6 +1180,7 @@ def estimate(history: list[tuple[float, int, int, int]], frames: int, pixels: in
         per = statistics.median(h[0] for h in history)
         note = (f"median of {len(history)} finished take(s) {where}; frame count or canvas is not known for both, "
                 f"so this is not scaled{by_steps}")
+    ESTIMATED.update(seconds_per_take=round(per, 1), basis=note)
     return f"about {per * n / 60:.1f} min at {per:.0f}s per take ({note})"
 
 
@@ -1741,13 +1771,31 @@ def lookup_stable(server, pid) -> tuple[str, dict | None]:
     return state, entry
 
 
+def listening(server: str) -> bool:
+    """Is anything accepting connections at the server's address? A ComfyUI that is busy still is - its answer only
+    comes late. A refused connection means the program is no longer running."""
+    u = urllib.parse.urlparse(server if "//" in server else "http://" + server)
+    try:
+        with socket.create_connection((u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)), timeout=5):
+            return True
+    except OSError:
+        return False
+
+
 def wait(server, pid, poll, timeout):
     t0 = time.time()
-    misses = 0
+    misses = gone = 0
     while time.time() - t0 < timeout:
         state, entry = lookup(server, pid)
         if state == "done":
             return entry
+        if state == "unreachable" and _is_local(server) and not listening(server):
+            gone += 1                                     # not slow: closed. Its queue lived in memory and went with it
+            if gone >= 5:
+                die(f"ComfyUI at {server} is not running any more (nothing has been listening there for {gone} checks in a "
+                    f"row): job {pid} went with it. Start ComfyUI and run the same command again - the take is queued anew", 1)
+        else:
+            gone = 0
         if state == "lost":
             misses += 1                                   # between "leaves the queue" and "enters history" there is a gap
             if misses >= 3:
@@ -1781,6 +1829,22 @@ def main_file(files: list[Path]) -> str:
     return (videos or files or [Path("")])[0].name
 
 
+def result_files(run: dict) -> list[str]:
+    """The files that make a take a take: what it saved, without the first-pass latent kept beside it (--keep-latent).
+    The latent only serves a later second pass; deleted to free the disk, it leaves a take that is still made."""
+    files = [str(f) for f in run.get("files") or []]
+    return [f for f in files if not f.lower().endswith(".latent")] or files
+
+
+def latent_gone(dest: Path) -> bool:
+    """True when the take's record lists kept latent files that are no longer in the folder."""
+    try:
+        run = json.loads((dest / "run.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return any(str(f).lower().endswith(".latent") and not Path(f).exists() for f in run.get("files") or [])
+
+
 def take_state(dest: Path, fp: str) -> str:
     """done | resume | pending | new   (pending: the folder holds the handle of ANOTHER job that was never collected)"""
     run_json, handle = dest / "run.json", dest / "handle.json"
@@ -1788,7 +1852,7 @@ def take_state(dest: Path, fp: str) -> str:
         try:
             run = json.loads(run_json.read_text(encoding="utf-8"))
             if run.get("fingerprint") == fp and run.get("status") == "success" and run.get("files") \
-                    and all(Path(f).exists() for f in run["files"]):
+                    and all(Path(f).exists() for f in result_files(run)):
                 return "done"
         except json.JSONDecodeError:
             pass
@@ -1814,15 +1878,18 @@ def earlier_attempt(dest: Path, fp: str) -> str:
     if run.get("fingerprint") != fp:
         return ""
     if run.get("status") == "success":
+        if all(Path(f).exists() for f in result_files(run)):
+            return "this take finished before (--force makes it again)"
         return "this take finished before but its files are no longer in the folder"
     why = str(run.get("error") or run.get("status") or "it did not finish")
     return f"the earlier attempt of this take failed ({why[:140]})"
 
 
-def accepted_in(dest: Path) -> str:
+def accepted_in(dest: Path, found: list | None = None) -> str:
     """'<segment> in <storyboard file>' when a storyboard of this project records a file in this take folder as the
     accepted take, else ''. The storyboards are looked for where the project keeps them: episodes/*.json below the
-    folder the command runs in. Acceptance is written into the storyboard only, so the take folder itself cannot say."""
+    folder the command runs in. Acceptance is written into the storyboard only, so the take folder itself cannot say.
+    `found`, when given, receives the recorded file itself (it may be gone from the disk)."""
     try:
         here = dest.resolve()
     except OSError:
@@ -1841,6 +1908,8 @@ def accepted_in(dest: Path) -> str:
             for base in ([Path()] if rel.is_absolute() else [Path.cwd(), ep.resolve().parent.parent]):
                 try:
                     if (base / rel).resolve().parent == here:
+                        if found is not None:
+                            found.append((base / rel).resolve())
                         return f"{seg.get('id', '?')} in {ep.as_posix()}"
                 except OSError:
                     continue
@@ -2036,6 +2105,10 @@ def main():
     ap.add_argument("--no-preflight", action="store_true")
     ap.add_argument("--preflight-only", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="print the batch (what is new / resumable / already done) and stop")
+    ap.add_argument("--plan-json", metavar="FILE",
+                    help="also write the preview to this file, for a program to read (queue_episode.py does): the batch id, and "
+                         "per take its seed, folder, state, the note printed for it, whether another run in its folder would "
+                         "give way, and the id that confirms that take alone")
     ap.add_argument("--confirm", help="run only if the batch id printed by --dry-run is still this one")
     ap.add_argument("--force", action="store_true", help="run takes again even when an identical finished take exists")
     ap.add_argument("--log", help="append one row per take to this CSV (e.g. logs/takes.csv)")
@@ -2061,8 +2134,8 @@ def main():
         except (OSError, json.JSONDecodeError) as e:
             die(f"cannot read {a.media}: {e}")
         ratio = meta_in.get("ratio")
+        beside = Path(a.media).parent
         if not a.out:
-            beside = Path(a.media).parent
             if (beside / "run.json").exists() or (beside / "handle.json").exists():      # a take's own copy: file next to that take
                 a.out = str(beside.parent)
             else:
@@ -2070,6 +2143,13 @@ def main():
         if not a.tag:                    # a second-pass workflow files its takes beside the drafts, never over them
             refine = any(str(v.get("class_type", "")).startswith(SECOND_PASS[:4]) for v in wf.values() if isinstance(v, dict))
             a.tag = str(meta_in.get("segment", "take")) + ("_refine" if refine else "")
+            # ... and beside the take it works on: the second pass of s01_b_1003 is s01_b_refine_1003, not s01_refine_1003,
+            # where the second pass of s01_1003 (the take made before the segment was drawn again) may already be
+            took = Path(a.from_latent).name if a.from_latent else beside.name if (beside / "run.json").exists() else ""
+            own = re.sub(r"_\d+$", "", took)
+            if refine and own and own != str(meta_in.get("segment")) and own.startswith(str(meta_in.get("segment", "")) + "_") \
+                    and not own.endswith("_refine"):
+                a.tag = own + "_refine"
     if not a.out:
         die("--out is required when there is no --media to derive it from")
     a.tag = a.tag or "take"
@@ -2150,9 +2230,13 @@ def main():
     # something gives way to it there - another run's files moved into _prev_, or a finished take made again by --force.
     # (Not the state as such: a confirmed batch that was interrupted is collected by the same command, same id.)
     for p in plan:
-        over = p["state"] == "new" and holds_earlier_run(p["dest"]) and not earlier_attempt(p["dest"], p["fp"])
+        tried = earlier_attempt(p["dest"], p["fp"]) if p["state"] == "new" else ""
+        over = p["state"] == "new" and holds_earlier_run(p["dest"]) and not tried
         again = bool(a.force) and take_state(p["dest"], p["fp"]) == "done"
-        p["lands"] = f"{p['fp']}>{p['dest'].resolve()}" + (">over" if over else "") + (">again" if again else "")
+        gone = "no longer in the folder" in tried        # it was finished when a preview last showed it: now it would run
+        p["lands"] = f"{p['fp']}>{p['dest'].resolve()}" + (">over" if over else "") + (">again" if again else "") \
+            + (">gone" if gone else "")
+        p["over"] = over
     batch_id = hashlib.sha256("|".join(p["lands"] for p in plan).encode()).hexdigest()[:12]
     view = effective(wf)                 # what will really run: switches followed, unused branches left out
     h3_id = a.h3_node or next((k for k, v in view.items() if v.get("class_type") in (H3_REF, H3_I2V)), "")
@@ -2210,6 +2294,9 @@ def main():
         if kept:
             notes = [n for n in notes if "enlarges the first pass" not in n] \
                 + enlargement_advice(view, tuple(int(x) for x in kept.split("x")))
+    turned = turned_second_pass(view, tuple(int(x) for x in kept.split("x")) if a.from_latent and kept else None)
+    if turned:
+        die(f"nothing queued: {turned}")
     for line in notes:
         print("  advice: " + line)
     print(f"  output folder: {out}")
@@ -2217,7 +2304,11 @@ def main():
     warned = 0
     two_pass = any(str(v.get("class_type", "")).startswith(SECOND_PASS[:4]) for v in view.values())
     for p in plan:
-        note = {"done": "already finished with identical inputs - skipped", "resume": "was queued before - will be collected, not resubmitted",
+        note = {"done": "already finished with identical inputs - skipped"
+                        + ("; its kept latent is no longer in the folder (deleted?): the clip stands, and a second pass of it now "
+                           "starts from the seed (the refine workflow with --seed, references/quality-pipeline.md section 2) "
+                           "instead of --from-latent" if p["state"] == "done" and latent_gone(p["dest"]) else ""),
+                "resume": "was queued before - will be collected, not resubmitted",
                 "new": "will be queued",
                 "pending": "NOT queued: a job queued into this folder earlier (other settings or inputs than this command) was never "
                            "collected - it may still be running, or be finished on the server. Fetch it first: "
@@ -2232,10 +2323,21 @@ def main():
                         "cleared): it will be queued again - a full new run")
         if p["state"] == "new" and holds_earlier_run(p["dest"]):
             before = earlier_attempt(p["dest"], p["fp"])
-            if before:                                    # the same take, tried before
+            recorded: list = []
+            chosen = accepted_in(p["dest"], recorded)
+            clip_there = chosen and recorded and recorded[0].is_file()       # the accepted clip itself, not a copy beside it
+            if before and chosen and clip_there:          # --force on the take the film is made of
+                note += (f"; WARNING: this folder holds the ACCEPTED take of {chosen}, and {before.split(' (')[0]}: made again, its "
+                         f"files move into _prev_... inside the folder and the storyboard records a clip that is no longer where it "
+                         f"says (the new file is not the same file, even from the same seed). Give this run its own --tag "
+                         f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
+            elif before and chosen:                       # the accepted clip itself is gone: this is how it comes back
+                note += (f"; {before} - it runs again, the old record moves into _prev_... inside the folder. This was the ACCEPTED "
+                         f"take of {chosen}: the new clip comes from the same inputs but is another file - look at it and accept "
+                         f"it again (observe_take.py)")
+            elif before:                                  # the same take, tried before
                 note += f"; {before} - it runs again, the old record moves into _prev_... inside the folder"
             else:
-                chosen = accepted_in(p["dest"])
                 if chosen:                                # the storyboard, the edit and the next segment rest on that file
                     note += (f"; WARNING: this folder holds the ACCEPTED take of {chosen} (another workflow or other inputs than "
                              f"this run) - its files would be moved into _prev_... inside the folder, and the storyboard would "
@@ -2253,12 +2355,24 @@ def main():
             note += same_seed_note(out, p["dest"], p["seed"], inputs_sha, first_pass_signature(view), refine=two_pass,
                                    server_version=version)
         print(f"  seed {p['seed']:<12} {p['dest']}  [{p['state']}] {note}")
+        p["note"] = note
         warned += "WARNING:" in note and p["state"] != "done"
         if "WARNING:" in note:           # goes into the take's record: what is made in spite of it stays marked
             p["warning"] = note.split("WARNING:", 1)[1].strip()
     if not snodes:
         print("  note: this workflow has no `seed` / `noise_seed` the script can read (none at all, or one computed by another node): "
               "the take is filed as seed 0 - with a plain number on the seed input, takes are filed by seed")
+    if a.plan_json:                      # a take run alone (--seed <its seed> --batch 1) has the id given as its `confirm`
+        Path(a.plan_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.plan_json).write_text(json.dumps({
+            "batch_id": batch_id, "workflow": str(a.workflow), "out": out.as_posix(), "tag": a.tag, "frames": frames,
+            "pixels": pixels, "steps": steps, "second_pass": two_pass, "server_answers": version is not None,
+            "seconds_per_take": ESTIMATED.get("seconds_per_take") if todo else None, "estimate_basis": ESTIMATED.get("basis", ""),
+            "takes": [{"seed": p["seed"], "folder": p["dest"].as_posix(), "state": p["state"], "warning": p.get("warning", ""),
+                       "fingerprint": p["fp"],
+                       "replaces_another_run": bool(p.get("over")), "note": p.get("note", ""),
+                       "confirm": hashlib.sha256(p["lands"].encode()).hexdigest()[:12]} for p in plan]},
+            ensure_ascii=False, indent=1), encoding="utf-8")
     if warned:
         print(f"  !! {warned} take(s) above carry a WARNING: read that line and change the command as it says (the new preview "
               f"gets a new batch id) - confirm this one only if what the warning describes is what you want")

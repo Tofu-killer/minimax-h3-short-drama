@@ -73,6 +73,9 @@ python <skill>/scripts/comfy_submit.py $W/h3_ref2va_sage_refine.api.json --media
 #    那条草稿是 --stale-ok 采纳的（它之后提示词改过）：把 --media 换成它自己留的那份 takes/ep01/s01/s01_1002/media.json
 #    草稿当时没加 --keep-latent：去掉 --from-latent，改给 --seed 1002（一采按同 seed 重跑一遍）
 #    i2va / fl2va / t2va 段同理：草稿 h3_fl2va_sage.api.json，精修 h3_fl2va_sage_refine.api.json
+#    那条草稿的 .latent 已经删了（腾磁盘）：片段本身没事，这里同样去掉 --from-latent、改给 --seed
+#    竖屏的集（草稿带 --set 136.width=768 --set 136.height=1344）：精修的目标也要转过来，预览会拒绝并写出要加的两个 --set
+#    整集的草稿或精修排成一队、无人值守地跑：scripts/queue_episode.py（references/local-stack-and-acceleration.md §5c）
 
 # 4. 定妆照：6 个 seed，1024×1024（改尺寸：--set 459:456.width=1024 --set 459:456.height=1536）
 python <skill>/scripts/comfy_submit.py $W/qwen21_t2i.api.json --set 459:452.prompt=@bible/prompts/lin_lan_bust.txt --batch 6 --seed 1 --out bible/candidates/lin_lan --tag bust --dry-run

@@ -18,6 +18,9 @@ Folders are found by the names the other scripts use: prompts/<episode>, takes/<
 edit/<episode>.edl.json, final/<episode>.mp4 (<episode> = the storyboard's file name without .json). Give another
 place with --prompts / --takes / --selects / --edl / --final. Run it from the project root.
 
+A second edit list of the same episode (the 9:16 version: --edl edit/<episode>_9x16.edl.json) is another film: its
+subtitles and its mix are looked for, and proposed, under that list's own name (subs/<episode>_9x16, final/<episode>_9x16.mp4).
+
 It reports what the files say. Whether a picture is good or a take is the right one is not something it can see.
 """
 from __future__ import annotations
@@ -63,6 +66,25 @@ def option(as_typed: str) -> str:
 
 def py(script: str) -> str:
     return f"python {cli(HERE / script)}"
+
+
+def second_pass_target(workflow: Path) -> tuple[str, int, int]:
+    """(node id, width, height) of the node that holds a refine workflow's target size."""
+    try:
+        wf = json.loads(Path(workflow).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "300", 1920, 1088
+    for k, v in wf.items():
+        inp = v.get("inputs", {}) if isinstance(v, dict) else {}
+        if v.get("class_type") in ("H3HiresFix", "H3LatentUpscaleLBH") and isinstance(inp.get("width"), int) and isinstance(inp.get("height"), int):
+            return k, inp["width"], inp["height"]
+    return "300", 1920, 1088
+
+
+def args_of(command: str) -> list[str]:
+    """The arguments of a command as this script prints it (what follows `python <script>`), as a list - cli() and
+    option() read backwards, for a program that runs the command instead of a person who pastes it."""
+    return [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t for t in re.findall(r'"[^"]*"|\S+', command)][2:]
 
 
 def is_url(f: str) -> bool:
@@ -140,6 +162,9 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
         second = bool(rec.get("second_pass") or rec.get("from_latent")) or "refine" in Path(str(rec.get("workflow") or "")).name \
             or "_refine" in name
         (passes if second else drafts).append((name, rec))
+    # a draft is a clip that can be looked at: a record whose clip was deleted (to free the disk) is counted apart
+    rep["drafts_without_clip"] = [n for n, r in drafts if not ((main_clip(folder / n, r) or folder / n / "-").exists())]
+    drafts = [(n, r) for n, r in drafts if n not in rep["drafts_without_clip"]]
     rep["drafts"] = [n for n, _r in drafts]
     # queued and never fetched (the script was stopped, the conversation lost): invisible to everything that reads records
     rep["pending"] = [{"take": n, "folder": str(folder / n), "seed": h.get("seed"), "queued_at": h.get("queued_at")}
@@ -157,6 +182,25 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
                            "deviations": [str(d) for d in raw_seg.get("accepted_deviations") or []],
                            # the file was replaced since it was accepted: everything built on it was built on something else
                            "changed": bool(p.exists() and acc.get("sha256") and take_records.sha256_file(p) != acc["sha256"])}
+        if current and acc.get("inputs_sha") and current != acc["inputs_sha"] and rep["prompt"] == "kept":
+            # two ways there: the take was accepted although its prompt had already moved on (observe_take.py --stale-ok: a
+            # decision, the take stays), or the prompt was built again AFTER the acceptance (the segment is being made again).
+            # The acceptance records the prompt of that moment; a storyboard written before it did is read by the file times
+            then = acc.get("prompt_then")
+            try:
+                later = (prompts / f"{seg.id}.media.json").stat().st_mtime > float(acc.get("accepted_at") or 0) + 1.0
+            except (OSError, TypeError, ValueError):
+                later = False
+            if (then != current) if then else later:
+                rep["prompt"] = "rebuilt"
+                rep["prompt_note"] = ("built again after the take was accepted (build_prompts.py --only): the accepted take was made "
+                                      "from the prompt before it")
+                rep["redrafts"] = [n for n, r in drafts if r.get("inputs_sha") == current and n != p.parent.name]
+            else:
+                rep["prompt"] = "moved_on"
+                rep["prompt_note"] = ("not the prompt the accepted take was made from - the take was accepted as it is, with the "
+                                      "prompt already built again (--stale-ok): it stays, and a second pass takes the media.json "
+                                      "kept in its folder")
     rep["second_passes"] = []
     base = (take_records.accepted_record(acc, ep_path) or {}) if accepted else {}
     if accepted:
@@ -270,9 +314,25 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
         left = (f"; {way['draft'][5]} was also made with " + " ".join(f"--set {cli(o)}" for o in way["draft"][7])
                 + ", not repeated here - add it when it is how the whole episode is made, leave it when it was for that one segment") \
             if way["draft"][7] else ""
+        origin = way["draft"][8] if len(way["draft"]) > 8 else ""       # borrowed from another episode of the project
         as_before = (" (workflow" + (f", size and {' / '.join(names)}" if names else " and size")
                      + (f" as in the accepted take {way['draft'][5]}" if way["draft"][6]
-                        else " as in the drafts this project already has") + left + ")")
+                        else " as in the drafts this project already has" if not origin else f" as in the latest draft, {way['draft'][5]},")
+                     + (f" of {origin} - this episode has no take of its own yet" if origin else "") + left + ")")
+    ratio = str((ways or {}).get("ratio") or "")
+    if "draft" not in way and ratio in ("9:16", "3:4"):
+        # no take yet to copy the way from, and a portrait episode: the workflows' own canvas lies the other way. Turned
+        # on its side it is the same number of pixels (1344x768 -> 768x1344)
+        try:
+            flow = json.loads(draft_wf.read_text(encoding="utf-8"))
+            nid, cw, ch = next((k, v["inputs"]["width"], v["inputs"]["height"]) for k, v in flow.items()
+                               if str(v.get("class_type", "")).startswith("MiniMaxH3") and isinstance(v.get("inputs", {}).get("width"), int)
+                               and isinstance(v["inputs"].get("height"), int))
+        except (OSError, json.JSONDecodeError, StopIteration, KeyError):
+            nid = ""
+        if nid and cw > ch and ratio == "9:16":
+            draft_sets = f" --set {nid}.width={ch} --set {nid}.height={cw}"
+            as_before = f" (the canvas turned for a {ratio} episode: {ch}x{cw}; with Sage installed: the _sage file)"
     refine_wf, refine_sets = FLOWS / (draft_wf.name.replace(".api.json", "_refine.api.json")), ""
     if not refine_wf.exists():
         refine_wf = FLOWS / f"{family}_refine.api.json"
@@ -281,6 +341,14 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
             refine_wf = FLOWS / way["refine"][0]
         refine_sets = "".join(f" --set {o}" for o in way["refine"][1])
     log = " --log logs/takes.csv"            # every take goes into the takes log (qc-and-assembly.md)
+    # comfy_submit.py files a take under takes/<name of the prompts folder>/<segment>; an overview read with another
+    # --takes says where, or the drafts would land beside the folder it is looking at
+    try:
+        elsewhere = takes.resolve() != (Path("takes") / prompts.resolve().name).resolve()
+    except OSError:
+        elsewhere = False
+    draft_head = f"{py('comfy_submit.py')} {cli(draft_wf)} --media {cli(media)}" + (f" --out {cli(takes / sid)}" if elsewhere else "")
+    draft_tail = f" --keep-latent{draft_sets}{draft_more}{log}"
     if rep.get("pending"):               # before anything else: a new job would queue behind it, and it may be the take wanted
         return (f"fetch the job(s) queued earlier and never collected: {py('comfy_submit.py')} --collect "
                 + " ".join(cli(Path(x["folder"])) for x in rep["pending"])
@@ -300,6 +368,9 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
         return "fix what stops the build (see the prompt line), then build the prompts again"
     if not rep["accepted"]:
         good = [d for d in rep["drafts"] if d not in rep["drafts_out_of_date"]]
+        held = bool((rep.get("unread_shot") or rep.get("first_check")) and not good)
+        if not before and not held:          # what queue_episode.py runs unattended: this command, the seeds are its own
+            rep["gpu_step"] = {"kind": "draft", "args": args_of(draft_head + draft_tail)}
         if rep.get("unread_shot") and not good:      # the prompt is built, from a first shot nobody has read again
             return ("before any draft: re-read this segment's first shot (the `shot 1` line above), edit it in the storyboard where "
                     f"it no longer follows, and build the prompts again: {py('build_prompts.py')} {cli(ep_path)} --out {cli(prompts)}"
@@ -310,8 +381,7 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
                     f"{py('plan_stills.py')} {cli(ep_path)} lists it under MAKE AGAIN), or, if it still fits: "
                     f"{py('plan_stills.py')} {cli(ep_path)} --fits {rep['first_check']['picture']}")
         if not good:
-            return before + (f"make drafts: {py('comfy_submit.py')} {cli(draft_wf)} --media {cli(media)} --batch 3 --keep-latent"
-                             f"{draft_sets}{draft_more}{log} --dry-run"
+            return before + (f"make drafts: {draft_head} --batch 3{draft_tail} --dry-run"
                              + (as_before if as_before else " (with Sage installed: the _sage file)")
                              + ", then the same command with --confirm <batch id>")
         unanchored = (f" These drafts were made without a voice sample ({voice_first(voices)}): the voice in them is not anchored - "
@@ -332,7 +402,27 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
                 f"again - {py('observe_take.py')} {cli(Path(rep['accepted']['file']))} --episode {cli(ep_path)} --segment {sid}")
     if rep.get("join"):
         return (f"look at the cut from the segment before: {rep['join']}")
+    if rep["prompt"] == "rebuilt":           # the segment is being made again: the accepted take belongs to the prompt before
+        back = (f"To stay with {rep['accepted']['take']} instead: write the storyboard back as that take was made and build this "
+                f"prompt again ({py('build_prompts.py')} {cli(ep_path)} --out {cli(prompts)} --only {sid})")
+        again_ = rep.get("redrafts") or []
+        if again_:
+            globs = " ".join(f'"{(takes / sid / n).as_posix()}/*.mp4"' for n in again_[:6])
+            return (f"{len(again_)} draft(s) were made from the rebuilt prompt ({', '.join(again_[:4])}{' ...' if len(again_) > 4 else ''}): "
+                    f"look at them and accept one in place of {rep['accepted']['take']}. Checks (SKILL.md step 7): {py('qc_probe.py')} "
+                    f"{globs} --episode {cli(ep_path)} --out qc/probe; {py('qc_dialogue.py')} --episode {cli(ep_path)} --targets {globs} "
+                    f"--out qc/dialogue; {py('contact_sheet.py')} {globs} --episode {cli(ep_path)}. Write the chosen one back: "
+                    f"{py('observe_take.py')} <the clip> --episode {cli(ep_path)} --segment {sid}. {back}")
+        tag = next((f"{sid}_{c}" for c in "bcdefgh" if not any((takes / sid).glob(f"{sid}_{c}_*"))), f"{sid}_h")
+        if not before:
+            rep["gpu_step"] = {"kind": "draft", "args": args_of(f"{draft_head} --tag {tag}{draft_tail}")}
+        return (before + f"make drafts from the rebuilt prompt, beside the accepted take: {draft_head} --tag {tag} --batch 3{draft_tail} "
+                f"--dry-run{as_before}, then the same command with --confirm <batch id>. The tag is what keeps them apart: without "
+                f"one, a new take with the accepted take's seed would go into that take's folder. {back}")
     mine = sorted((p for p in rep["second_passes"] if p["of_accepted"]), key=lambda p: p.get("when") or 0)     # the latest last
+    # (3e) a second pass whose clip was deleted is a record, not a clip that can go into the edit
+    lost = [p for p in mine if not (p["file"] and Path(p["file"]).exists())]
+    mine = [p for p in mine if p not in lost]
     odd = [p for p in mine if p.get("mismatch")]
     mine = [p for p in mine if not p.get("mismatch")]
     again = (f"the second pass there is ({odd[-1]['take']}) did not run the way the accepted take was made "
@@ -367,12 +457,17 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
             own_sets += " --set 300.steps_override=0"
         if not refine_sets:                  # a draft that is not 1344x768: the workflow's own 1920x1088 target is not for it
             made = re.search(r"(\d+)x(\d+), \d+ frames", str(made_rec.get("first_pass")))
-            if made and (int(made.group(1)), int(made.group(2))) not in ((1344, 768), (768, 1344)):
+            tid, own_w, own_h = second_pass_target(refine_wf)
+            if made and (int(made.group(1)), int(made.group(2))) == (768, 1344) and own_w > own_h \
+                    and f"{tid}.width" not in own_sets:
+                # the default canvas turned on its side: the workflow's own target turned the same way
+                own_sets += f" --set {tid}.width={own_h} --set {tid}.height={own_w}"
+            elif made and (int(made.group(1)), int(made.group(2))) not in ((1344, 768), (768, 1344)):
                 dw, dh = int(made.group(1)), int(made.group(2))
                 tw = max(32, round(dw * 10 / 7 / 32) * 32)
                 th = max(32, round(tw * dh / dw / 32) * 32)
-                target = (f" - this draft is {dw}x{dh}: the workflow's own second-pass target (1920x1088) belongs to 1344x768 drafts. "
-                          f"Give yours, about 1.4 times the draft in multiples of 32: --set 300.width={tw} --set 300.height={th}")
+                target = (f" - this draft is {dw}x{dh}: the workflow's own second-pass target ({own_w}x{own_h}) belongs to 1344x768 drafts. "
+                          f"Give yours, about 1.4 times the draft in multiples of 32: --set {tid}.width={tw} --set {tid}.height={th}")
         seed_of = rep["accepted"]["seed"] if rep["accepted"].get("seed") is not None \
             else "<the seed this clip was made with - nothing on disk records it>"
         refine = (f"{py('comfy_submit.py')} {cli(refine_wf)} --media {cli(own if own.exists() else media)} "
@@ -398,20 +493,43 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
             return (f"put it into the edit: {edl_cmd}{cli(rep['accepted']['file'])}"
                     + (" - the edit list holds another clip for this segment (the edit line above)" if rep["edit"] else "")
                     + f". No second pass first: {unrecorded}")
+        # the same command for queue_episode.py - when it can run as it stands: the take's seed or latent is on record
+        # (a draft of another size waits for its target size, a clip without a record has no second pass here)
+        runs = (has_latent or rep["accepted"].get("seed") is not None) and not target \
+            and not (not made_rec and not has_latent and rep["accepted"].get("seed") is None)
+        core = refine.split(" --dry-run", 1)[0]
         if again:                           # --tag: beside the one there is, so that the two can be compared
+            if runs:
+                rep["gpu_step"] = {"kind": "refine", "args": args_of(f"{core} --tag {sid}_refine_b")}
             return (again + refine.replace(" --dry-run", f" --tag {sid}_refine_b --dry-run", 1)
                     + f" - or, if {odd[-1]['take']} is the clip you want, accept it as it is: {py('observe_take.py')} "
                       f"{cli(odd[-1]['file'])} --episode {cli(ep_path)} --segment {sid}")
         if rep["edit"] and rep["edit"]["level"] != "WARN":      # the draft is in the edit: a decision, not an open step
+            if runs:                         # ... so a queue refines it only when the segment is named
+                rep["gpu_step"] = {"kind": "refine", "args": args_of(core), "optional": True}
             plain = (" (it was saved without --crf, at ComfyUI's own file quality: references/quality-pipeline.md section 2 tells "
                      "how to save the same take again with --crf 16)") if rep["edit"].get("crf") == "" else ""
+            draft_size = clip_size(Path(rep["accepted"]["file"]))
+            if rep["edit"]["level"] == "note" and rep["edit"]["size"] and draft_size and rep["edit"]["size"] != draft_size:
+                # a copy whose take folder is gone (deleted to free the disk): by its size it is not the draft
+                rep["optional"] = (f"no second pass of this take is on record, and the clip in the edit ({rep['edit']['size']}) is not the "
+                                   f"accepted draft ({draft_size}) - most likely a second pass whose take folder was deleted: then "
+                                   f"nothing more is needed here (the copy in the edit is the only one left - keep it). To make a "
+                                   f"second pass again: {refine}")
+                return ""
             rep["optional"] = f"no second pass: the draft is in the edit as it is{plain}. To refine it after all: {refine}"
             return ""
         edl_cmd = f"{py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} --out {cli(edl_path)} --pick {sid}="
+        if runs:
+            rep["gpu_step"] = {"kind": "refine", "args": args_of(core)}
         if rep["edit"]:                                         # the edit list has this segment, with a clip that is not this take
             return (f"refine the accepted take: {refine} - the edit list holds another clip for this segment (the edit line above), so "
                     f"afterwards put the refined clip in its place: {edl_cmd}<the refined clip>; to use the accepted draft as it is: "
                     f"{edl_cmd}{cli(rep['accepted']['file'])}")
+        if lost:                            # made before, the clip deleted since: the same command makes it again
+            return (f"the second pass {lost[-1]['take']} is on record but its clip is no longer on disk: run it again - {refine} "
+                    f"(the preview says `this take finished before but its files are no longer in the folder`), then "
+                    f"{edl_cmd}<the refined clip>; or put the draft into the edit as it is: {edl_cmd}{cli(rep['accepted']['file'])}")
         return f"refine the accepted take: {refine} (or put the draft into the edit as it is: {edl_cmd}{cli(rep['accepted']['file'])})"
     if not rep["edit"]:
         return (f"put it into the edit: {py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} --out {cli(edl_path)} "
@@ -439,7 +557,8 @@ def main():
     ap.add_argument("--takes", help="default: takes/<name of the prompts folder>")
     ap.add_argument("--selects", help="default: selects/<episode>")
     ap.add_argument("--edl", help="default: edit/<episode>.edl.json")
-    ap.add_argument("--final", help="default: final/<episode>.mp4")
+    ap.add_argument("--final", help="default: final/<episode>.mp4 (for a second edit list of the episode, named after it: "
+                                    "--edl edit/ep01_9x16.edl.json -> final/ep01_9x16.mp4)")
     ap.add_argument("--json", help="also write the findings to this file")
     a = ap.parse_args()
 
@@ -451,7 +570,6 @@ def main():
     takes = Path(a.takes) if a.takes else Path("takes") / prompts.resolve().name
     selects = Path(a.selects) if a.selects else Path("selects") / name
     edl_path = Path(a.edl) if a.edl else Path("edit") / f"{name}.edl.json"
-    final = Path(a.final) if a.final else Path("final") / f"{name}.mp4"
     edl = {}
     if edl_path.exists():
         try:
@@ -459,6 +577,13 @@ def main():
         except (OSError, json.JSONDecodeError):
             edl = {}
     entries = {s["id"]: s for s in edl.get("segments", [])}
+    # a second edit list of the episode (edit/ep01_9x16.edl.json, named ep01_9x16 by make_edl.py) is another film: its
+    # subtitles and its mix have their own files, or the commands printed here would write over those of the first
+    cut = name
+    own = str(edl.get("name") or "")
+    if own != name and own.startswith(name) and re.fullmatch(r"[\w.-]+", own):
+        cut = own
+    final = Path(a.final) if a.final else Path("final") / f"{cut}.mp4"
 
     total = sum(s.duration for s in ep.segments)
     print(f"{ep.title} - {len(ep.segments)} segment(s), {total} s  ({ep_path})")
@@ -517,6 +642,32 @@ def main():
             print(f"\nnote: the accepted takes were not all made one way ({told}). The draft commands below repeat the most recent "
                   f"one, {d[5]}: take out of them what belonged to that segment alone (a LoRA for one character goes on the segments "
                   f"this character is in - references/lora-and-style.md section 3)")
+    # an episode nothing has been made for yet is made the way the project's other episodes are: their accepted takes
+    # first, else their latest draft (takes/<episode>/ beside this one, episodes/<episode>.json beside this storyboard)
+    borrowed: dict = {}
+    try:
+        others = sorted(p for p in takes.parent.iterdir() if p.is_dir() and p.resolve() != takes.resolve())
+    except OSError:
+        others = []
+    for other in others:
+        theirs = set()
+        board = ep_path.parent / f"{other.name}.json"
+        try:
+            for s_ in json.loads(board.read_text(encoding="utf-8")).get("segments") or []:
+                clip = take_records.accepted_clip(s_.get("accepted_take") or {}, board) \
+                    if str(s_.get("status") or "").startswith("accepted") else None
+                if clip:
+                    theirs.add(clip.parent.resolve())
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+        for family, way in ways_so_far(other, theirs).items():
+            for kind in ("draft", "refine"):
+                have = borrowed.get(family, {}).get(kind)
+                if kind in way and kind not in ways.get(family, {}) \
+                        and (have is None or (way[kind][6], way[kind][2]) > (have[6], have[2])):
+                    borrowed.setdefault(family, {})[kind] = way[kind] + (other.name,)
+    for family, way in borrowed.items():
+        ways.setdefault(family, {}).update(way)
     first_checks = take_records.stale_first_frames(raw, ep_path)
     unread = take_records.unread_first_shots(raw)
     joins = {}                               # an accepted take that opens from a state the segment before it no longer ends in
@@ -533,7 +684,7 @@ def main():
         rep["join"] = joins.get(seg.id, "")
         rep["unread_shot"] = unread.get(seg.id, "")
         rep["next"] = next_step(rep, ep_path, prompts, takes, selects, edl_path, prev, from_plan,
-                                [v for v in voices if seg.id in v["later"]], ways)
+                                [v for v in voices if seg.id in v["later"]], {**ways, "ratio": raw.get("ratio")})
         reports.append(rep)
         acc = rep["accepted"]
         head = (f"accepted{' with a deviation' if acc['deviation'] else ''}: {acc['take']}"
@@ -556,6 +707,9 @@ def main():
             print(f"     !!         {rep['script_drift']}")
         stale = [] if acc else rep["drafts_out_of_date"]         # once a take is accepted the other drafts no longer matter
         line = f"{len(rep['drafts'])} draft(s)" + (f", {len(stale)} of them made from an earlier prompt ({', '.join(stale[:3])})" if stale else "")
+        if rep["drafts_without_clip"]:
+            line += (f" (+ {len(rep['drafts_without_clip'])} record(s) whose clip is no longer on disk: "
+                     f"{', '.join(rep['drafts_without_clip'][:3])}{' ...' if len(rep['drafts_without_clip']) > 3 else ''})")
         if not acc and rep["prompt"] == "changed" and len(rep["drafts"]) > len(stale):
             line += " - made from the prompt on disk, which is out of date (the prompt line): once it is rebuilt they count as made from an earlier prompt"
         if acc and acc["take"] in rep["drafts_out_of_date"]:
@@ -570,6 +724,7 @@ def main():
             line += (f"; second pass {p['take']}" + (f" {p['size']}" if p["size"] else "")
                      + (" of the accepted take" if p["of_accepted"] else " (not of the accepted take)")
                      + ("" if p.get("crf") is None else f", saved with --crf {p['crf']}" if p["crf"] else ", saved without --crf")
+                     + ("" if p["file"] and Path(p["file"]).exists() else " - its clip is no longer on disk (the record is all that is left)")
                      + (" - made in spite of a warning" if p["warnings"] else "")
                      + (f" - !! not run the way the take was made: {'; '.join(p['mismatch'])[:260]}" if p.get("mismatch") else ""))
         print(f"     takes      {line}")
@@ -610,11 +765,11 @@ def main():
         elif not sub:
             post["subtitles"] = "not timed"
             print("     subtitles  not timed yet")
-            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / name)}"
+            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / cut)}"
         elif edl_lib.subtitles_stale(edl, edl_path):
             post["subtitles"] = "stale"
             print("     subtitles  timed on another cut (a clip or an in / out frame changed since)")
-            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / name)}"
+            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / cut)}"
         else:
             review = [ln for ln in lines if ln.get("needs_review")]
             post["subtitles"] = "timed"
@@ -625,15 +780,21 @@ def main():
             print(f"     mix        not made yet ({final})")
             if not absent and post["subtitles"] in ("timed", "no lines"):
                 todo = todo or f"{py('mix_episode.py')} {cli(edl_path)} --out {cli(final)}" \
-                               + (f" --ass {cli(Path('subs') / (name + '.ass'))}" if post["subtitles"] == "timed" else "")
+                               + (f" --ass {cli(Path('subs') / (cut + '.ass'))}" if post["subtitles"] == "timed" else "")
         else:
             stale = edl_lib.mix_is_stale(edl, report_path=report if report.exists() else None, edl_path=edl_path)
             post["mix"] = "stale" if stale else "made"
             unfinished = bool(absent) or any(r["edit"] and r["edit"]["level"] == "WARN" for r in reports)
             print(f"     mix        {final}" + (f" - !! {stale}" if stale else " belongs to this cut")
                   + (" - a cut that is not the final one (see the edit lines above)" if unfinished and not stale else ""))
-            if stale:
-                todo = todo or f"{py('mix_episode.py')} {cli(edl_path)} --out {cli(final)}"
+            if stale:                    # mixed again the way it was mixed: with the subtitles it had burned in
+                try:
+                    burned = json.loads(report.read_text(encoding="utf-8")).get("subtitles_file") if report.exists() else None
+                except (OSError, ValueError):
+                    burned = None
+                if not report.exists() and post["subtitles"] == "timed":
+                    burned = str(Path("subs") / (cut + ".ass"))
+                todo = todo or f"{py('mix_episode.py')} {cli(edl_path)} --out {cli(final)}" + (f" --ass {cli(Path(burned))}" if burned else "")
         by_size: dict = {}
         for sid_, e in entries.items():
             if e.get("src_size"):
@@ -683,8 +844,11 @@ def main():
     if todo and not any(r["next"] for r in reports):
         print(f"     next       {todo}")
     open_segments = [r["id"] for r in reports if r["next"]]
-    print(f"\n{len(reports) - len(open_segments)} of {len(reports)} segment(s) need nothing more"
-          + (f"; open: {', '.join(open_segments)}" if open_segments else ""))
+    # a !! line that comes with no command (a line edited after its take was accepted): a decision, not "nothing more"
+    undecided = [r["id"] for r in reports if not r["next"] and r["script_drift"]]
+    print(f"\n{len(reports) - len(open_segments) - len(undecided)} of {len(reports)} segment(s) need nothing more"
+          + (f"; open: {', '.join(open_segments)}" if open_segments else "")
+          + (f"; a `!!` line above waits for a decision: {', '.join(undecided)}" if undecided else ""))
     if a.json:
         out = Path(a.json)
         out.parent.mkdir(parents=True, exist_ok=True)

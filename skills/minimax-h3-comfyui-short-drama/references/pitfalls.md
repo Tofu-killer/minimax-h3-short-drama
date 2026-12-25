@@ -29,6 +29,7 @@
 |------|------|------|
 | 道具是虚构的（例：保险柜里的红色物品） | 请求里没有道具参考图，只有人物与场景 | 道具目录化、绑定进 `prop_ids`、`the exact item shown in <Picture N>` + `no other item is substituted` |
 | 角色换装、长出喷气背包 | 该段没带该角色的服装参考；否定句被渲染 | 每段都带角色 2 图；正向锁定（`his back is bare except…`） |
+| 剧情里该换的衣服没换（或换了一半） | 只在文字里说了新衣服，挂的还是旧衣服的全身图——图压过文字；或者为新衣服另建了一个角色 | 角色下登记 `variants`、段里写 `wardrobe`，变体的全身图由冻结的全身图编辑而来（`storyboard-and-assets.md` §3「换装与年龄变体」） |
 | 角色瞬移 / 消失 / 多出一个人 | 多人镜头未写明每人位置与动作；`continuity` 为空 | 每人每镜都写位置/姿态；`end_state`→下一段开场；群像先写人数 |
 | 台词复读两遍 | 台词写了两处（动作句 + 对白句）；无 (S1) | 只写一次 `<Subject 1> (S1) says softly, <d>…</d>`（六段式；三段式是 `The woman … (S1) says: <d>…</d>`） |
 | 错人张嘴 | 一镜两人开口；听者没写闭嘴 | 一镜一人；`listens with mouth closed`。官方提示词指南承认多说话人加音色参考时会分错人：台词要挂在看得见的动作上而不是只靠时间码；还分错，就把每个人的那句话在外面单独做成音频，用 `fully_copy` / `partially_copy` 引用（`audio-and-post.md` 的先音后画链路） |

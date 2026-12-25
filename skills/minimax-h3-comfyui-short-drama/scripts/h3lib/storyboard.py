@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field, asdict, fields
+from dataclasses import dataclass, field, asdict, fields, replace
 from pathlib import Path
 from typing import Optional
 
@@ -35,6 +35,11 @@ class Character:
                                     # from the head of identity_phrase (man / woman ...), else "they"
     short_phrase: str = ""          # how prompts call this person after the first mention, e.g. "the grey-haired doctor in the
                                     # white coat"; default: "the" + the head of identity_phrase ("the man in his fifties")
+    variants: dict = field(default_factory=dict)   # other looks of the SAME person (a costume, an age): {name: {"identity_phrase",
+                                    # "short_phrase", "reference_images" [the frozen face first, then this look's full body],
+                                    # "outfit" (what is worn instead - the picture is an edit of the frozen full body) or "edit"
+                                    # (a sentence of one's own for that edit), "sheet_phrase" (the long look, for frame prompts)}}.
+                                    # A segment puts one on with "wardrobe": {"<character id>": "<name>"}
 
 
 @dataclass
@@ -107,6 +112,9 @@ class Segment:
     use_scene_reference: bool = True   # False: do not attach the scene picture (it halves camera movement); the description carries the place
     character_refs: dict = field(default_factory=dict)   # {character_id: how many of its reference pictures to attach HERE};
                                     # default all (at most 3). 1 = the face only, 0 = none (the person is written in words)
+    wardrobe: dict = field(default_factory=dict)   # {character_id: name of one of that character's `variants`}: the look
+                                    # worn in THIS segment (phrases and reference pictures come from the variant). One look
+                                    # per person per segment; absent = the character's own entry
     negatives: str = ""             # one positive lock ("The corridor behind them stays empty."), never a bare "no X"
     # -- written back after generation (observe_take.py); optional ------------------------------------
     status: str = "planned"         # planned | generated | accepted | accepted_with_deviation | rejected
@@ -131,8 +139,14 @@ class Episode:
     stagings: list[dict] = field(default_factory=list)   # opening positions per scene visit, see blocking_sentence()
 
     # -- helpers ------------------------------------------------------------
-    def char(self, cid: str) -> Character:
-        return next(c for c in self.characters if c.id == cid)
+    def char(self, cid: str, seg: "Segment | None" = None) -> Character:
+        """The character - as dressed in `seg` when the segment's `wardrobe` puts one of the character's variants on:
+        the variant's phrases and pictures in place of the entry's own, everything else (name, voice) unchanged."""
+        c = next(c for c in self.characters if c.id == cid)
+        look = (c.variants or {}).get(str((getattr(seg, "wardrobe", None) or {}).get(cid) or "")) if seg is not None else None
+        if not isinstance(look, dict):
+            return c
+        return replace(c, **{k: look[k] for k in ("identity_phrase", "short_phrase", "reference_images") if look.get(k)})
 
     def scene(self, sid: str) -> Scene:
         return next(s for s in self.scenes if s.id == sid)
@@ -182,6 +196,9 @@ def unknown_fields(raw: dict) -> list[str]:
     check("episode", raw, {"title", "ratio", "style", "synopsis", "characters", "scenes", "props", "segments", "stagings"})
     for c in raw.get("characters", []) or []:
         check(f"character {c.get('id', '?')}", c, names(Character))
+        for vname, look in (c.get("variants") or {}).items() if isinstance(c.get("variants"), dict) else []:
+            if isinstance(look, dict):
+                check(f"character {c.get('id', '?')} variant {vname}", look, VARIANT_FIELDS)
     for sc in raw.get("scenes", []) or []:
         check(f"scene {sc.get('id', '?')}", sc, names(Scene))
     for pr in raw.get("props", []) or []:
@@ -204,6 +221,10 @@ def load_episode(path: str | Path) -> Episode:
     props = [_from_dict(Prop, p) for p in raw.get("props", [])]
     for obj in (*characters, *scenes, *props):
         obj.reference_images = [_resolve(base, i) for i in obj.reference_images]
+    for c in characters:                               # the pictures of a character's other looks
+        for look in (c.variants or {}).values() if isinstance(c.variants, dict) else []:
+            if isinstance(look, dict) and isinstance(look.get("reference_images"), list):
+                look["reference_images"] = [_resolve(base, i) for i in look["reference_images"]]
     for c in characters:
         c.voice_reference = _resolve(base, c.voice_reference)
     segments = []
@@ -291,18 +312,105 @@ def stale_join_problems(ep: "Episode") -> list[str]:
     for i, seg in enumerate(ep.segments):
         take = seg.accepted_take or {}
         known = {(take.get("opens_from") or {}).get("sha"), take.get("cut_checked")} - {None, ""}
-        if i == 0 or not seg.status.startswith("accepted") or not known:
+        if i == 0 or not seg.status.startswith("accepted"):
             continue
+        prev = ep.segments[i - 1]
         now = handover_state(ep, seg)
         if not now:
             continue
         sha = _state_sha(now)
-        if sha not in known:
-            prev = ep.segments[i - 1]
+        if known and sha not in known:
             out.append(f"segment {seg.id}: WARN its accepted take was made to open from another state than {prev.id} ends in now "
                        f"(now: \"{now[:110]}{'...' if len(now) > 110 else ''}\"). Look at the cut {prev.id} -> {seg.id}: if it "
                        f"joins, confirm it (observe_take.py <the {seg.id} take> --segment {seg.id} --as-planned or --write ... "
                        f"--stale-ok); if not, rebuild {seg.id} (build_prompts.py --only {seg.id}) and make its take again")
+        elif take.get("follows_clip") and prev.status.startswith("accepted") \
+                and (prev.accepted_take or {}).get("sha256") not in (None, "", take["follows_clip"]):
+            # the same sentence, another clip: the take was accepted beside a clip of the segment before that is no
+            # longer the accepted one
+            out.append(f"segment {seg.id}: WARN it was accepted beside another clip of {prev.id} than the one accepted now ({prev.id}'s "
+                       f"end state reads the same, so the prompt still fits - where exactly a hand or a shoulder is, the words do "
+                       f"not say). Look at the cut {prev.id} -> {seg.id}: if it joins, confirm it (observe_take.py <the {seg.id} "
+                       f"take> --segment {seg.id} --as-planned or --write ...); if not, make {seg.id}'s take again")
+    return out
+
+
+VARIANT_FIELDS = {"identity_phrase", "short_phrase", "reference_images", "outfit", "edit", "sheet_phrase"}
+
+
+def wardrobe_problems(ep: "Episode") -> list[str]:
+    """Other looks of one person (`variants` on the character) and the segments that wear them (`wardrobe`)."""
+    out = []
+    by_id = {c.id: c for c in ep.characters}
+    for c in ep.characters:
+        if c.variants and not isinstance(c.variants, dict):
+            out.append(f"character {c.id}: variants must be an object {{\"<name>\": {{...}}}}")
+            continue
+        for name, look in (c.variants or {}).items():
+            where = f"character {c.id} variant {name}"
+            if not isinstance(look, dict):
+                out.append(f"{where}: must be an object with identity_phrase / short_phrase / reference_images / outfit")
+                continue
+            if not (str(look.get("short_phrase") or "").strip() or str(look.get("identity_phrase") or "").strip()):
+                out.append(f"{where}: give it a short_phrase (and an identity_phrase) that name this look - without them the prompt "
+                           f"goes on calling the person \"{designation_of(c)}\", the look this variant is meant to replace")
+            elif not str(look.get("identity_phrase") or "").strip():
+                out.append(f"{where}: WARN no identity_phrase - where the person first appears the prompt then describes the "
+                           f"entry's own look (\"{c.identity_phrase[:50]}...\") and calls it \"{look.get('short_phrase')}\" afterwards. "
+                           f"Write the variant's own: the same person, this garment")
+            pics = look.get("reference_images")
+            if pics is not None and not isinstance(pics, list):
+                out.append(f"{where}: reference_images must be a list")
+            elif pics and c.reference_images and not set(pics) & set(c.reference_images) \
+                    and not any("face" in Path(str(x)).stem.lower() for x in pics):
+                out.append(f"{where}: WARN none of its pictures is one of {c.id}'s own. Another look is the same face: list the "
+                           f"frozen face picture first ({Path(c.reference_images[0]).name}) and this look's full-body picture after "
+                           f"it - and make that picture by EDITING the frozen full-body (references/image-stage.md, 换装), not "
+                           f"from text, or the face drifts")
+            elif not pics and c.reference_images:
+                out.append(f"{where}: WARN no reference_images - the segments that wear it attach {c.id}'s own pictures, which show "
+                           f"the other outfit, and the picture wins over the words. Make this look's full-body picture (an edit of "
+                           f"the frozen one) and list it after the face")
+    last: dict[str, tuple[str, str]] = {}                # character -> (look in the segment before, that segment's id)
+    for i, seg in enumerate(ep.segments):
+        worn = seg.wardrobe or {}
+        if not isinstance(worn, dict):
+            out.append(f"segment {seg.id}: wardrobe must be an object {{\"<character id>\": \"<variant name>\"}}")
+            continue
+        for cid, name in worn.items():
+            if cid not in by_id:
+                out.append(f"segment {seg.id}: wardrobe names {cid!r}, which is not a character")
+            elif cid not in seg.character_ids:
+                out.append(f"segment {seg.id}: wardrobe names {cid}, who is not in this segment's character_ids")
+            elif name not in (by_id[cid].variants or {}):
+                have = ", ".join(sorted(by_id[cid].variants or {})) or "none - add it under the character's `variants`"
+                out.append(f"segment {seg.id}: wardrobe puts {cid} in {name!r}, which is not one of that character's variants ({have})")
+        for cid in seg.character_ids:
+            now = str(worn.get(cid) or "")
+            before = last.get(cid)
+            if before is not None and before[0] != now and i > 0 and ep.segments[i - 1].id == before[1] \
+                    and not seg.status.startswith("accepted"):
+                prev = ep.segments[i - 1]
+                was = by_id[cid] if cid in by_id else None
+                old_look = designation_of(ep.char(cid, prev)) if was else ""
+                if seg.mode in ("fl2va", "i2va") and seg.first_frame and prev.last_frame and seg.first_frame == prev.last_frame:
+                    out.append(f"segment {seg.id}: WARN {cid} changes look here ({before[0] or 'the entry itself'} -> {now or 'the entry itself'}) "
+                               f"but the segment opens on the frame {prev.id} ends on, where the other outfit is still worn - a "
+                               f"change of clothes needs a cut: give this segment its own first frame")
+                if (seg.continuity or "").strip().startswith(OBSERVED):
+                    state = (prev.observed_end_state or prev.end_state or "").lower()
+                    if old_look and old_look.lower().replace("the ", "", 1) in state:
+                        out.append(f"segment {seg.id}: WARN {cid} changes look here, and the state it opens from ({prev.id}) names "
+                                   f"\"{old_look}\" in words - the opening of this prompt would describe the old outfit beside "
+                                   f"the new reference picture. Write that state with the placeholder {{{cid}}} (it is filled "
+                                   f"with each segment's own look), or give this segment its own continuity text")
+                    elif seg.scene_id == prev.scene_id:
+                        out.append(f"segment {seg.id}: WARN {cid} changes look here ({before[0] or 'the entry itself'} -> "
+                                   f"{now or 'the entry itself'}) while the segment continues {prev.id} in the same place "
+                                   f"(continuity \"@observed\"): on screen the clothes change from one frame to the next. A change "
+                                   f"of clothes wants a change of place or time - if that is what this cut is, write the opening "
+                                   f"state by hand instead of \"@observed\"")
+            last[cid] = (now, seg.id)
     return out
 
 
@@ -311,7 +419,7 @@ def missing_media(ep: "Episode", seg: "Segment", base: Path) -> list[str]:
     (`base` = the storyboard's folder: the loader turned relative names into absolute paths)."""
     need = [seg.first_frame, seg.last_frame] + [sh.keyframe for sh in seg.shots]
     for cid in seg.character_ids:
-        c = ep.char(cid)
+        c = ep.char(cid, seg)
         need += list(c.reference_images) + [c.voice_reference]
     need += list(ep.scene(seg.scene_id).reference_images)
     for pid in seg.prop_ids:
@@ -731,7 +839,7 @@ def reference_count(ep: "Episode", seg: "Segment") -> tuple[int, int]:
     audio = 0
     for cid in seg.character_ids:
         try:
-            c = ep.char(cid)
+            c = ep.char(cid, seg)
         except StopIteration:
             continue
         n = min(3, len(c.reference_images), int((seg.character_refs or {}).get(cid, 3)))
@@ -823,7 +931,7 @@ def identity_problems(ep: "Episode") -> list[str]:
         seen: dict[str, str] = {}
         for cid in seg.character_ids:
             try:
-                d = designation_of(ep.char(cid))
+                d = designation_of(ep.char(cid, seg))
             except StopIteration:
                 continue
             for other, od in seen.items():
@@ -854,7 +962,7 @@ def restated_look_problems(ep: "Episode") -> list[str]:
                     if cid not in seg.character_ids:
                         continue
                     try:
-                        c = ep.char(cid)
+                        c = ep.char(cid, seg)
                     except StopIteration:
                         continue
                     own = set(_LOOK_WORD.findall(f"{c.identity_phrase} {c.short_phrase}".lower())) - _LOOK_STOP
@@ -976,6 +1084,7 @@ def validate_episode(ep: Episode) -> list[str]:
             if len(sh.action.split()) < 8:
                 problems.append(f"segment {seg.id} shot {sh.index}: action is too short to be a start→change→end description")
     problems += identity_problems(ep)
+    problems += wardrobe_problems(ep)
     problems += state_problems(ep)
     problems += speech_problems(ep)
     problems += negation_problems(ep)

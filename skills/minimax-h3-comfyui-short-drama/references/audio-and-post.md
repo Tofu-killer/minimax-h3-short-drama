@@ -46,7 +46,7 @@ qc_dialogue.py（逐 take 台词把关）→ 精修 → make_edl.py → retime_s
 2. 按音频时长排段：每句起点 ≥ 第 18 帧（0.75 s 预卷），句尾留 ≥ 0.2 s + 1 s 定格，段长取 17k+5 帧。
 3. 接线（custom node `badgids/ComfyUI-H3-ExactAudioLock`）：`MiniMaxH3TimedAudio(start_frame)` → `MiniMaxH3DialogueAudioLock(protect_before_ms 200, protect_after_ms 250, feather_ms 100, mix_policy prevent_clipping, overflow_policy error)` → 采样 → `VAEDecodeAudio` → `MiniMaxH3DialogueAudioFinalize`；同一个 `start_frame` 同时接 `MiniMaxH3AddGuide.frame_idx` 并喂同一段音频。提示词照常写同一句 `<d>[Chinese] …</d>` 并点名说话人，TTS 文本与 `<d>` 逐字一致。环境声仍由 H3 生成。
 4. 歌曲 / 口播整条锁用 `MiniMaxH3ExactAudioLock`，成片音轨接它的 `exact_audio` 输出而不是 `VAEDecodeAudio`。
-5. 不装节点的退路：六段式里 `<Audio 1>: fully_copy`（语音有约 0.45 s 的系统位移，排期里预补）；只借音色写 `<Audio 1>: reference - …`（官方的音频标记是 `fully_copy / partially_copy / reference / weak_reference`，`attribute_transfer` 只用于画面）。
+5. 不装节点的退路：六段式里 `<Audio 1>: fully_copy`（语音有约 0.45 s 的系统位移，排期里预补）；只借音色写 `<Audio 1>: reference - …`（官方的音频标记是 `fully_copy / partially_copy / reference / weak_reference`，`attribute_transfer` 只用于画面）。`build_prompts.py` 给音色样本写的总是 `reference`，分镜里没有字段能换成 `fully_copy`：走这条退路要手改生成出来的 `prompts/…/<段>.txt` 里那一行（重建提示词会把它写回 `reference`），这条路也没有执行过。
 
 长旁白和画外音直接 TTS 进混音，不经 H3；H3 的画外音只用于 15 s 内 ≤ 20 字的贴画面短句。
 
@@ -56,6 +56,28 @@ qc_dialogue.py（逐 take 台词把关）→ 精修 → make_edl.py → retime_s
 - 事后改嘴只救**真人中近景**：LatentSync 1.6（`ByteDance/LatentSync-1.6`，512 px，≥ 18 GB，`--inference_steps 20 --guidance_scale 1.5`）；MuseTalk 1.5（`TMElyralab/MuseTalk`，256 px，中远景 / 预览）。动漫脸、遮挡、大侧脸直接重拍。
 - 这两个模型按 25 fps 训练。24 fps 素材用**时间戳重解释**往返，不重编码：`ffmpeg -itsscale 0.96 -i in.mp4 -an -c:v copy -video_track_timescale 25000 in25.mp4`，音频 `atempo=1.0416667`；改完 `-itsscale 1.0416667 … -video_track_timescale 24000` 转回，前后帧数必须相等，成片只混原速音频（ffmpeg 6.1 实跑：362 帧往返后逐帧一致）。
 - 定长配音贴回原时间窗：IndexTTS-2.5 的 `duration_factor` 限制在 0.85–1.15，超出就改词；必须定长用 OmniVoice `duration=秒`。
+
+## 4b. 只换一句：把片段里的某句台词换成自己录的
+
+**先把边界告诉用户：声音能换，嘴形不跟着变。** 画面里的嘴是照 H3 自己生成的那句话动的。录的是同一句、语速差不多，中景和远景里基本看不出来；特写里口型的细节对不上，是看得见的。换了字、或者特写里要严丝合缝，就不是混音能办的事——重抽这一段（§3 的音频锁是让 H3 听着录音生成），或者事后改嘴（§4）；这两条路在这套流程里都只有说明，**没有执行过**，也没有附带工作流。
+
+做法（只动剪辑单，片段不动）：
+
+1. 录这一句。只录这一句就行，wav，前后带一点静音无所谓；字要和分镜里的台词一样（字幕取分镜）。语速贴着原片：先 `retime_subtitles.py` 对时，剪辑单里这一句的 `end − start` 就是嘴动的时长。
+2. 在剪辑单里这一句上加 `audio`：
+   ```json
+   "lines": [{"speaker": "lin_lan", "text": "你到底瞒了我多久？", "start": 4.33, "end": 6.46, "audio": "rec/line_s03.wav"}]
+   ```
+3. `mix_episode.py edit/ep01.edl.json --out final/ep01.mp4 --dry-run` 先看它打算怎么放，再去掉 `--dry-run` 混。它做三件事：在录音里找到人声开始的地方（按语音频段的能量），把这个点放到这一句的 `start` 上；把录音的电平对到对白目标（最多 ±20 dB，峰值不过 −1 dBTP）；片段自己的声音只在这一句的时间里压掉（两头各有不到 0.1 s 的渐变），这一段其余的时间原样——别人的台词、脚步、关门声都还在。放在哪、加了多少，记在混音报告每段的 `line_audio` 里。
+4. 听一遍。早了、晚了：在这一句上加 `"audio_shift": 0.12`（秒，正数往后挪）再混。
+
+它会提醒三件事：录音伸到了这一段的出点之外；录音里人声的长度和对时量出来的差得多（语速不一样，嘴会先停或者后停）；压掉片段声音的那一两秒里没有别的声音垫着——自带声音的片段，对白、房间声、音效在一条轨上，压的时候一起没了，换上去的又是另一个房间录的干声，听上去像掉进真空。治法是给这个场景铺一条环境声（§2 第 1 点的 `ambience`）；用了分离对白 stem + `nondialogue` 的段只压对白那一路，没有这个问题。
+
+**不要用 `segments[].audio` 做这件事**：它是把整段的声音换成一个文件（照视频换人之后把原来的音乐贴回去那种用法），文件得和片段一样长、从同一帧开始，这一段里其余的声音全没了；一句 2 s 的录音填进去会从段的第一帧放起。`mix_episode.py` 发现文件比用到的那几秒短会 `WARN` 并指到这里。
+
+**嗓音**：换上去的是录音的嗓音，这个角色别的句子还是 H3 的。整集只换一句，听得出是两个人——`voice_check.py` 也会把这一句量成偏离锚点，这是预期的。三个办法：这个角色的台词都换（每一句都有嘴形的风险）；把录音当音色样本写进 `voice_reference`、重抽这个角色的段（§2 第 4 点——这才是这套流程里「用自己的声音」的正路，嘴也对得上）；用变声把这一句转到角色的音色（下表的 seed-vc，没有执行过）。
+
+核对过的范围：用合成的片段和一句合成的「录音」，放的位置（人声起点落在 `start` 上，差不到一帧）、压掉与保留的时间段、电平、报告。没有用真人录音和真实的 H3 片段听过。
 
 ## 5. 工具速查
 
@@ -69,8 +91,11 @@ qc_dialogue.py（逐 take 台词把关）→ 精修 → make_edl.py → retime_s
 | 变声统一 | seed-vc；长连载 RVC / GPT-SoVITS V5 | 见仓库 | 采用（只转漂移句） |
 | 拟音 | HunyuanVideo-Foley XL（`--enable_offload` 约 8 GB） | 见仓库 | 试用；商单别用 MMAudio（权重 CC-BY-NC） |
 | 口播 / 唱歌整段重生成 | InfiniteTalk（`MeiGen-AI/InfiniteTalk`）、LongCat-Video-Avatar 1.6 | Apache-2.0 / MIT | InfiniteTalk 的用法见 `beyond-h3.md`；LongCat 只记了名字，没有评估 |
+| 事后改嘴（§4） | LatentSync（代码 `bytedance/LatentSync`，权重 `ByteDance/LatentSync-1.6`） | 代码 Apache-2.0；权重的模型卡标的是 OpenRAIL++ | 没有执行过。OpenRAIL 类许可允许商用、附带使用限制条款，营利项目用之前把模型卡上的条款读一遍 |
+| 事后改嘴（§4，中远景 / 预览） | MuseTalk 1.5（`TMElyralab/MuseTalk`） | 代码 MIT；README 写明权重可用于任何目的、包括商用，同时写着权重是在 HDTF 数据集上训练的、商用要向 HDTF 的所有者确认 | 没有执行过。它还用到 whisper、sd-vae-ft-mse、dwpose 等模型，各按各的许可 |
+| 让 H3 听着给定音频生成（§3） | `badgids/ComfyUI-H3-ExactAudioLock` | MIT | 只有接线说明，没有执行过 |
 
-许可陷阱：MMAudio、F5-TTS 权重 CC-BY-NC；Fish S2-Pro 为 Research License；Fish Audio Drama 3 表演最强但 int4 也要 22 GB、商用限年收入 < 50 万美元——不在本机跑。
+上面三行改嘴 / 音频锁的许可是 2026-12-25 从各仓库的 LICENSE、README 和模型卡上读的，会变，用之前再看一眼。许可陷阱：MMAudio、F5-TTS 权重 CC-BY-NC；Fish S2-Pro 为 Research License；Fish Audio Drama 3 表演最强但 int4 也要 22 GB、商用限年收入 < 50 万美元——不在本机跑。
 
 **显存纪律**：音频模型（5–17 GB）不能和 H3 同驻。TTS / 变声 / 分离 / 改嘴开始前先让 ComfyUI `/api/free`（`comfy_submit.py --free-every 1` 会在每个任务后发），整批做完再回去生成；`faster-whisper` 默认跑 CPU 就是为了不抢显存。
 

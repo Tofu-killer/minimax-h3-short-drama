@@ -37,9 +37,10 @@
 - id、duration、scene_id、character_ids、prop_ids、hook_type（hook/setup/turn/cliffhanger，只是规划标签，不进提示词）。一段只有一个 scene_id：戏跨了两个地方就拆成两段；实在拆不开，按主要的那个填，次要地点写进对应镜头的 framing。
 - mode：默认 "ref2va"（参考图保身份）。真人中文对白段先做首帧：首帧里只有一张清楚的脸（单人、过肩）用 "ref2va" 并填 first_frame，参考图和音色照带；首帧里有两张以上清楚的正脸只给首帧用 "i2va"（再挂身份参考会多出一个人；i2va 接不了音色参考）；必须演到某个结果的动作用 "fl2va"（首尾帧同构图不同姿势）。做不出首帧时仍用 "ref2va" 直出，并告诉用户真人中文对白的命中率会低。一张参考图、一段音色都没有的段不用改 mode：脚本会自动按纯文字（三段式 t2va）出提示词并提醒。
 - summary：可选，一个英文句，说这一段发生了什么（进提示词的 summary 段）。例：{dr_zhou} takes out {prop_folder} and admits how long he has kept the truth from {lin_lan}
-- continuity：本段开场时全场的状态。第一段留空。与上一段同一场景且动作接续的段写 "@observed"（后面可以再跟一句服装 / 光线说明）：出提示词时自动换成上一段已采纳片段的实拍末态；上一段还没有采纳片段时这一段会显示「等待」，这是正常状态。其余情况手写一句状态，写法见下一条。
+- continuity：本段开场时全场的状态。第一段留空。与上一段同一场景且动作接续的段写 "@observed"（后面可以再跟一句光线说明；换了衣服不能靠在这里补一句——参考图还是旧的，见下面的 wardrobe）：出提示词时自动换成上一段已采纳片段的实拍末态；上一段还没有采纳片段时这一段会显示「等待」，这是正常状态。其余情况手写一句状态，写法见下一条。
 - end_state：本段结束时全场的状态，不以句号结尾。写每个人在**房间里**的位置（靠着哪件东西、在谁的左 / 右）、面朝谁、姿态、手里拿着什么、道具在哪：{lin_lan} stands beside the nurses' station, one metre in front of {dr_zhou} and facing him; {dr_zhou} …。不要写 at frame left / in the foreground 这类画面坐标——下一段是另一个机位。可以提到本集任何资产（包括下一段不出场的人），不要写 same as s01 这类指代，也不要写指令。即使末镜是特写也照写全场：它是给下一段接戏和核对用的；只有末镜是中景或更宽时脚本才把它写进本段提示词。
 - negatives：可选，一句正向锁定（The corridor behind them stays empty.）。
+- wardrobe：可选，{角色 id: 变体名}——这个人在这一段穿的是角色条目 `variants` 里登记的另一身（晚礼服、十年后的样子）。只在剧情里换了装的段写；换回原来那身的段不写。变体在资产表里登记：`"variants": {"gown": {"outfit": "…（接在 Change only the clothing to 后面的那几个词）", "identity_phrase": "同一个人，这一身", "short_phrase": "the woman in the dark green evening gown", "sheet_phrase": "…", "reference_images": ["<这个人的 face.png>", "bible/chars/<id>_gown_full.png"]}}`。不要为换装另建一个角色 id。换装的那一段不从上一段的尾帧开场，也不写 "@observed" 接同一个地方的戏——换衣服对应的是换了时间或地点，开场状态手写；这一段有首帧时，`first_frame_prompt` 里这个人的那一句用 image-prompts.md §6「穿的是另一身」的写法。
 - character_refs：可选，{角色 id: 这一段带他几张参考图}。一段的参考（首帧 + 人物图 + 场景 + 道具 + 音色）超过 6 个时，给配角写 1（只带脸）。
 - use_scene_reference：默认 true。运镜是主体的段设 false——不挂场景图（它会让运镜减半），地点由场景描述的文字带入。
 - soundscape：1–4 个完整句：一句安静的底噪（A quiet indoor room tone.）+ 本段动作发出的声音（物体 + 动作）。持续的环境声（雨、街声、人群、机器声）不写在这里——后期按场景铺一条连续的环境声，逐段各出各的会在切点断开。不写人声、不用情绪形容词。
@@ -58,7 +59,7 @@
 - 资产一律用 {资产id} 占位（任何会进提示词的字段都可以用，包括 framing 和 camera），不手写 <Subject N> / <Picture N>。代词只在同一句里指代刚出现的 {资产id} 时用。
 - 描述不写自由否定句（no X / without X）；要排除就写正向锁定。
 - 关键道具（被拿起、展示、交接、给特写的）必须在资产表里有参考图并绑进 prop_ids；只是带过一句的陈设（碗、抹布）不必建资产，但不要给它特写。稀有度、UI、字幕都不写进视频。
-- 远景不拍正脸（用背影 / 3/4 背面）；不写升格、Hit-Stop、变速；一段内不换装。
+- 远景不拍正脸（用背影 / 3/4 背面）；不写升格、Hit-Stop、变速；一段内不换装（跨段换装用 wardrobe）。
 - 剧本没写的群演一律不加；人数在 stagings 里写死。
 - 没有参考图的路人（售票员、路过的护士）可以建成角色：reference_images 留空，identity_phrase 只写用户说过或剧本里有的（a ticket clerk in a dark uniform；写不出特征就只写 a ticket clerk），short_phrase 写 the ticket clerk；性别不明就不要用 he / she。提示词里他只有文字，长相由模型决定——要他长得固定就得补一张图。
 

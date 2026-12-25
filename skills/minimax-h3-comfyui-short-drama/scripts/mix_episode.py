@@ -32,7 +32,8 @@ Stages (each writes a file; --keep-temp DIR keeps them, so a failure is easy to 
                target, true peak <= -1.0 dBTP. A JSON report is written next to the output.
 
 EDL fields used: fps, width, height, segments[{id, video, src_fps, in_frame, out_frame, audio ("native" | path |
-null), nondialogue, l_cut, j_cut, scene, match, lines[{start, end, gain_db}]}], ambience{scene: {file, gain_db}},
+null), nondialogue, l_cut, j_cut, scene, match, focus_x, focus_y, lines[{start, end, gain_db, audio, audio_shift}]}],
+ambience{scene: {file, gain_db}},
 music{file, gain_db, fade_in, fade_out, loop, duck{depth_db, pre, post, attack, release, mode ("lines" |
 "sidechain"), threshold, ratio}},
 loudness{dialogue_lufs, program_lufs, true_peak}.
@@ -179,6 +180,93 @@ def silence(dest: Path, n: int) -> None:
          *wav_out(dest)], "writing silence")
 
 
+def voice_span(path: Path, tmp: Path) -> tuple[float, float] | None:
+    """Where the voice starts and ends in a recording of one line, in seconds into the file: a recording made at a desk
+    has a breath of room before the first word, and laid from its first sample the words would come late by that much.
+    None when it cannot be told (no numpy, no clear voice): the file is then laid from its first sample."""
+    try:
+        import numpy as np
+        import speech
+        wav = tmp / f"span_{abs(hash(str(path))) % 10 ** 8}.wav"
+        if not speech.extract_wav(path, wav):
+            return None
+        env, hop = speech.envelope(wav)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(env) < 10:
+        return None
+    floor, peak = float(np.percentile(env, 10)), float(env.max())
+    thr = max(peak - 30.0, min(floor + 8.0, peak - 22.0))
+    loud = env >= thr
+    run_, on = 0, None
+    for i, v in enumerate(loud):                         # the first stretch of 50 ms above the threshold
+        run_ = run_ + 1 if v else 0
+        if run_ >= 5:
+            on = i - 4
+            break
+    if on is None:
+        return None
+    off = int(np.where(loud)[0][-1]) + 1
+    return round(on * hop, 3), round(off * hop, 3)
+
+
+def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, warnings: list) -> dict:
+    """Lines spoken again by the user (`lines[].audio`): where each recording goes, how loud, and how long the clip's
+    own sound gives way. Prints one line for each and adds to `warnings`. -> {segment id: [(line, placement)]}"""
+    dubs: dict[str, list] = {}
+    for p in plan:
+        s = p["seg"]
+        for ln in s.get("lines") or []:
+            if not ln.get("audio"):
+                continue
+            rec = resolve(ln["audio"])
+            length = stream_duration(rec, "a")
+            span = voice_span(rec, tmp)
+            on, off = span if span else (0.0, length)
+            shift = float(ln.get("audio_shift") or 0.0)
+            start, end = float(ln["start"]), float(ln["end"])
+            spoken = max(end - start, off - on)                  # the recording may run longer than the line it replaces
+            level = measure(rec)
+            g = 0.0 if level is None else max(-20.0, min(20.0, loud["dialogue_lufs"] - level[0], -1.0 - level[1]))
+            dubs.setdefault(p["id"], []).append((ln, {"path": rec, "at": start + shift - on, "gain": g, "length": length,
+                                                      "mute": (start + min(0.0, shift), start + shift + spoken)}))
+            print(f"  {p['id']:>6}  the line '{str(ln.get('text'))[:12]}' is spoken by {ln['audio']}: its voice "
+                  + (f"({on:.2f}-{off:.2f} s of the file)" if span else "(start not found: laid from the file's first sample)")
+                  + f" goes on {start + shift:.2f} s of the segment, {g:+.1f} dB; the clip's sound is muted "
+                    f"{start + min(0.0, shift):.2f}-{start + shift + spoken:.2f} s")
+            over = start + shift + spoken - p["dur_s"]
+            if over > 0.15:
+                warnings.append(f"{p['id']}: the recording {ln['audio']} runs {over:.1f} s past the end of the segment (its voice is "
+                                f"{off - on:.1f} s long, the line starts {start:.1f} s into a {p['dur_s']:.1f} s segment): it is heard "
+                                f"over the next one. Record it shorter, or move the cut")
+            if off - on > (end - start) * 1.35 + 0.2 or off - on < (end - start) * 0.6 - 0.2:
+                warnings.append(f"{p['id']}: the recording {ln['audio']} speaks for {off - on:.1f} s, the mouth in the clip moves "
+                                f"for {end - start:.1f} s (the line as it was timed): voice and lips will not match. Speak it at "
+                                f"the clip's pace, or make the take again with the new line (the lip-sync routes in "
+                                f"references/audio-and-post.md were not run here)")
+            if not s.get("scene") in amb_cfg and not s.get("nondialogue"):
+                hole = f"{p['id']}: under the recorded line the clip's own room is muted too"
+                if not any(w.startswith(hole) for w in warnings):
+                    warnings.append(f"{hole} - a recording made in another room sounds cut in. A scene ambience in the edit list "
+                                    f"(\"ambience\": {{\"{s.get('scene') or '<scene id>'}\": {{\"file\": ...}}}}) runs under both and hides the seam")
+    return dubs
+
+
+def focus(seg: dict, key: str) -> float | None:
+    """`focus_x` / `focus_y` of an edit entry: which part of the clip stays when --fit cover crops it (0 = the left or
+    top edge, 0.5 = the middle, 1 = the right or bottom edge). None = not set."""
+    v = seg.get(key)
+    if v is None:
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        v = -1.0
+    if not 0.0 <= v <= 1.0:
+        sys.exit(f"{seg.get('id', '?')}: \"{key}\" in the edit list takes a number from 0 to 1 (0.5 = the middle) - got {seg.get(key)!r}")
+    return v
+
+
 def energy_mean(pairs: list[tuple[float, float]]) -> float:
     """Duration-weighted mean of loudness values (in the power domain)."""
     w = sum(d for _l, d in pairs)
@@ -266,9 +354,48 @@ def main():
             problems.append(f"missing ambience file for scene {sc}: {cfg['file']}")
     if a.ass and not Path(a.ass).exists():
         problems.append(f"missing subtitle file: {a.ass}")
+    elif a.ass and Path(a.ass).suffix.lower() == ".ass":     # laid out for another frame shape: the text would be stretched
+        head = Path(a.ass).read_text(encoding="utf-8-sig", errors="replace")[:4000]
+        res = {k: int(v) for k, v in re.findall(r"^(PlayResX|PlayResY):\s*(\d+)", head, re.M)}
+        if res.get("PlayResX") and res.get("PlayResY") and abs(res["PlayResX"] / res["PlayResY"] / (W / H) - 1) > 0.02:
+            problems.append(f"{a.ass} was laid out for a {res['PlayResX']}x{res['PlayResY']} frame, this edit list makes a {W}x{H} "
+                            f"film: burned in, the text would be stretched and out of place. Run retime_subtitles.py on this "
+                            f"edit list (it writes the .ass for the edit list's own size)")
+    for p in plan:                                           # a recording that takes the place of one line
+        for ln in p["seg"].get("lines") or []:
+            if not ln.get("audio"):
+                continue
+            if not resolve(ln["audio"]).exists():
+                problems.append(f"{p['id']}: missing recording for the line '{str(ln.get('text'))[:12]}': {ln['audio']}")
+            elif ln.get("start") is None or ln.get("end") is None:
+                problems.append(f"{p['id']}: the line '{str(ln.get('text'))[:12]}' has a recording ({ln['audio']}) but no time - "
+                                f"run retime_subtitles.py first: the recording is laid where the line is spoken in the clip")
     if problems:
         print("cannot mix:\n  " + "\n  ".join(problems), file=sys.stderr)
         sys.exit(2)
+    for p in plan:
+        focus(p["seg"], "focus_x"), focus(p["seg"], "focus_y")
+    # a sound file under "audio" stands for the segment's WHOLE sound, from the clip's first frame. One that ends long
+    # before the segment does is a recording of a line: it would play at the start of the segment, the rest silent
+    short_sound = []
+    for p in plan:
+        s = p["seg"]
+        src = s.get("audio")
+        if not src or src == "native":
+            continue
+        length = stream_duration(resolve(src), "a")
+        if 0 < length < p["src_out"] - 0.5:
+            at = [f"{p['src_in'] + float(ln['start']):.2f} s ('{str(ln.get('text'))[:8]}')" for ln in s.get("lines") or []
+                  if ln.get("start") is not None]
+            short_sound.append(
+                f"{p['id']}: the sound file {Path(src).name} is {length:.1f} s long, the segment uses its clip up to {p['src_out']:.1f} s. "
+                f"A file under \"audio\" replaces the segment's whole sound and is laid from the clip's first frame: as it is, the "
+                f"recording plays at the START of the segment"
+                + (f" (the line(s) are spoken at {', '.join(at)} of the clip)" if at else "")
+                + f" and everything after it is silence. For a recording of ONE line, write \"audio\": \"native\" on the segment "
+                  f"again and name the file on the line it replaces: {{\"speaker\": ..., \"text\": ..., \"audio\": \"{src}\"}} - "
+                  f"the clip's sound is then muted for that line only and the recording is laid with its voice on the line's start "
+                  f"(references/audio-and-post.md section 4b)")
 
     print(f"{len(plan)} segment(s), {total_frames} frames = {total:.3f}s @ {fps:g} fps -> {W}x{H}")
     for p in plan:
@@ -328,8 +455,14 @@ def main():
             print("WARN  the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py before mixing with --ass")
         if music_short:
             print(f"WARN  {music_short}")
-        for w in not_chosen + misshapen:
+        for w in not_chosen + misshapen + short_sound:
             print(f"WARN  {w}")
+        if any(ln.get("audio") for p in plan for ln in p["seg"].get("lines") or []):
+            said: list[str] = []
+            with tempfile.TemporaryDirectory() as td:        # the recordings are read (where the voice starts, how loud)
+                line_recordings(plan, resolve, Path(td), loud, amb_cfg, said)
+            for w in said:
+                print(f"WARN  {w}")
         return
 
     keep = Path(a.keep_temp) if a.keep_temp else None
@@ -340,7 +473,7 @@ def main():
         warnings: list[str] = []
         if music_short:
             warnings.append(music_short)
-        warnings += not_chosen + misshapen
+        warnings += not_chosen + misshapen + short_sound
         seen_now = {w.split(":", 1)[0] for w in not_chosen}
         for p in plan:                                       # what make_edl.py found out about the clip travels to the master
             if p["seg"].get("take_check") and p["id"] not in seen_now:
@@ -360,8 +493,13 @@ def main():
         for i, p in enumerate(plan):
             s = p["seg"]
             name = f"v_{i:03d}.mp4"
+            geo_s = geo
+            fx, fy = focus(s, "focus_x"), focus(s, "focus_y")
+            if a.fit == "cover" and (fx is not None or fy is not None):       # which part of a wider / taller clip stays
+                geo_s = (f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+                         f"crop={W}:{H}:(iw-{W})*{0.5 if fx is None else fx:g}:(ih-{H})*{0.5 if fy is None else fy:g}")
             vf = (f"trim=start_frame={s['in_frame']}:end_frame={s['out_frame']},setpts=PTS-STARTPTS,fps={fps:g},"
-                  f"tpad=stop_mode=clone:stop_duration=1,{geo},setsar=1")
+                  f"tpad=stop_mode=clone:stop_duration=1,{geo_s},setsar=1")
             if matched and p["id"] in matched["fixes"]:      # before the subtitles: the text keeps its own white
                 vf += ",format=yuv420p," + look.lut(matched["fixes"][p["id"]])
             if subs_name:
@@ -391,6 +529,7 @@ def main():
         take_gain: dict[str, float] = {}
         inputs, chains, labels = [], [], []
         seg_report = []
+        dubs = line_recordings(plan, resolve, tmp, loud, amb_cfg, warnings)
         for idx, p in enumerate(plan):
             s = p["seg"]
             src = s.get("audio")
@@ -460,6 +599,10 @@ def main():
                                         f"or a quieter take for this segment")
             take_gain[p["id"]] = gain
             entry["gain_db"] = round(gain, 2)
+            if dubs.get(p["id"]):
+                entry["line_audio"] = [{"text": str(ln.get("text"))[:12], "file": str(ln["audio"]), "at_s": round(spot["at"], 3),
+                                        "gain_db": round(spot["gain"], 2), "muted_s": [round(x, 3) for x in spot["mute"]]}
+                                       for ln, spot in dubs[p["id"]]]
             k = len(labels)
             inputs += ["-i", str(path)]
             dur = a1 - a0
@@ -473,12 +616,25 @@ def main():
                     ramp = f"min(1,max(0,(t-{w0 - 0.08:.3f})/0.08))*min(1,max(0,({w1 + 0.15:.3f}-t)/0.15))"
                     lifts += f",volume=volume='pow(10,{g:.2f}/20*({ramp}))':eval=frame"
                     entry.setdefault("line_gains", []).append({"text": ln["text"][:12], "gain_db": g})
+            for ln, spot in dubs.get(p["id"], []):                 # the clip's own voice makes room for the recording
+                w0, w1 = lead + spot["mute"][0], lead + spot["mute"][1]
+                ramp = f"min(1,max(0,(t-{w0 - 0.06:.3f})/0.06))*min(1,max(0,({w1 + 0.10:.3f}-t)/0.10))"
+                lifts += f",volume=volume='pow(10,-3*({ramp}))':eval=frame"
             if lifts:
                 lifts = ",asetnsamples=n=256" + lifts
             chains.append(f"[{k}:a]atrim=start={a0:.6f}:end={a1:.6f},asetpts=PTS-STARTPTS,{STEREO},volume={gain:.3f}dB{lifts},"
                           f"afade=t=in:d=0.01,afade=t=out:st={max(0.0, dur - 0.12):.6f}:d=0.12,"
                           f"adelay={delay_ms:.3f}:all=1[d{k}]")
             labels.append(f"[d{k}]")
+        for p in plan:                                             # the recordings themselves, each on its line
+            for ln, spot in dubs.get(p["id"], []):
+                k = len(labels)
+                inputs += ["-i", str(spot["path"])]
+                at = p["start_s"] + spot["at"]                       # of the film, where the file's first sample goes
+                head = f"atrim=start={-at:.6f},asetpts=PTS-STARTPTS," if at < 0 else ""
+                chains.append(f"[{k}:a]{head}{STEREO},volume={spot['gain']:.3f}dB,afade=t=in:d=0.01,"
+                              f"afade=t=out:st={max(0.0, spot['length'] - 0.06):.6f}:d=0.06,adelay={max(0.0, at) * 1000.0:.3f}:all=1[d{k}]")
+                labels.append(f"[d{k}]")
         dlg_bus = tmp / "bus_dialogue.wav"
         if labels:
             graph = ";".join(chains) + ";" + "".join(labels) + \
