@@ -5,7 +5,7 @@
 输入（每张表都给）：
 1. `scripts/contact_sheet.py` 出的联络表（帧下印着秒数与 `before cut / after cut` 标签）；
 2. 角色参考图（`face.png` + 正面全身）、本段用到的道具图；
-3. **剧本原句**：本段分镜里各镜的 `action` 与台词原文、计划镜头数——给原句，不给扩写后的提示词（扩写里的修饰会被当成必须兑现的事实）。
+3. **剧本原句**：本段分镜里各镜的 `action` 与台词原文、计划镜头数——给原句，不给扩写后的提示词（扩写里的修饰会被当成必须兑现的事实）。`contact_sheet.py --episode` 的图例里 `by shot` 那一节就是这一项（每镜的起止、对应表上第几帧、原文），直接取用。
 
 通过线与「critical」口径转述自 DramaClaw 的审片提示词与 ATAS 的 film review（见 `docs/14-ai-video-workflows/02`），**没有在本地 VLM + H3 素材上标定过**：先拿 10 个已知好坏的 take 试一遍再信它。
 

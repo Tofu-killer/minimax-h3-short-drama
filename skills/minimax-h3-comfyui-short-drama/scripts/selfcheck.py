@@ -2924,6 +2924,325 @@ def case_freeze_card(root: Path) -> list[str]:
     return notes
 
 
+def pcm16(path, cwd: Path, band: str = "") -> tuple[list, list]:
+    """The two channels of a sound file as whole numbers of 16 bit at 48 kHz (through a filter, when one is given)."""
+    import array
+    args = ["ffmpeg", "-v", "error", "-i", str(path)] + (["-af", band] if band else []) + ["-f", "s16le", "-ac", "2", "-ar", "48000", "-"]
+    raw = subprocess.run(args, cwd=cwd, capture_output=True).stdout
+    a = array.array("h")
+    a.frombytes(raw[:len(raw) // 4 * 4])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return list(a[0::2]), list(a[1::2])
+
+
+def level_db(xs: list) -> float:
+    import math
+    return 10 * math.log10(max(sum(v * v for v in xs) / max(1, len(xs)), 1e-9) / 32768.0 ** 2)
+
+
+def lufs_of(path, cwd: Path, band: str = "") -> float:
+    r = run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-af", (band + "," if band else "") + "ebur128", "-f", "null", "-"], cwd)
+    found = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)
+    return float(found[-1]) if found else 0.0
+
+
+def case_ambience(root: Path) -> list[str]:
+    """A room tone made from noise: the same file for the same seed, at the level the tool states, with an end that
+    runs on into its beginning; the edit list gets its entry, the mix lays the bed under the scene at the level the
+    tool names and loops it; what cannot be done is refused before anything is written."""
+    import hashlib
+    py, notes = sys.executable, []
+    amb = [py, str(HERE / "make_ambience.py")]
+    edl_path = root / "edit/ep01.edl.json"
+    before = json.loads(edl_path.read_text(encoding="utf-8"))
+    band = "highpass=f=150,lowpass=f=6500"                    # what mix_episode.py keeps of a bed
+
+    def sha(name: str) -> str:
+        f = root / name
+        return hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else ""
+
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+
+    def row(text: str) -> str:
+        return next((ln.strip() for ln in text.splitlines() if ln.strip().startswith("ambience ")), "")
+
+    bare = row(run(status, root).stdout)
+    if "none in the edit list (optional)" not in bare or "make_ambience.py --list" not in bare.replace('"', "") \
+            or "--out audio/ep01/amb_room.wav --edl edit/ep01.edl.json --scene room" not in bare:
+        notes.append(f"the overview of a cut without a bed (expected: none, optional, and the command that makes one for the scene of this "
+                     f"cut): {bare[:400]}")
+    listed = run(amb + ["--list"], root)
+    names = [ln.split()[0] for ln in listed.stdout.splitlines()[1:] if ln[:1].isalpha()]
+    if listed.returncode != 0 or len(names) < 8 or "room" not in names or "not listened to" not in listed.stdout:
+        notes.append(f"--list: exit {listed.returncode}, recipes {names}: {listed.stdout.strip()[-200:]}")
+    # the bed of the scene, shorter than the scene (7.8 s) so that the mix has to loop it
+    made = run(amb + ["room", "--out", "audio/amb/room.wav", "--seconds", "6", "--edl", "edit/ep01.edl.json", "--scene", "room"], root)
+    now = json.loads(edl_path.read_text(encoding="utf-8")) if edl_path.is_file() else {}
+    probe = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels:format=duration", "-of", "json",
+                 "audio/amb/room.wav"], root)
+    try:
+        info = json.loads(probe.stdout)
+        shape = (info["streams"][0]["codec_name"], info["streams"][0]["sample_rate"], info["streams"][0]["channels"],
+                 round(float(info["format"]["duration"]), 3))
+    except (ValueError, KeyError, IndexError):
+        shape = ()
+    if made.returncode != 0 or shape != ("pcm_s16le", "48000", 2, 6.0) or now.get("ambience") != {"room": {"file": "audio/amb/room.wav", "gain_db": -28.0}} \
+            or now.get("segments") != before.get("segments") or "mix again" not in made.stdout or "not listened to" not in made.stdout:
+        notes.append(f"a bed for the scene: exit {made.returncode}, the file is {shape} (expected pcm_s16le, 48000, 2 channels, 6.0 s), the edit "
+                     f"list's ambience {now.get('ambience')}, its entries {'as they were' if now.get('segments') == before.get('segments') else 'CHANGED'}: "
+                     f"{(made.stderr.strip() or made.stdout.strip())[-240:]}")
+    told = run(status, root).stdout
+    if "a bed under every scene" not in row(told) or "was mixed before the sound in the edit list changed" not in told \
+            or "mix_episode.py edit/ep01.edl.json --out final/ep01.mp4" not in told.replace('"', ""):
+        notes.append(f"the overview once the scene has its bed (expected: a bed under every scene, the film called older than the sound in "
+                     f"the edit list, and the command that mixes it again): {row(told)[:200]} | "
+                     f"{next((ln.strip()[:200] for ln in told.splitlines() if ln.strip().startswith('mix ')), '')}")
+    first = sha("audio/amb/room.wav")
+    again = run(amb + ["room", "--out", "audio/amb/room.wav", "--seconds", "6", "--edl", "edit/ep01.edl.json", "--scene", "room"], root)
+    other = run(amb + ["room", "--out", "audio/amb/seed2.wav", "--seconds", "6", "--seed", "2"], root)
+    if again.returncode != 0 or not first or sha("audio/amb/room.wav") != first or sha("audio/amb/seed2.wav") in ("", first) \
+            or "written over" not in again.stdout or '"ambience": {"<scene id>": {"file": "audio/amb/seed2.wav", "gain_db": -28.0}}' not in other.stdout:
+        notes.append(f"the same recipe, length and seed a second time: exit {again.returncode}, the file is "
+                     f"{'the same' if first and sha('audio/amb/room.wav') == first else 'ANOTHER'} (expected: the same, byte for byte); with "
+                     f"--seed 2 it is {'another' if sha('audio/amb/seed2.wav') not in ('', first) else 'THE SAME or missing'}; without --edl the "
+                     f"entry is printed: {other.stdout.strip()[-200:]}")
+    # the level the tool states, and a level that stays what it is where the end is folded over the beginning
+    loud = lufs_of("audio/amb/room.wav", root, band)
+    left, right = pcm16("audio/amb/room.wav", root)
+    fold, body = level_db(left[24000:72000]), level_db(left[96000:])
+    if abs(loud + 20.0) > 0.5 or abs(fold - body) > 1.5 or len(left) != 288000:
+        notes.append(f"the level of the bed: {loud:.1f} LUFS in the band the mix keeps (expected -20 within 0.5), {len(left)} samples (expected "
+                     f"288000); the middle second of the folded part is at {fold:.1f} dB, the rest at {body:.1f} dB (expected the same within "
+                     f"1.5: the two halves of the fold are unrelated noise, and their powers add)")
+    n, ml, mr = max(1, len(left)), sum(left) / max(1, len(left)), sum(right) / max(1, len(right))
+    width = sum((a - ml) * (b - mr) for a, b in zip(left, right)) / max(1e-9, (sum((a - ml) ** 2 for a in left) * sum((b - mr) ** 2 for b in right)) ** 0.5)
+    if not 0.4 < width < 0.85:
+        notes.append(f"left against right: the two channels of the bed go together by {width:.2f} of 1 over {n} samples (expected about 0.64: "
+                     f"a part they share, so that nothing is lost when a phone adds them up, and a part of each one's own, so that the bed "
+                     f"has width; 1.00 is the same sound twice)")
+    run(amb + ["waves", "--out", "audio/amb/waves.wav", "--seconds", "8"], root)
+    sea = pcm16("audio/amb/waves.wav", root)[0]
+    swell = level_db(sea[72000:120000]) - level_db(sea[264000:312000]) if len(sea) == 384000 else 0.0
+    if not 5.0 < swell < 10.0:
+        notes.append(f"a recipe that rises and falls (waves, 8 s): the second around 2 s is {swell:.1f} dB over the second around 6 s (expected "
+                     f"5-10: one whole turn in the file, the crest a quarter in and the trough three quarters in - a whole number of turns, so "
+                     f"that the level at the end is the level at the beginning)")
+    # the join of the loop: from the last sample to the first is a step like any other in the file
+    joins = []
+    for seed in (1, 2, 3, 4):
+        name = "audio/amb/room.wav" if seed == 1 else f"audio/amb/j{seed}.wav"
+        if seed > 2:
+            run(amb + ["room", "--out", name, "--seconds", "6", "--seed", str(seed)], root)
+        if seed == 2:
+            name = "audio/amb/seed2.wav"
+        for chan in pcm16(name, root):
+            steps = sorted(abs(b - a) for a, b in zip(chan, chan[1:]))
+            usual = steps[int(len(steps) * 0.999)] if steps else 0
+            joins.append(round(abs(chan[0] - chan[-1]) / max(1, usual), 2) if chan else 99.0)
+    if len(joins) != 8 or max(joins) > 1.5:
+        notes.append(f"the join of the loop (the step from the last sample to the first, as a multiple of the step that 999 of 1000 steps inside "
+                     f"the file stay under; two channels of four seeds): {joins} - expected all under 1.5; a file whose end does not run on "
+                     f"into its beginning gives several times that, and a click every time the mix starts it again")
+    # in the mix: under the whole scene, at the level the tool names, and looped where the file ends
+    mix = run([py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.ass", "--preset", "ultrafast", "--out",
+               "final/ep01.mp4", "--stems-out", "stems"], root)
+    stem = root / "stems/ep01.effects.wav"
+    in_mix = lufs_of(stem, root) if stem.is_file() else 0.0
+    bed = pcm16(stem, root)[0] if stem.is_file() else []
+    around = [round(level_db(bed[a:b]), 1) for a, b in ((48000, 240000), (278400, 288000), (288000, 297600), (297600, 345600))] if len(bed) > 345600 else []
+    if mix.returncode != 0 or abs(in_mix + 48.0) > 1.5 or not around or max(around) - min(around) > 3.0:
+        notes.append(f"the bed in the mix: exit {mix.returncode}, the effects stem is at {in_mix:.1f} LUFS (the tool said about -48: the file's "
+                     f"-20 and gain_db -28), its level in dB at 1-5 s, in the 0.2 s before the file's end at 6 s, in the 0.2 s after it and "
+                     f"at 6.2-7.2 s: {around} (expected within 3 dB of each other: the bed goes on when the file is over): "
+                     f"{(mix.stderr.strip() or mix.stdout.strip())[-200:]}")
+    # what is refused, before a file is written or the edit list is touched
+    kept = edl_path.read_text(encoding="utf-8")
+    refused = {
+        "a scene the list does not have": (["rain", "--out", "audio/amb/no1.wav", "--edl", "edit/ep01.edl.json", "--scene", "street"], "its scenes are: room"),
+        "a second bed for a scene that has one": (["rain", "--out", "audio/amb/no2.wav", "--edl", "edit/ep01.edl.json", "--scene", "room"], "--replace"),
+        "--edl without --scene": (["rain", "--out", "audio/amb/no3.wav", "--edl", "edit/ep01.edl.json"], "go together"),
+        "a storyboard where the edit list belongs": (["rain", "--out", "audio/amb/no4.wav", "--edl", "episodes/ep01.json", "--scene", "room"], "is not an edit list"),
+        "a recipe that is not in the list": (["thunder", "--out", "audio/amb/no5.wav"], "there are: room"),
+        "a file that is not a .wav": (["rain", "--out", "audio/amb/no6.mp3"], "ends in .wav"),
+        "a length under what the fold needs": (["rain", "--out", "audio/amb/no7.wav", "--seconds", "3"], "between 6 and 600"),
+        "a list that is not there": (["rain", "--out", "audio/amb/no8.wav", "--edl", "edit/none.edl.json", "--scene", "room"], "edit/none.edl.json"),
+    }
+    for what, (args, word) in refused.items():
+        r = run(amb + args, root)
+        text = r.stderr.strip() or r.stdout.strip()
+        if r.returncode != 2 or word not in text or "Traceback" in text or len(text.splitlines()) != 1 or (root / args[2]).exists() \
+                or edl_path.read_text(encoding="utf-8") != kept:
+            notes.append(f"{what}: exit {r.returncode} (expected 2, one line that holds \"{word}\", no file written, the edit list as it was): "
+                         f"{text[-240:]}{' - the file WAS written' if (root / args[2]).exists() else ''}")
+    swapped = run(amb + ["rain", "--out", "audio/amb/rain.wav", "--seconds", "6", "--edl", "edit/ep01.edl.json", "--scene", "room", "--replace",
+                         "--gain-db", "-30"], root)
+    now = json.loads(edl_path.read_text(encoding="utf-8"))
+    if swapped.returncode != 0 or now.get("ambience") != {"room": {"file": "audio/amb/rain.wav", "gain_db": -30.0}} \
+            or "in the place of audio/amb/room.wav" not in swapped.stdout or abs(lufs_of("audio/amb/rain.wav", root, band) + 20.0) > 0.5:
+        notes.append(f"--replace with --gain-db: exit {swapped.returncode}, the edit list's ambience {now.get('ambience')}, the new file at "
+                     f"{lufs_of('audio/amb/rain.wav', root, band):.1f} LUFS in the band (expected -20): {(swapped.stderr.strip() or swapped.stdout.strip())[-240:]}")
+    # a line spoken again by the user mutes the clip's own room for its length: with a bed under the scene nothing is said,
+    # without one the mix names the command that makes it
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.3", "-f", "lavfi", "-i",
+         "sine=frequency=1250:sample_rate=48000:duration=0.9", "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1,volume=0.5[a]",
+         "-map", "[a]", "audio/line.wav"], root)
+    now["segments"][1]["lines"][0]["audio"] = "audio/line.wav"
+    edl_path.write_text(json.dumps(now, ensure_ascii=False, indent=1), encoding="utf-8")
+    dry = [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.ass", "--out", "final/ep01.mp4", "--dry-run"]
+    with_bed = run(dry, root)
+    now.pop("ambience")
+    edl_path.write_text(json.dumps(now, ensure_ascii=False, indent=1), encoding="utf-8")
+    without = run(dry, root)
+    said = next((ln for ln in (without.stdout + without.stderr).splitlines() if "room is muted too" in ln), "")
+    if "room is muted too" in with_bed.stdout + with_bed.stderr or "is spoken by audio/line.wav" not in with_bed.stdout \
+            or "make_ambience.py room --out audio/ep01/amb_room.wav --edl edit/ep01.edl.json --scene room" not in said:
+        notes.append(f"a recorded line and the room under it: with a bed under the scene the mix "
+                     f"{'still warns of a muted room' if 'room is muted too' in with_bed.stdout + with_bed.stderr else 'says nothing of the room'} "
+                     f"(expected: nothing); without one it says (expected: the command that makes a bed for the scene): {said[-330:] or '(nothing)'}")
+    now["ambience"] = {"room": {"file": "audio/amb/gone.wav", "gain_db": -28.0}}
+    edl_path.write_text(json.dumps(now, ensure_ascii=False, indent=1), encoding="utf-8")
+    lost = row(run(status, root).stdout)
+    if "room: audio/amb/gone.wav" not in lost or "NOT ON DISK" not in lost:
+        notes.append(f"the overview of a bed whose file is gone (expected: the scene, the file, NOT ON DISK): {lost[:200]}")
+    return notes
+
+
+def case_review_card(root: Path) -> list[str]:
+    """The storyboard held against the picture, shot by shot: with --episode the legend of a contact sheet says where
+    each shot is in the clip, which frames show it and what the storyboard asks of it; --card draws that - a row of
+    frames per shot, in the order of the clip, with the text under it."""
+    py, notes = sys.executable, []
+    board = json.loads((root / "episodes/ep01.json").read_text(encoding="utf-8"))
+    seg = next(s for s in board["segments"] if s["id"] == "s01")
+    seg["shots"] = [
+        {"index": 1, "start": 0, "framing": "a wide shot of the room", "camera": "The camera holds a static shot.",
+         "action": "{hero} walks from the door to the window.", "on_screen_characters": ["hero"]},
+        {"index": 2, "start": 1.5, "framing": "a close-up of the face of {hero}", "lens": "85mm", "camera": "The camera pushes in slowly.",
+         "action": "{hero} looks out and breathes in.", "performance": "His jaw tightens.",
+         "dialogue": [{"speaker": "hero", "language": "Chinese", "text": "天亮之前我得走。", "delivery": "quietly"}], "on_screen_characters": ["hero"]},
+        {"index": 3, "start": 3.0, "framing": "a wide shot from behind {hero}", "camera": "The camera holds a static shot.",
+         "action": "{hero} turns from the window.", "lighting": "Grey light from the window.", "on_screen_characters": ["hero"]}]
+    seg["end_state"] = "{hero} stands with his back to the window."
+    seg["continuity"] = "@observed the coat is unchanged"
+    (root / "episodes/card.json").write_text(json.dumps(board, ensure_ascii=False, indent=1), encoding="utf-8")
+    name = next((c.get("name") for c in board.get("characters") or [] if c.get("id") == "hero"), "hero")
+
+    def clip(folder: str, parts: list[tuple[str, float]], size: str = "1344x768") -> str:
+        """A clip of plain colours, one per shot: what is where on a card can be read from the colours."""
+        dest = root / folder
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        args = ["ffmpeg", "-v", "error", "-y"]
+        for colour, seconds in parts:
+            args += ["-f", "lavfi", "-i", f"color=c={colour}:s={size}:r=24:d={seconds}"]
+        args += ["-filter_complex", "".join(f"[{i}:v]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0,format=yuv420p[v]",
+                 "-map", "[v]", "-c:v", "libx264", "-crf", "18", "-preset", "ultrafast", str(dest)]
+        run(args, root)
+        return folder
+
+    def column(card: Path, x_of: float = 0.1) -> tuple[int, int, list[tuple[str, int]]]:
+        """(width, height, runs) of a card: down one column of it, the runs of red, green and blue - colour and length."""
+        probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(card)], root)
+        try:
+            w, h = (int(v) for v in probe.stdout.strip().split(",")[:2])
+        except ValueError:
+            return 0, 0, []
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(card), "-vf", f"crop=1:{h}:{int(w * x_of)}:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             cwd=root, capture_output=True).stdout
+        runs: list[list] = []
+        for i in range(0, len(raw) - 2, 3):
+            r, g, b = raw[i], raw[i + 1], raw[i + 2]
+            c = "red" if r > 180 and g < 70 and b < 70 else "green" if g > 100 and r < 70 and b < 70 else "blue" if b > 180 and r < 70 and g < 70 else ""
+            if runs and runs[-1][0] == c:
+                runs[-1][1] += 1
+            else:
+                runs.append([c, 1])
+        return w, h, [(c, n) for c, n in runs if c and n > 20]
+
+    sheet = [py, str(HERE / "contact_sheet.py")]
+    # the first cut a quarter of a second before its planned time: the shots are where the picture cuts, not where the plan said
+    three = clip("takes/ep01/s01/s01_9001/card_00001_.mp4", [("red", 1.25), ("green", 1.75), ("blue", 1.0)])
+    # the legend alone: no card is written unless it is asked for
+    plain = run(sheet + [three, "--episode", "episodes/card.json", "--out-dir", "qc/plain"], root)
+    text = plain.stdout
+    shots = re.findall(r"^    shot (\d)  ([\d.]+)-([\d.]+) s  frame\(s\) ([\d, ]+)$", text, re.M)
+    frames = [int(n) for _k, _a, _b, got in shots for n in got.split(",")]
+    count = len([x for x in next((ln for ln in text.splitlines() if ln.startswith("  1: ")), "").split(" | ") if x.strip()])
+    if plain.returncode != 0 or [(k, a, b) for k, a, b, _g in shots] != [("1", "0.00", "1.25"), ("2", "1.25", "3.00"), ("3", "3.00", "4.00")] \
+            or sorted(frames) != list(range(1, count + 1)) or not count or "the limits are the cuts found in the picture" not in text \
+            or f"action      {name} walks from the door to the window." not in text or f"framing     a close-up of the face of {name}, 85mm" not in text \
+            or f"says        {name} (quietly): 天亮之前我得走。" not in text or "light       Grey light from the window." not in text \
+            or f"has to end on: {name} stands with his back to the window." not in text \
+            or "opens from: the end of the segment before it, as its accepted take was observed: the coat is unchanged" not in text \
+            or "{hero}" in text or list((root / "qc/plain").glob("*_card.png")):
+        notes.append(f"the legend by shot (expected: three shots at 0-1.25, 1.25-3, 3-4 s - the cuts found, the first a quarter second "
+                     f"before the planned 1.5 s -, every frame of the sheet in "
+                     f"exactly one of them, the storyboard's text with the name in the place of {{hero}}, the line, what the segment opens "
+                     f"from and ends on, and no card without --card): exit {plain.returncode}, shots {shots}, {count} frame(s) on the sheet, "
+                     f"cards {[c.name for c in (root / 'qc/plain').glob('*_card.png')]}: {text.strip()[-500:]}")
+    # the card: a row per shot, in the order of the clip, three frames wide, with room for the text between the rows
+    made = run(sheet + [three, "--episode", "episodes/card.json", "--out-dir", "qc/card", "--card"], root)
+    card = root / "qc/card/s01_9001_card_00001__card.png"
+    w, h, runs = column(card) if card.is_file() else (0, 0, [])
+    right = column(card, 0.9)[2] if card.is_file() else []
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(card), "-vf", "format=gray", "-f", "rawvideo", "-"], cwd=root, capture_output=True).stdout \
+        if card.is_file() else b""
+    rows = [raw[i * w:(i + 1) * w] for i in range(h)] if w and len(raw) == w * h else []
+    lit = [sum(1 for v in row if v > 150) for row in rows]                # pixels of text: light on the dark strip
+    top = next((i for i, row in enumerate(rows) if max(row) > 60 and min(row) > 60), 0)   # the first row of a frame (no dark strip in it)
+    if made.returncode != 0 or w != 1440 or [c for c, _n in runs] != ["red", "green", "blue"] or [c for c, _n in right] != ["red", "green", "blue"] \
+            or any(abs(n - 274) > 3 for _c, n in runs) or f"card: {card.resolve()}" not in made.stdout.replace("\\", "/") \
+            or not top or max(lit[:top] or [0]) < 20 or max(lit[top + 280:top + 420] or [0]) < 20 or h < 3 * 274 + 300:
+        notes.append(f"the card of a clip with three shots: exit {made.returncode}, {w}x{h} (expected 1440 wide: three frames of 480), down "
+                     f"the left and the right frame {runs} / {right} (expected red, green, blue - the shots in the order of the clip - each "
+                     f"about 274 high), text above the first row of frames: {max(lit[:top] or [0])} light pixels in its fullest line, under "
+                     f"it: {max(lit[top + 280:top + 420] or [0])} (expected some in both: the strip over the card and the first shot's text): "
+                     f"{(made.stderr.strip() or made.stdout.strip())[-240:]}")
+    # the cuts found are not the planned ones: the rows follow the plan, and both the legend and the run say so
+    two = clip("takes/ep01/s01/s01_9002/card_00002_.mp4", [("red", 2.0), ("blue", 2.0)])
+    short = clip("takes/ep01/s01/s01_9003/card_00003_.mp4", [("red", 1.5), ("green", 1.0)])
+    both = run(sheet + [three, two, short, "--episode", "episodes/card.json", "--out-dir", "qc/more", "--card"], root)
+    parts = both.stdout.split("_sheet.png")
+    c2, c3 = column(root / "qc/more/s01_9002_card_00002__card.png")[2], column(root / "qc/more/s01_9003_card_00003__card.png")[2]
+    if both.returncode != 0 or len(parts) != 4 or "the limits are the storyboard's times" not in parts[2] or "shot 2  1.50-3.00 s" not in parts[2] \
+            or "shot 3  NOT IN THE CLIP: it was to begin at 3.00 s, the clip is 2.50 s long" not in parts[3] \
+            or both.stdout.count("framing     ") != 3 or both.stdout.count("as printed above, with the first clip of the segment") != 2 \
+            or [c for c, _n in c2] != ["red", "red", "blue"] or [c for c, _n in c3] != ["red", "green"]:
+        notes.append(f"three takes of one segment - the planned cuts, one cut at 2 s, and a clip that ends before the third shot: exit "
+                     f"{both.returncode}; expected for the second \"the limits are the storyboard's times\" and rows by the plan (down its "
+                     f"left frame: red, red, blue - found {[c for c, _n in c2]}), for the third \"shot 3  NOT IN THE CLIP\" and two rows of "
+                     f"frames (red, green - found {[c for c, _n in c3]}), and the storyboard's text printed once ({both.stdout.count('framing     ')} "
+                     f"\"framing\" lines, expected 3): {both.stdout.strip()[-400:]}")
+    # an upright clip: five narrower frames to a row, the card as wide as before
+    tall = clip("takes/ep01/s01/s01_9004/card_00004_.mp4", [("red", 1.5), ("green", 1.5), ("blue", 1.0)], "768x1344")
+    up = run(sheet + [tall, "--episode", "episodes/card.json", "--out-dir", "qc/tall", "--card"], root)
+    w, h, runs = column(root / "qc/tall/s01_9004_card_00004__card.png")
+    if up.returncode != 0 or w != 1440 or [c for c, _n in runs] != ["red", "green", "blue"] or any(abs(n - 504) > 4 for _c, n in runs):
+        notes.append(f"the card of an upright clip: exit {up.returncode}, {w}x{h}, down the left frame {runs} (expected 1440 wide and red, "
+                     f"green, blue, each 504 high: five frames of 288x504 to a row): {(up.stderr.strip() or up.stdout.strip())[-200:]}")
+    # what the card cannot be made from
+    loose = clip("loose/other.mp4", [("red", 1.5), ("green", 1.5)])
+    for what, args, word in (("--card without a storyboard", [three, "--card"], "--episode <storyboard>"),
+                             ("--card with an edit list", ["--edl", "edit/ep01.edl.json", "--card"], "--edl makes the sheet of those"),
+                             ("a clip whose path names no segment", [loose, "--episode", "episodes/card.json", "--card", "--out-dir", "qc/loose"],
+                              "no card: no segment id of episodes/card.json is in the path of this clip")):
+        r = run(sheet + args, root)
+        said = (r.stderr.strip() or "") + r.stdout
+        want = 0 if what.startswith("a clip") else 1
+        if r.returncode != want or word not in said or "Traceback" in said or list((root / "qc/loose").glob("*_card.png")):
+            notes.append(f"{what}: exit {r.returncode} (expected {want}, and \"{word}\"): {said.strip()[-240:]}")
+    # a storyboard with a slip in it (a shot written as a text): one line that names the place, not a traceback
+    slip = json.loads(json.dumps(board))
+    next(s for s in slip["segments"] if s["id"] == "s01")["shots"].append("he leaves the room")
+    (root / "episodes/card_slip.json").write_text(json.dumps(slip, ensure_ascii=False), encoding="utf-8")
+    r = run(sheet + [three, "--episode", "episodes/card_slip.json", "--out-dir", "qc/slip"], root)
+    if r.returncode != 2 or "segment s01: a shot is an object" not in r.stderr or "validate_episode.py" not in r.stderr \
+            or "Traceback" in r.stderr or len(r.stderr.strip().splitlines()) != 1 or list((root / "qc/slip").glob("*.png")):
+        notes.append(f"a storyboard in which a shot is written as a text (expected: exit 2, one line that names segment s01 and "
+                     f"validate_episode.py, no sheet): exit {r.returncode}, {r.stderr.strip()[-300:]}")
+    return notes
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--keep", help="keep the working files in this folder")
@@ -4948,7 +5267,14 @@ def main():
                               "keeps its length, darkness and place; an entry cut backwards ends every tool in one line)",
                       case_texts_that_meet),
                      ("freezecard", "a card that holds the last frame (the frame is the clip's own, also for a clip tagged "
-                                    "BT.709; under --match-scenes the card moves with the segment it holds)", case_freeze_card))
+                                    "BT.709; under --match-scenes the card moves with the segment it holds)", case_freeze_card),
+                     ("ambience", "a room tone made from noise (make_ambience.py: the same file for the same seed, at the level "
+                                  "it states, its end running on into its beginning; the mix lays it under the scene and loops "
+                                  "it; what cannot be done is refused before anything is written)", case_ambience),
+                     ("card", "the storyboard held against the picture (contact_sheet.py --episode: where each shot is in the "
+                              "clip, the frames that show it and what the storyboard asks of it; --card: a row of frames per "
+                              "shot with that text under it, also when the cuts are not the planned ones or the clip is short)",
+                      case_review_card))
             for folder, title, case in cases:
                 if trouble:
                     record(title.split(" (")[0], "FAIL", "the small episode it starts from was not made")

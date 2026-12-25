@@ -15,6 +15,15 @@ Use the sheet to choose in / out points and to check identity, props and staging
 
 Writes <clip>_sheet.png next to the clip, or <take folder>_<clip>_sheet.png into --out-dir, and prints the legend.
 
+With --episode the legend goes on shot by shot: where each shot of the storyboard is in the clip, which frames of the
+sheet show it, and what the storyboard asks of it (framing, camera, action, performance, the lines) - the text to hold
+against the picture when a take is judged. --card writes that as a picture too, <clip>_card.png: one row per shot,
+its first, middle and last frame, and the storyboard's text under them; above the rows what the segment opens from and
+what it has to end on. A shot's limits are the cuts found in the picture when they are the planned ones (as many, each
+within half a second of its planned time); otherwise the planned times are used and the legend says so - a frame near
+a planned cut may then belong to the neighbouring shot. The card needs a font that can draw the storyboard's text
+(Chinese lines: Microsoft YaHei on Windows, PingFang SC on macOS, a Noto / WenQuanYi font on Linux).
+
 --edl <edit list> makes another sheet: one row per cut between two segments - the last frame the film shows of the
 one, the first frame it shows of the next. It is the place to see what no single clip shows: a jump in brightness or
 tint between two takes of the same room, a person who stands elsewhere, a prop that changed hands. For cuts inside
@@ -41,6 +50,7 @@ sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
 import look  # noqa: E402
 import signals  # noqa: E402
+import titles as title_lib  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -94,6 +104,163 @@ def plan_samples(dur: float, usable: float, fps: float, cuts: list[float], black
         if all(abs(item[0] - t) > 3 * f for t, _tag in picked):
             picked.append(item)
     return sorted(picked)
+
+
+def planned_start(shot) -> float:
+    try:
+        return float(shot.get("start") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def shot_spans(shots: list, cuts: list[float], dur: float, tolerance: float = 0.5) -> tuple[list[tuple[float, float]], bool]:
+    """Where each shot of the storyboard is in the clip: (start, end) in seconds, and whether those limits are the cuts
+    found in the picture (True) or the storyboard's own times (False: the cuts found are not the planned ones - one is
+    missing, or there is one too many - and nothing better than the plan is known)."""
+    planned = [planned_start(s) for s in shots[1:]]
+    found = signals.match_cuts(planned, list(cuts), tolerance)
+    inner = sorted(x["detected"] for x in found["matched"]) if found["ok"] else planned
+    bounds = [0.0] + [min(max(0.0, x), dur) for x in inner] + [dur]
+    return list(zip(bounds, bounds[1:])), bool(found["ok"])
+
+
+def named(text, names: dict) -> str:
+    """A text of the storyboard as a person reads it: {hero} becomes the name the storyboard gives."""
+    return re.sub(r"\{([A-Za-z0-9_]+)\}", lambda m: str(names.get(m.group(1), m.group(0))), str(text or "")).replace("\n", " ").strip()
+
+
+def shot_texts(shot: dict, names: dict) -> list[tuple[str, str]]:
+    """What the storyboard asks of one shot, as (label, text) - only what is written there."""
+    frame = named(shot.get("framing"), names) + (f", {named(shot.get('lens'), names)}" if shot.get("lens") else "")
+    out = [(label, text) for label, text in (("framing", frame), ("camera", named(shot.get("camera"), names)),
+                                             ("action", named(shot.get("action"), names)),
+                                             ("performance", named(shot.get("performance"), names)),
+                                             ("light", named(shot.get("lighting"), names))) if text]
+    lines = shot.get("dialogue") if isinstance(shot.get("dialogue"), list) else []
+    for d in lines:
+        if not isinstance(d, dict) or not str(d.get("text") or "").strip():
+            continue
+        sp = d.get("speaker") if isinstance(d.get("speaker"), str) else "?"
+        who = "narrator" if sp == "narrator" else names.get(sp, sp or "?")
+        how = f" ({named(d.get('delivery'), names)})" if d.get("delivery") else ""
+        out.append(("says", f"{who}{', off screen' if d.get('offscreen') else ''}{how}: {named(d.get('text'), names)}"))
+    if shot.get("sound_cue"):
+        out.append(("sound", named(shot.get("sound_cue"), names)))
+    return out
+
+
+def segment_texts(seg: dict, names: dict) -> list[tuple[str, str]]:
+    """What the storyboard says of the segment as a whole: what it opens from, what it has to end on."""
+    out = []
+    opens = named(seg.get("continuity"), names)
+    if opens.startswith("@observed"):               # the storyboard's word for: where the accepted take before it ended
+        opens = ("the end of the segment before it, as its accepted take was observed" + (": " if opens[9:].strip() else "")
+                 + opens[9:].strip())
+    for label, text in (("opens from", opens), ("has to end on", named(seg.get("end_state"), names))):
+        if text:
+            out.append((label, text))
+    return out
+
+
+CARD_BG, CARD_HEAD, CARD_TEXT, CARD_DIM = "0x161616", "&H0066CCFF&", "&H00E8E8E8&", "&H00A0A0A0&"
+
+
+def shot_card(clip: Path, info: dict, spans: list, shots: list, names: dict, seg: dict, card: Path, width: int, as_found: bool,
+              found_shots: int) -> list[list[float]]:
+    """The card of one clip: a strip of text over the whole width, then for each shot of the storyboard a row of its
+    frames - the first, the middle, the last (five of an upright clip) - and under them what the storyboard asks of it.
+    A shot the clip is too short to hold gets its text and no frames. -> the times of the frames, per shot.
+    Raises RuntimeError when ffmpeg fails. The text is drawn by the subtitle renderer (as titles are), so it can be
+    Chinese; the lines are broken here, by the widths h3lib/titles.py reckons with, and each is placed by itself."""
+    import subprocess
+    import tempfile
+    card = Path(card).resolve()
+    card.parent.mkdir(parents=True, exist_ok=True)
+    f = 1.0 / (info.get("fps") or 24.0)
+    full = 3 * width
+    cols = 3 if (info.get("width") or 16) >= (info.get("height") or 9) else 5      # an upright clip: narrower tiles, more of them
+    tile_w = full // cols // 2 * 2
+    full = tile_w * cols
+    size = max(16, width // 22)                       # 21 px for tiles of 480: read at full size, legible at half
+    pitch, pad = round(size * 1.4), round(size * 0.6)  # every line is placed by itself: the pitch is this one, whatever the font's
+    room = full - 2 * pad
+
+    def block(rows: list[tuple[str, str, str]]) -> list[str]:
+        """(colour, label, text) rows -> the lines as the renderer takes them."""
+        out = []
+        for colour, label, text in rows:
+            got = title_lib.fill_lines((f"{label}  " if label else "") + text, room, size)
+            for i, ln in enumerate(got):
+                ln = title_lib._clean(ln)
+                if i == 0 and label:                 # the label in a dimmer tone, the text in its own
+                    ln = f"{{\\c{CARD_DIM}}}{ln[:len(label)]}{{\\c{colour}}}{ln[len(label):]}"
+                else:
+                    ln = f"{{\\c{colour}}}{ln}"
+                out.append(ln)
+        return out
+
+    dur = spans[-1][1]
+    top_rows = [(CARD_HEAD, "", f"{seg.get('id', '?')}  {clip.parent.name}/{clip.name}  -  {dur:.2f} s, {found_shots} shot(s) found in "
+                                f"the picture, the storyboard has {len(shots)}"
+                                + ("" if as_found else "  -  the cuts found are not the planned ones: the rows below follow the "
+                                                       "storyboard's times, and a frame near a planned cut may show the neighbouring shot"))]
+    top_rows += [(CARD_TEXT, label, text) for label, text in segment_texts(seg, names)]
+    blocks, times = [block(top_rows)], []
+    for k, ((t0, t1), shot) in enumerate(zip(spans, shots)):
+        number = shot.get("index", k + 1)
+        if t1 - t0 < 2 * f:                           # the clip ends before this shot begins
+            times.append([])
+            rows = [(CARD_HEAD, "", f"shot {number}   not in the clip: it was to begin at {planned_start(shot):.2f} s, the clip is {dur:.2f} s long")]
+        else:
+            last = max(t0, t1 - 2 * f)
+            at = [min(last, t0 + f)] + [t0 + (t1 - t0) * j / (cols - 1) for j in range(1, cols - 1)] + [last]
+            times.append([round(x, 3) for x in at])
+            rows = [(CARD_HEAD, "", f"shot {number}   {t0:.2f}-{t1:.2f} s   frames at {', '.join(f'{x:.2f}' for x in at)} s")]
+        rows += [(CARD_TEXT, label, text) for label, text in shot_texts(shot, names)]
+        blocks.append(block(rows))
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for i, at in enumerate(times):
+            for j, x in enumerate(at):
+                dest = tmp / f"t{i}_{j}.png"
+                if not signals.grab_frame(clip.resolve(), max(0.0, x - 0.25 * f), dest, tile_w):   # a quarter frame early: the frame meant
+                    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-sseof", "-1", "-i", str(clip.resolve()), "-vf", f"scale={tile_w}:-2",
+                                        "-update", "1", str(dest)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if r.returncode != 0 or not dest.exists():
+                        raise RuntimeError(f"ffmpeg could not extract a frame at {x:.2f}s from {clip}: {r.stderr.strip()[-300:]}")
+        first = next((tmp / f"t{i}_0.png" for i, at in enumerate(times) if at), None)
+        tile_h = (int(signals.probe(first)["height"] or 0) if first else 0) or round(tile_w * 9 / 16 / 2) * 2
+        heights = [(len(lines) * pitch + 2 * pad + 1) // 2 * 2 for lines in blocks]
+        inputs, graph, stack, events, y, n_in = [], [], [], [], 0, 0
+        for k, lines in enumerate(blocks):
+            at = times[k - 1] if k else []
+            if at:                                    # the frames of the shot, the room for its text under them
+                for j in range(len(at)):
+                    inputs += ["-i", f"t{k - 1}_{j}.png"]
+                row = "".join(f"[{n_in + j}:v]" for j in range(len(at)))
+                graph.append(f"{row}hstack=inputs={len(at)},pad={full}:{tile_h + heights[k]}:0:0:color={CARD_BG},setsar=1[r{k}]")
+                n_in += len(at)
+                y += tile_h
+            else:                                     # text alone: the strip at the top, or a shot the clip does not hold
+                inputs += ["-f", "lavfi", "-i", f"color=c={CARD_BG}:s={full}x{heights[k]}:d=1"]
+                graph.append(f"[{n_in}:v]setsar=1[r{k}]")
+                n_in += 1
+            stack.append(f"[r{k}]")
+            events += [f"Dialogue: 0,0:00:00.00,0:00:10.00,T,,0,0,0,,{{\\an7\\pos({pad},{y + pad + i * pitch})}}{ln}" for i, ln in enumerate(lines)]
+            y += heights[k]
+        (tmp / "card.ass").write_text(
+            "[Script Info]\nScriptType: v4.00+\n" + f"PlayResX: {full}\nPlayResY: {y}\n" + "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: T,{title_lib.default_font()},{size},{CARD_TEXT},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" + "\n".join(events) + "\n",
+            encoding="utf-8")
+        graph.append(f"{''.join(stack)}vstack=inputs={len(stack)},subtitles=card.ass[out]")
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(graph), "-map", "[out]", "-frames:v", "1",
+                            "-update", "1", str(card)], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(tmp))
+        if r.returncode != 0 or not card.exists():
+            raise RuntimeError(f"ffmpeg could not build the card: {r.stderr.strip()[-300:]}")
+    return times
 
 
 def cut_sheet(edl_path: Path, out: Path | None, width: int, font) -> None:
@@ -168,9 +335,15 @@ def main():
     ap.add_argument("--cols", type=int, default=4)
     ap.add_argument("--width", type=int, default=480, help="width of one frame in the sheet")
     ap.add_argument("--out-dir", help="for clips: the folder the sheets go to (default: next to each clip)")
+    ap.add_argument("--card", action="store_true",
+                    help="with --episode: also write <clip>_card.png - one row per shot of the storyboard, three frames of it and "
+                         "the storyboard's text under them")
     a = ap.parse_args()
     if a.freeze_tail is None:
         a.freeze_tail = 1.0 if a.episode else 0.0
+    if a.card and (a.edl or not a.episode):
+        sys.exit("--card puts the storyboard's text under the frames of each shot: it goes with clips and --episode <storyboard>"
+                 + (" (an edit list has cuts between clips, not shots: --edl makes the sheet of those)" if a.edl else ""))
     if a.edl:
         if a.files:
             sys.exit("--edl makes the sheet of an edit list's cuts; give clips in a separate run")
@@ -199,11 +372,23 @@ def main():
     used: set[str] = set()
     stems = [x.stem for x in paths]
     segs = {}
+    names: dict = {}
     if a.episode:
-        segs = {x["id"]: x for x in json.loads(Path(a.episode).read_text(encoding="utf-8"))["segments"]}
+        from storyboard import read_checked                  # a text where a list of objects belongs: one line, no traceback
+        board = read_checked(a.episode)
+        segs = {x["id"]: x for x in board["segments"]}
+        for kind in ("characters", "scenes", "props"):
+            for x in board.get(kind) or []:
+                if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]:
+                    names[x["id"]] = x.get("name") or x["id"]
+        if a.card and title_lib.default_font() not in signals.cjk_fonts() and signals.has_cjk(json.dumps(board, ensure_ascii=False)):
+            print(f"NOTE: the storyboard has Chinese text (names, lines) and the font the card is drawn with ({title_lib.default_font()}) was "
+                  f"not found on this machine: on the card that text may show as empty boxes - the legend printed here has it in full. "
+                  f"(Windows: Microsoft YaHei comes with the system; Linux: install fonts-noto-cjk)")
     font = signals.find_font()
     if not font:
         print("NOTE: no TrueType font found (set H3_QC_FONT) - sheets are unstamped, use the legend below")
+    told: set[str] = set()
     for p in paths:
         info = signals.probe(p)
         if not info["width"]:
@@ -239,6 +424,37 @@ def main():
         print(f"  {dur:.2f}s, {len(det['cuts']) + 1} shot(s) found{planned}, cuts at {[c['t'] for c in det['cuts']] or 'none'}"
               + (f", black {bf['black']}" if bf["black"] else "") + (f", frozen {bf['freeze']}" if bf["freeze"] else "") + murky)
         print("  " + " | ".join(f"{i + 1}: {t:.2f}s {tag}" for i, (t, tag) in enumerate(samples)))
+        if a.card and not seg:
+            print(f"  no card: no segment id of {a.episode} is in the path of this clip (a take's folder carries it: takes/<episode>/<segment>/...)")
+        if not seg or not shots:
+            continue
+        spans, as_found = shot_spans(shots, [c["t"] for c in det["cuts"]], dur)
+        print("  by shot - what the storyboard asks for, and the frames above that show it ("
+              + ("the limits are the cuts found in the picture" if as_found else
+                 "the limits are the storyboard's times: the cuts found are not the planned ones, and a frame near a planned cut may "
+                 "show the neighbouring shot - qc_probe.py --episode says which cut is missing or too many") + "):")
+        again = seg["id"] in told                   # several takes of one segment: its text is printed with the first
+        told.add(seg["id"])
+        for k, ((t0, t1), shot) in enumerate(zip(spans, shots)):
+            inside = [str(i + 1) for i, (x, _tag) in enumerate(samples) if t0 <= x < t1 or (k == len(spans) - 1 and x >= t1)]
+            if t1 - t0 < 2.0 / (info["fps"] or 24.0):
+                print(f"    shot {shot.get('index', k + 1)}  NOT IN THE CLIP: it was to begin at {planned_start(shot):.2f} s, the clip is {dur:.2f} s long")
+            else:
+                print(f"    shot {shot.get('index', k + 1)}  {t0:.2f}-{t1:.2f} s  " + (f"frame(s) {', '.join(inside)}" if inside else
+                                                                                   "no frame of this sheet (--max allows more)"))
+            for label, text in ([] if again else shot_texts(shot, names)):
+                print(f"        {label:<12}{text}")
+        for label, text in ([] if again else segment_texts(seg, names)):
+            print(f"    {label}: {text}")
+        if again:
+            print(f"    (what the storyboard asks of each shot of {seg['id']}: as printed above, with the first clip of the segment)")
+        if a.card:
+            card = sheet.with_name(sheet.name[:-len("_sheet.png")] + "_card.png")
+            try:
+                shot_card(p, info, spans, shots, names, seg, card, a.width, as_found, len(det["cuts"]) + 1)
+            except RuntimeError as e:
+                sys.exit(str(e))
+            print(f"  card: {card}")
 
 
 if __name__ == "__main__":

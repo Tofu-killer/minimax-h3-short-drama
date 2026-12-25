@@ -1061,6 +1061,28 @@ def main():
                       f"{py('comfy_submit.py')} {cli(FLOWS / 'acestep15_music.api.json')} --set \"94.tags=<genre, instruments, mood>\" "
                       f"--set 120.value={max(10, math.ceil(n_frames / fps_cut) + 2)} --out {cli(Path('audio') / cut)} --tag score --dry-run; "
                       f"then name the file under \"music\" in {edl_path} and mix again (references/audio-and-post.md §2)")
+        # a bed under a scene is optional as well: one steady room under segments that were made one by one
+        beds = edl.get("ambience") if isinstance(edl.get("ambience"), dict) else {}
+        scenes = []
+        for s_ in edl.get("segments") or []:
+            sc = s_.get("scene") if isinstance(s_, dict) and not title_lib.is_card(s_) else None
+            if isinstance(sc, str) and sc and sc not in scenes:
+                scenes.append(sc)
+        gone = [f"{k}: {v.get('file')}" for k, v in beds.items()
+                if isinstance(v, dict) and v.get("file") and not edl_lib.resolve(edl_path, v["file"]).exists()]
+        bare = [sc for sc in scenes if sc not in beds]
+        post["ambience"] = "missing" if gone else "none" if not beds else "set" if not bare else "some"
+        if gone:
+            print(f"     ambience   {'; '.join(gone)}  !! NOT ON DISK - the mix stops on a missing file")
+        elif beds:
+            print(f"     ambience   a bed under {'every scene' if not bare else 'scene ' + ', '.join(k for k in scenes if k in beds)}"
+                  + (f"; none under {', '.join(bare)} (optional)" if bare else ""))
+        elif scenes:
+            print(f"     ambience   none in the edit list (optional): one steady bed under a scene hides the steps between the rooms of "
+                  f"segments that were made one by one. A recording of a room, or one made from noise - {py('make_ambience.py')} --list, "
+                  f"then {py('make_ambience.py')} <recipe> --out {cli(Path('audio') / cut / ('amb_' + scenes[0] + '.wav'))} --edl {cli(edl_path)} "
+                  f"--scene {cli(scenes[0])}" + (f" (the scenes of this cut: {', '.join(scenes)})" if len(scenes) > 1 else "")
+                  + " and mix again (references/audio-and-post.md §2)")
     if todo and not any(r["next"] for r in reports):
         print(f"     next       {todo}")
     elif todo:                                   # segments are open: theirs come first, this one is what follows

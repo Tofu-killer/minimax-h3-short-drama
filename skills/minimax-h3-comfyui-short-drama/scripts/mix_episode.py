@@ -74,6 +74,7 @@ sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
 import look  # noqa: E402
 import titles as title_lib  # noqa: E402
+from guard import quoted as _quoted  # noqa: E402   a name with a space in a command the mix prints
 
 
 def _utf8_console() -> None:
@@ -235,7 +236,7 @@ def free_cut_skips(edl: dict, ln: dict) -> bool:
     return edl_lib.cut_away(edl, ln)
 
 
-def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, warnings: list) -> dict:
+def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, warnings: list, edl_name: str = "") -> dict:
     """Lines spoken again by the user (`lines[].audio`): where each recording goes, how loud, and how long the clip's
     own sound gives way. Prints one line for each and adds to `warnings`. -> {segment id: [(line, placement)]}"""
     dubs: dict[str, list] = {}
@@ -272,8 +273,13 @@ def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, w
             if not s.get("scene") in amb_cfg and not s.get("nondialogue"):
                 hole = f"{p['id']}: under the recorded line the clip's own room is muted too"
                 if not any(w.startswith(hole) for w in warnings):
+                    sc = s.get("scene")
+                    bed = (f"make_ambience.py room --out {_quoted(f'audio/{edl_lib.list_name(edl_name)}/amb_{sc}.wav')} --edl "
+                           f"{_quoted(edl_name)} --scene {_quoted(sc)} (--list: the other recipes)"
+                           if sc and edl_name else "make_ambience.py makes one")
                     warnings.append(f"{hole} - a recording made in another room sounds cut in. A scene ambience in the edit list "
-                                    f"(\"ambience\": {{\"{s.get('scene') or '<scene id>'}\": {{\"file\": ...}}}}) runs under both and hides the seam")
+                                    f"(\"ambience\": {{\"{sc or '<scene id>'}\": {{\"file\": ...}}}}) runs under both and hides the seam: "
+                                    f"a recording of a room, or a bed made from noise - {bed}")
     return dubs
 
 
@@ -571,7 +577,7 @@ def main():
         if any(ln.get("audio") for p in plan for ln in p["seg"].get("lines") or []):
             said: list[str] = []
             with tempfile.TemporaryDirectory() as td:        # the recordings are read (where the voice starts, how loud)
-                line_recordings(plan, resolve, Path(td), loud, amb_cfg, said)
+                line_recordings(plan, resolve, Path(td), loud, amb_cfg, said, a.edl)
             for w in said:
                 print(f"WARN  {w}")
         return
@@ -649,7 +655,7 @@ def main():
         take_gain: dict[str, float] = {}
         inputs, chains, labels = [], [], []
         seg_report = []
-        dubs = line_recordings(plan, resolve, tmp, loud, amb_cfg, warnings)
+        dubs = line_recordings(plan, resolve, tmp, loud, amb_cfg, warnings, a.edl)
         for idx, p in enumerate(plan):
             s = p["seg"]
             src = s.get("audio")

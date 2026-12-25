@@ -209,18 +209,18 @@ def _wide(ch: str) -> bool:
     return unicodedata.east_asian_width(ch) in ("W", "F")
 
 
-def text_px(text: str, size: float, spacing: float = 0.0) -> float:
+def text_px(text: str, size: float, spacing: float = 0.0, latin: float = LATIN) -> float:
     """About how wide a line of this text is drawn, in pixels of the frame the type size is given for."""
-    return sum((size if _wide(ch) else size * LATIN) + spacing for ch in text)
+    return sum((size if _wide(ch) else size * latin) + spacing for ch in text)
 
 
-def _fill(pieces: list[str], limit: float, size: float, spacing: float) -> list[str]:
+def _fill(pieces: list[str], limit: float, size: float, spacing: float, latin: float = LATIN) -> list[str]:
     lines, cur = [], ""
     for a in pieces:
         if a == " ":
             cur += " " if cur else ""
             continue
-        if cur.strip() and text_px((cur + a).rstrip(), size, spacing) > limit:
+        if cur.strip() and text_px((cur + a).rstrip(), size, spacing, latin) > limit:
             lines.append(cur.rstrip())
             cur = a
         else:
@@ -230,13 +230,19 @@ def _fill(pieces: list[str], limit: float, size: float, spacing: float) -> list[
     return lines
 
 
-def wrap_lines(text: str, room: float, size: float, spacing: float = 0.0) -> list[str]:
-    """A text wider than one line of the frame, as lines of about equal width. It is broken between words where it has
-    spaces (a title in Latin letters is never cut inside a word that fits on a line), between characters where it has
-    none (Chinese)."""
-    total = text_px(text, size, spacing)
-    if room <= 0 or total <= room:
+PROSE = 0.48        # a Latin letter of ordinary mixed-case prose, spaces included (LATIN is the widest capital: a title can be all capitals)
+
+
+def fill_lines(text: str, room: float, size: float, spacing: float = 0.0, latin: float = PROSE) -> list[str]:
+    """A paragraph as lines that are each filled as far as they go (a title wants lines of equal width, a paragraph
+    does not): broken between words, between characters where there are no spaces, and inside a word only when the
+    word alone is longer than a line."""
+    if room <= 0 or text_px(text, size, spacing, latin) <= room:
         return [text]
+    return _fill(_pieces(text, room, size, spacing, latin), room, size, spacing, latin)
+
+
+def _pieces(text: str, room: float, size: float, spacing: float, latin: float = LATIN) -> list[str]:
     atoms, word = [], ""                     # a run of Latin letters is one piece, a Chinese character stands alone
     for ch in text:
         if ch == " " or _wide(ch):
@@ -250,16 +256,27 @@ def wrap_lines(text: str, room: float, size: float, spacing: float = 0.0) -> lis
         atoms.append(word)
     pieces = []
     for a in atoms:                          # a single word longer than a line: cut where the line ends
-        if a != " " and text_px(a, size, spacing) > room:
+        if a != " " and text_px(a, size, spacing, latin) > room:
             cut = ""
             for ch in a:
-                if cut and text_px(cut + ch, size, spacing) > room:
+                if cut and text_px(cut + ch, size, spacing, latin) > room:
                     pieces.append(cut)
                     cut = ""
                 cut += ch
             pieces.append(cut)
         else:
             pieces.append(a)
+    return pieces
+
+
+def wrap_lines(text: str, room: float, size: float, spacing: float = 0.0) -> list[str]:
+    """A text wider than one line of the frame, as lines of about equal width. It is broken between words where it has
+    spaces (a title in Latin letters is never cut inside a word that fits on a line), between characters where it has
+    none (Chinese)."""
+    total = text_px(text, size, spacing)
+    if room <= 0 or total <= room:
+        return [text]
+    pieces = _pieces(text, room, size, spacing)
     rows = max(2, -(-int(total) // max(1, int(room))))
     while True:
         limit = total / rows
