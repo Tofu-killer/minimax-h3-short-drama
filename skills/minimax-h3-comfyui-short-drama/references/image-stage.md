@@ -1,7 +1,7 @@
 # 生图阶段：定妆照 / 角色板 / 场景母版 + 九宫格 / 道具 / 逐镜首帧 → H3
 
 > 依据：`docs/13-github-survey/05、06、07、09、10、11、12` + 源码精读（mathruffian-dot/shanshiba-workflow-colab `docs/07`、`docs/03`、`tools/gen_image.py`、`make_film.py`；SwotAtmk/infinite-creation `lib/core/prompts.js` 与 `comfyui_original_workflows/NVIDIA/*.json`；wbliang168/manju-studio `gen_zimage_keys.py`；okaypic `gen_sheets.py`、`cast-format.md`；anymouschina/TapCanvas `face-design.md`；manju-laoli `scene-grid-template.md`；chiphoton Codex-Drama `visual-development.md`；Fizgig-H3-Still README）+ HF 文件列表（2026-11-08 抓取）+ ComfyUI `v0.37.2`–`v0.46.2` 各发布 tag 源码（2026-11-21 逐 tag 核对）+ `docs/14-ai-video-workflows/05`（2026-11-21：H3-Image、编辑 LoRA、资产冻结、分轨门禁；LoRA 文件名与触发句同日对照 HF 模型卡与官方模板 JSON）。
-> 前提：RTX 4090 24 GB、Windows、ComfyUI 0.37.2（MiniMax-H3-Image 节点需 ≥ 0.45、P-H3-Image 节点需 ≥ 0.44，当前最新 0.46.2；其余仍按 0.37.2）、系统内存 ≥ 32 GB（推荐 64 GB）、只从 HuggingFace / GitHub 下载。「单机实测」= 只有一台机器的数据，口径照抄原作者；「待 A/B」= 机制上应如此、但没人在 4090 上验证过，先做样片再定。`docs/14` 带来的条目没有一条在 4090 上实跑过。
+> 前提：RTX 4090 24 GB、Windows、ComfyUI 0.37.2（MiniMax-H3-Image 节点需 ≥ 0.45、P-H3-Image 节点需 ≥ 0.44；这份文档里的源码核对做到 v0.46.2，各版本新增了什么见 `comfyui-nodes.md` 的版本表；其余仍按 0.37.2）、系统内存 ≥ 32 GB（推荐 64 GB）、只从 HuggingFace / GitHub 下载。「单机实测」= 只有一台机器的数据，口径照抄原作者；「待 A/B」= 机制上应如此、但没人在 4090 上验证过，先做样片再定。`docs/14` 带来的条目没有一条在 4090 上实跑过。
 
 ## 0. 流程总览
 
@@ -17,7 +17,7 @@
 
 ## 1. 选模型（24 GB、0.37.2、HF 文件名）
 
-ComfyUI 0.37.2 已内置 Qwen-Image 2.1（`TextEncodeQwenImage21`、`QwenImage21Cache`）、Qwen-Image-Edit Plus（`TextEncodeQwenImageEditPlus`）、Krea2、Z-Image 的模型定义（v0.37.2 `comfy_extras/nodes_qwen.py`、`comfy/supported_models.py`）；**两个 H3 出图节点都不在 0.37.2**：`PH3ImageConditioning` 自 **v0.44.0**、`MiniMaxH3ImageConditioning` 自 **v0.45.0** 进入正式版，当前最新 v0.46.2，不必跑 master（逐 tag 源码核对，2026-11-21；v0.37.2 的 `nodes_minimax_h3.py` 544 行，没有这两个类）。
+ComfyUI 0.37.2 已内置 Qwen-Image 2.1（`TextEncodeQwenImage21`、`QwenImage21Cache`）、Qwen-Image-Edit Plus（`TextEncodeQwenImageEditPlus`）、Krea2、Z-Image 的模型定义（v0.37.2 `comfy_extras/nodes_qwen.py`、`comfy/supported_models.py`）；**两个 H3 出图节点都不在 0.37.2**：`PH3ImageConditioning` 自 **v0.44.0**、`MiniMaxH3ImageConditioning` 自 **v0.45.0** 进入正式版，不必跑 master（逐 tag 源码核对，2026-11-21，当时最新是 v0.46.2；v0.37.2 的 `nodes_minimax_h3.py`（631 行，2026-12-25 重数）里没有这两个类）。
 
 | 用途 | 首选模型 | HF 仓库 / 文件（放入 `models/<子目录>`） | 文件大小 | 采样 |
 |------|---------|----------------------|---------|------|

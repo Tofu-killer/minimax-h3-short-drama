@@ -46,7 +46,7 @@
 ## 5c. 补充（`12-fresh-followup.md`）
 
 - 段末的「只说引号里的词」由 `build_prompts.py` 自动加：多人对白 `Speak only the quoted dialogue lines. Those are the only words in the video.`，单人 `… After that nobody says anything else.`；无台词段在 `[Shot 1]` 里写 `Nobody speaks in this video; every mouth stays closed …`（来源做法的原句是 `They speak naturally… Those are the only words.` / `Nobody speaks, there are no words at all`）。
-- 一段 ≤ 1 次 `turn / spin`；禁 wink / blow a kiss / raise eyebrow / lick（会切脸特写）；LoRA 触发词不进有台词段。
+- 一段 ≤ 1 次 `turn / spin`；禁 wink / blow a kiss / raise eyebrow / lick（会切脸特写）；LoRA 触发词不进有台词段（实测会被角色念出来：`DY` 念成 "D.Y."；去掉词，LoRA 照挂）。
 - 长独白镜用**四分之三正面**，侧脸近景 ≤ 2 s；Dolly Zoom 单独出 6–7 s 单镜再裁 3.2 s 替入，不在 15 s 多镜段内做。
 - 动作镜用首尾帧时写 `Between these two frames the motion is continuous and physically connected, not a cut`。
 

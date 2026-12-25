@@ -274,8 +274,10 @@ def main():
     _fps, _plan, total = edl_lib.timeline(edl)
     print(f"wrote {out_path}: {len(segments)} segment(s), {total} frames = {total / a.fps:.3f}s")
     sizes: dict[str, list[str]] = {}
+    shapes = edl_lib.shape_notes(segments, int(edl["width"]), int(edl["height"]))
+    other_shape = {line.split(":", 1)[0] for line in shapes}  # a clip of another shape is no unrefined draft: it has its own line
     for e in segments:                                       # one size for the whole film, or some segments were left unrefined
-        if e.get("src_size"):
+        if e.get("src_size") and e["id"] not in other_shape:
             sizes.setdefault(e["src_size"], []).append(e["id"])
     if len(sizes) > 1:
         biggest = max(sizes, key=lambda z: int(z.split("x")[0]) * int(z.split("x")[1]))
@@ -283,6 +285,8 @@ def main():
         print(f"note: the clips are not all the same size - {biggest}: {', '.join(sizes[biggest])}; {rest}. mix_episode.py scales "
               f"everything to the delivery size, so a smaller clip is shown enlarged: if it is a draft whose refine was not made or "
               f"not picked, the film will be soft there")
+    for line in shapes:
+        print(f"WARN {line}")
     if doubts:
         print(f"CHECK: {', '.join(doubts)} - the clip in the edit is not a clean second pass of the take that was accepted "
               f"(WARN lines above say what it is). To use another clip: --pick <segment>=<clip> (rebuilds that segment's entry only)")

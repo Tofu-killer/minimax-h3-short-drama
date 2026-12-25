@@ -512,6 +512,44 @@ def main():
                 r2 = run(swap[:-1] + ["--lora", "minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors"], work)
                 if "add up to strength 1.4" not in r.stdout or "two distillation LoRAs" not in r2.stdout:
                     notes.append(f"--lora advice: {r.stdout.strip()[-160:]} | {r2.stdout.strip()[-160:]}")
+                # ... a training checkpoint's `step2000` is no speed-up LoRA; one LoRA above 1.3 is above 1.3 in total; a name
+                # with a version dot still gets its extension
+                r = run(swap[:-1] + ["--lora", "linlan_step2000:0.6"], work)
+                r2 = run(swap[:-1] + ["--lora", "a_style_v1.5:1.5"], work)
+                r3 = run(swap[:-1] + ["--lora", "a_style_v1.5:1.2"], work)
+                if "distillation" in r.stdout or "advice:" in r.stdout or "advice:" in r3.stdout \
+                        or "a_style_v1.5.safetensors is loaded at strength 1.5 beside the speed-up LoRA" not in r2.stdout:
+                    notes.append(f"--lora, what counts as a speed-up LoRA / one strong LoRA: {r.stdout.strip()[-160:]} | {r2.stdout.strip()[-160:]}")
+                # a speed-up LoRA made for the other weights: named as such, and its own shift is not advised on these weights
+                # (Ref2VA at shift 6 came out black); with the character swap LoRA it is that LoRA's own recipe
+                fl2v_on_ref = swap + ["145.lora_name=minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"]
+                r, r2 = run(fl2v_on_ref, work), run(fl2v_on_ref + ["--lora", "h3_character_swap_v1.5:1.0"], work)
+                said, said2 = ([x for x in o.stdout.splitlines() if "advice:" in x] for o in (r, r2))
+                if len(said) != 1 or "use the LoRA made for those weights" not in said[0] or len(said2) != 1 \
+                        or "the pairing the author of h3_character_swap_v1.5.safetensors runs" not in said2[0] or "6 / 3" in r.stdout + r2.stdout:
+                    notes.append(f"a FL2V speed-up LoRA on the Ref2VA weights: {' | '.join(said + said2)[-300:]}")
+                # a run beside the take that is already in the folder: the tag proposed is one whose folder is free - never the
+                # folder of the take's own second pass
+                for name in ("s03_7", "s03_refine_7"):
+                    (work / "takes/tagged/s03" / name).mkdir(parents=True, exist_ok=True)
+                    (work / "takes/tagged/s03" / name / "clip.mp4").write_bytes(b"selfcheck")
+                tagged = ["--out", "takes/tagged/s03", "--tag", "s03", "--seed", "7"]
+                r, r2 = run(swap[:-1] + tagged, work), run([x.replace("h3_ref2va.api.json", "h3_ref2va_refine.api.json") for x in swap[:-1]] + tagged, work)
+                (work / "takes/tagged/s03/s03_refine_7/clip.mp4").unlink()
+                (work / "takes/tagged/s03/s03_refine_7").rmdir()
+                r3 = run([x.replace("h3_ref2va.api.json", "h3_ref2va_refine.api.json") for x in swap[:-1]] + tagged, work)
+                if not all("give this run its own --tag (e.g. --tag s03_b)" in x.stdout for x in (r, r2)) or "--tag s03_refine)" not in r3.stdout:
+                    notes.append(f"the tag proposed for a run beside an earlier one: {r.stdout.strip()[-200:]} | {r3.stdout.strip()[-200:]}")
+                # what --media and --set cannot wire is refused, not dropped: a reference video listed in the media file, a value
+                # written into a reference slot
+                with_video = json.loads((work / "prompts/s03.media.json").read_text(encoding="utf-8"))
+                with_video["media"].append({"type": "video", "path": with_video["media"][0]["path"], "role": "reference_video"})
+                (work / "prompts/s03_video.media.json").write_text(json.dumps(with_video, ensure_ascii=False), encoding="utf-8")
+                r = run([x.replace("prompts/s03.media.json", "prompts/s03_video.media.json") for x in swap[:-1]], work)
+                r2 = run(swap + ["136.ref_videos.ref_video_0=@prompts/s03.txt"], work)
+                if r.returncode != 2 or "--media wires pictures and voice samples only" not in r.stderr + r.stdout \
+                        or r2.returncode != 2 or "a reference slot takes a connection" not in r2.stderr + r2.stdout:
+                    notes.append(f"a reference video in the media file / in --set: exits {r.returncode} {r2.returncode} {(r.stderr.strip() or r.stdout.strip())[-160:]}")
                 # --crf: the take's mp4 at a chosen H.264 quality - the three inputs SaveVideo's choices lead to
                 r = run(swap[:-1] + ["--crf", "16", "--write-workflow", "qc/crf.api.json"], work)
                 cw = json.loads((work / "qc/crf.api.json").read_text(encoding="utf-8")) if (work / "qc/crf.api.json").is_file() else {}
@@ -608,6 +646,31 @@ def main():
                         and "(--lora h3-realism-people-t2v-i2v-r2v.safetensors:0.5)" in r_kept_less.stdout):
                     notes.append(f"a draft and its second pass, --anchor and --lora on both: {r_same.stdout.strip()[-200:]} | "
                                  f"{r_less.stdout.strip()[-160:]} | {r_kept_less.stdout.strip()[-160:]}")
+                # ... and by what the model ran with: a take sampled without the speed-up LoRA and with ref_image_size max. The
+                # reference size follows the take's record like canvas and length; another speed-up setup in the second pass is said
+                slow = submit_mod.first_pass_signature(submit_mod.effective(
+                    {k: (dict(v, inputs=dict(v["inputs"], **({"value": False} if k == "146" else {"ref_image_size": "max"} if k == "136" else {})))
+                         if k in ("146", "136") else v) for k, v in drawn.items() if isinstance(v, dict) and "class_type" in v}))
+                (seg / "s03_7/run.json").write_text(json.dumps(dict(rec, first_pass=slow)), encoding="utf-8")
+                kept_cmd = sig_refine + lora + ["--from-latent", str(seg / "s03_7")]
+                r_slow, r_slow_ok = run(kept_cmd, work), run(kept_cmd + ["--set", "146.value=false", "--set", "300.steps_override=0"], work)
+                r_slow_size = run(kept_cmd + ["--set", "136.ref_image_size=match"], work)
+                if not ("ref_image_size max" in slow and "turbo" not in slow
+                        and "ref_image_size match -> max" in r_slow.stdout and "WARNING" not in r_slow.stdout
+                        and "Note: it was sampled with no speed-up LoRA in the chain" in r_slow.stdout
+                        and "--set 146.value=false - 105:126.value in h3_fl2va* - together with --set 300.steps_override=0" in r_slow.stdout
+                        and "Note:" not in r_slow_ok.stdout and "WARNING" not in r_slow_ok.stdout
+                        and "prepared with ref_image_size max and the H3 node now has match" in r_slow_size.stdout
+                        and "--set 136.ref_image_size=max" in r_slow_size.stdout):
+                    notes.append(f"--from-latent, the model the take was sampled with: {r_slow.stdout.strip()[-260:]} | {r_slow_size.stdout.strip()[-160:]}")
+                # ... and on which ComfyUI: after an upgrade in the middle of an episode a first pass run again from the seed is not
+                # certain to be that take (the model code changed between 0.37.2 and 0.50.0); a kept latent still is
+                old_rec = {"comfyui_version": "0.37.2"}
+                v_seed, v_kept = submit_mod.other_version(old_rec, "0.50.0"), submit_mod.other_version(old_rec, "0.50.0", from_latent=True)
+                if "made on ComfyUI 0.37.2, this server is 0.50.0" not in v_seed or "--from-latent" not in v_seed \
+                        or "the latent is the take" not in v_kept or submit_mod.other_version(old_rec, "0.37.2") \
+                        or submit_mod.other_version(old_rec, None) or submit_mod.other_version({}, "0.50.0"):
+                    notes.append(f"a take made on another ComfyUI version: {v_seed[-160:]} | {v_kept[-120:]}")
                 # a take keeps what it was made from (prompt.txt + media.json): submitting from that copy files beside that take
                 made = work / "takes/keep/s03/s03_7"
                 made.mkdir(parents=True, exist_ok=True)
@@ -759,6 +822,28 @@ def main():
                     r = run(cmd[:5] + ["--set", "1.image=@bible/face.png", "--out", "qc/stand_in_bad", "--preflight-only"] + sets, work)
                     if r.returncode != 2 or expect not in r.stderr or len(state["jobs"]) != jobs:
                         notes.append(f"nested --set {' '.join(sets)}: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                # a confirmation is given for the take AND the folder it goes to: the id of one destination does not run the job
+                # into another, nor over another run's files; the confirmed command runs, and passes again once the take is there
+                conf = cmd[:5] + ["--set", "1.image=@bible/face.png", "--out", "qc/confirm", "--poll", "0.2", "--tag"]
+
+                def batch_of(r) -> str:
+                    return next((ln.split()[1].rstrip(":") for ln in r.stdout.splitlines() if ln.startswith("batch ")), "")
+                id_one, id_two = batch_of(run(conf + ["one", "--dry-run"], work)), batch_of(run(conf + ["two", "--dry-run"], work))
+                jobs = len(state["jobs"])
+                r_other = run(conf + ["two", "--confirm", id_one], work)              # approved for `one`, sent to `two`
+                r_ok = run(conf + ["one", "--confirm", id_one], work)
+                r_again = run(conf + ["one", "--confirm", id_one], work)
+                held = work / "qc/confirm/two_1"
+                held.mkdir(parents=True, exist_ok=True)
+                (held / "clip.mp4").write_bytes(video)
+                (held / "run.json").write_text(json.dumps({"status": "success", "fingerprint": "of another job", "files": [str(held / "clip.mp4")]}),
+                                               encoding="utf-8")
+                r_over = run(conf + ["two", "--dry-run"], work)
+                if not id_one or id_one == id_two or r_other.returncode != 2 or "where it would go" not in r_other.stderr \
+                        or r_ok.returncode != 0 or r_again.returncode != 0 or "already finished" not in r_again.stdout \
+                        or len(state["jobs"]) != jobs + 1 or "_prev_" not in r_over.stdout or batch_of(r_over) in ("", id_two):
+                    notes.append(f"--confirm and the take folder: ids {id_one} {id_two} {batch_of(r_over)}, exits {r_other.returncode} "
+                                 f"{r_ok.returncode} {r_again.returncode}: {(r_other.stderr.strip() or r_other.stdout.strip())[-200:]}")
                 bare = sorted({x for x in state["seen"] if not x.split(" ", 1)[1].startswith("/api/")})
                 routes = {x.split(" ", 1)[1].rsplit("/", 1)[0] if "/history/" in x else x.split(" ", 1)[1] for x in state["seen"]}
                 missed = sorted({"/api/system_stats", "/api/object_info", "/api/upload/image", "/api/prompt", "/api/history", "/api/queue",
@@ -1069,6 +1154,38 @@ def main():
             e8 = run(edl + ["--out", "edit/guard_t2.edl.json", "--pick", f"{s2['id']}={twin / 'clip.mp4'}"], work)
             shutil.rmtree(twin)
             told = told and "but was made with other settings" in e7.stdout and "20 steps" in e7.stdout and f"WARN {s2['id']}" not in e8.stdout
+            # a second pass is the take refined only when the model that ran it is the one that made the take (the take sampled
+            # with --lora, the second pass continued from its latent without), and - run again from the seed - when its first
+            # pass was set up as the take's was
+            kept_rec = (refine / "run.json").read_text(encoding="utf-8")
+            with_lora = drec["first_pass"] + "; LoraLoaderModelOnly [--lora 1]: linlan_v3.safetensors @ 0.6"
+            (draft / "run.json").write_text(json.dumps(dict(drec, first_pass=with_lora)), encoding="utf-8")
+            second = {"status": "success", "seed": 1001, "segment": s2["id"], "inputs_sha": sha0, "second_pass": True}
+            (refine / "run.json").write_text(json.dumps(dict(second, from_latent=str(draft), first_pass=drec["first_pass"])), encoding="utf-8")
+            e9 = run(edl + ["--out", "edit/guard_m.edl.json", "--pick", f"{s2['id']}={refine / 'clip.mp4'}"], work)
+            (refine / "run.json").write_text(json.dumps(dict(second, from_latent=str(draft), first_pass=with_lora)), encoding="utf-8")
+            e10 = run(edl + ["--out", "edit/guard_m2.edl.json", "--pick", f"{s2['id']}={refine / 'clip.mp4'}"], work)
+            (refine / "run.json").write_text(json.dumps(dict(second, first_pass=with_lora.replace("8 steps", "20 steps"))), encoding="utf-8")
+            e11 = run(edl + ["--out", "edit/guard_m3.edl.json", "--pick", f"{s2['id']}={refine / 'clip.mp4'}"], work)
+            (draft / "run.json").write_text(json.dumps(drec), encoding="utf-8")
+            (refine / "run.json").write_text(kept_rec, encoding="utf-8")
+            told = told and "not with the model that made it" in e9.stdout and "--lora linlan_v3.safetensors @ 0.6" in e9.stdout \
+                and f"WARN {s2['id']}" not in e10.stdout \
+                and "its first pass was run again from the seed with other settings" in e11.stdout and "20 steps" in e11.stdout
+            # a clip of another shape than the film (a portrait source in a 16:9 film): the edit list and the mix say what each
+            # way of fitting does to it - it is not taken for a draft that was left unrefined
+            tall = work / "picked/tall.mp4"
+            run(["ffmpeg", "-v", "error", "-y", "-i", str(draft / "clip.mp4"), "-vf", "scale=432:768", "-c:a", "copy", "-preset", "ultrafast",
+                 str(tall)], work)
+            e12 = run(edl + ["--out", "edit/guard_tall.edl.json", "--pick", f"{s2['id']}={tall}"], work)
+            mix_dry = [sys.executable, str(HERE / "mix_episode.py"), "edit/guard_tall.edl.json", "--out", "final/tall.mp4", "--dry-run"]
+            m_cover, m_contain = run(mix_dry, work), run(mix_dry + ["--fit", "contain"], work)
+            m_thin = run([sys.executable, str(HERE / "mix_episode.py"), "edit/guard_b.edl.json", "--out", "final/g.mp4", "--dry-run",
+                          "--fit", "contain"], work)
+            told = told and f"WARN {s2['id']}: the clip is 432x768" in e12.stdout and "432x768:" not in e12.stdout \
+                and all("shows only the middle 32 % of its height" in x.stdout for x in (e12, m_cover)) \
+                and "leaves 68 % of the frame black (left and right)" in m_contain.stdout and "shows only the middle" not in m_contain.stdout \
+                and "15 px left and right" in m_thin.stdout and "the clip is" not in m_thin.stdout
             # a rough cut made before the takes were chosen carries no warning of its own: the mix looks at the storyboard again
             rough = json.loads((work / "edit/guard_b.edl.json").read_text(encoding="utf-8"))
             undecided = json.loads((work / "ep_guard.json").read_text(encoding="utf-8"))
@@ -1094,6 +1211,8 @@ def main():
                 and rough_rep.get("clips_not_accepted", 0) >= 1 and rough_rep.get("rough_cut") is True
             record("make_edl.py compares each clip with the accepted take (another seed warned; a refine, and a copy of it, pass)",
                    "PASS" if told else "FAIL", "" if told else f"{e1.stdout.strip()[-200:]} | {e3.stdout.strip()[-200:]} | {e5.stdout.strip()[-160:]} | "
+                                                             f"model: {e9.stdout.strip()[-160:]} / {e11.stdout.strip()[-160:]} | shape: "
+                                                             f"{e12.stdout.strip()[-200:]} / {m_cover.stdout.strip()[-160:]} / {m_thin.stdout.strip()[-160:]} | "
                                                              f"twin: {e7.stdout.strip()[-200:]} / {e8.stdout.strip()[-120:]} | mix: "
                                                              f"{(m_ok.stderr.strip() or m_ok.stdout.strip())[-160:]} / {(m_rough.stderr.strip() or m_rough.stdout.strip())[-200:]} | "
                                                              f"made rc {m_made.returncode}: {(m_made.stderr.strip() or m_made.stdout.strip())[-200:]} / meant rc {m_meant.returncode}")
@@ -1162,7 +1281,43 @@ def main():
             seen = seen and '--set 136.height=480 --lora "my style.safetensors:0.6" --crf 16 --log' in lora_line \
                 and "size and --crf / --lora as in the drafts" in lora_line \
                 and "--lora linlan_v3:0.8 --crf 16" in refine_line and "my style" not in refine_line and "--seed None" not in st_l.stdout \
-                and ("--from-latent" in refine_line or f"--seed {acc_rec.get('seed')} --set 136.width=864 --set 136.height=480 --anchor --lora" in refine_line)
+                and ("--from-latent" in refine_line or f"--seed {acc_rec.get('seed')} --anchor --lora" in refine_line)
+            # ... and that take's own --set (the Turbo switch, a sampler, the reference size - not the canvas of another draft):
+            # a 20-step take is refined without the speed-up LoRA and with steps_override 0
+            (draft / "run.json").write_text(json.dumps(dict(acc_rec, overrides=[
+                "146.value=false", "123.sampler_name=res_multistep", "136.ref_image_size=max", "--lora linlan_v3:0.8"])), encoding="utf-8")
+            st_s = run([sys.executable, str(HERE / "project_status.py"), "ep_guard.json", "--prompts", "prompts/guard", "--takes", "takes/guard_nr",
+                        "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
+            slow_line = next((ln for ln in st_s.stdout.split("\n" + s2["id"] + "  ")[-1].splitlines()
+                              if "refine the accepted take:" in ln or "To refine it after all:" in ln), "")
+            seen = seen and ("--set 146.value=false --set 123.sampler_name=res_multistep --set 136.ref_image_size=max "
+                             "--set 300.steps_override=0 --lora linlan_v3:0.8") in slow_line and "136.width=864" not in slow_line
+            # a second pass that did not run the model the take was made with (here: the take has --lora, the second pass that
+            # continued its latent has none) is named on the takes line, and the next step is to run it again - beside it
+            fp = "UNETLoader [127]: base.safetensors; MiniMaxH3ReferenceToVideo [136]: 1344x768, 148 frames, ref_image_size match"
+            with_lora = fp + "; LoraLoaderModelOnly [--lora 1]: linlan_v3.safetensors @ 0.8"
+            (draft / "run.json").write_text(json.dumps(dict(acc_rec, overrides=["--lora linlan_v3:0.8"], first_pass=with_lora)), encoding="utf-8")
+            bare = work / "takes/guard_nr" / s2["id"] / f"{s2['id']}_refine_{acc_rec.get('seed')}"
+            bare.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(draft / "clip.mp4", bare / "clip.mp4")
+            (bare / "run.json").write_text(json.dumps({"status": "success", "seed": acc_rec.get("seed"), "segment": s2["id"],
+                                                       "inputs_sha": acc_rec.get("inputs_sha"), "second_pass": True,
+                                                       "from_latent": str(draft), "first_pass": fp,
+                                                       "workflow": "x/h3_ref2va_sage_refine.api.json", "files": [str(bare / "clip.mp4")]}),
+                                         encoding="utf-8")
+            st_m = run([sys.executable, str(HERE / "project_status.py"), "ep_guard.json", "--prompts", "prompts/guard", "--takes", "takes/guard_nr",
+                        "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
+            (bare / "run.json").write_text(json.dumps(dict(json.loads((bare / "run.json").read_text(encoding="utf-8")), first_pass=with_lora)),
+                                         encoding="utf-8")
+            st_m2 = run([sys.executable, str(HERE / "project_status.py"), "ep_guard.json", "--prompts", "prompts/guard", "--takes", "takes/guard_nr",
+                         "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
+            (draft / "run.json").write_text(json.dumps(acc_rec), encoding="utf-8")
+            shutil.rmtree(bare)
+            mine_m, mine_m2 = (x.stdout.split("\n" + s2["id"] + "  ")[-1] for x in (st_m, st_m2))
+            seen = seen and "!! not run the way the take was made: the take was sampled with --lora linlan_v3.safetensors @ 0.8" in mine_m \
+                and "run it again with the take's own settings:" in mine_m and f"--tag {s2['id']}_refine_b --dry-run" in mine_m \
+                and "--lora linlan_v3:0.8" in mine_m.split("run it again with the take's own settings:")[-1] \
+                and "not run the way the take was made" not in mine_m2 and "run it again with" not in mine_m2
             # a first frame made before the segment it follows was accepted with another ending than planned: said until it
             # is made again or confirmed
             import takes as _tk

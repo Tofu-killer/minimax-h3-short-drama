@@ -59,7 +59,7 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 17. **真人对白段先出首帧再生成**（盲评：直出 0:4 输，垫首帧 4:0 赢）；漫剧可直出；没有生图条件时直出并如实告知。首帧尺寸 = 生成画布，画面里不能有字幕或 UI。参考视频先重采到 24 fps（节点不重采样）。
 18. **默认留在本地 H3，换模型要有触发条件**：同一问题按 `pitfalls.md` 改过仍连续不过，且属于 `beyond-h3.md` 路由表里的镜头类型，才换本地替补（Wan-Animate-2、Fun Camera、InfiniteTalk、Bernini-R）或云端；草稿永远先在本地确认，换出去的片段回到同一条后期链（24 fps、同一超分、ColorMatch）。
 19. **后期只认一份剪辑单**：字幕文字永远取自分镜的锁定台词，识别 / 对齐只提供时间；台词质检不给识别器任何文字提示；切点、电平、配乐都改 `edit/<集>.edl.json` 后重跑，不手工拼 ffmpeg 命令；成片以 `mix_episode.py` 的验收（音画等长、帧数、响度、真峰）为准。
-20. **每步落盘 + 选择卡**：会花 GPU 时间的步骤前给用户一张选择卡（推荐项放第一）——卡上的内容来自 `comfy_submit.py --dry-run` 的批次预览（哪些要跑、哪些已完成、预计多久、批次号），用户确认后带 `--confirm <批次号>` 提交，输入变了批次号就变、确认随之失效；「继续」不等于确认了一个改过的批次。产物带 seed / 参数 / 指纹，重跑幂等跳过已完成段；一集的段全部过 QC 再开下一集。
+20. **每步落盘 + 选择卡**：会花 GPU 时间的步骤前给用户一张选择卡（推荐项放第一）——卡上的内容来自 `comfy_submit.py --dry-run` 的批次预览（哪些要跑、哪些已完成、预计多久、批次号），用户确认后带 `--confirm <批次号>` 提交，输入或落点变了（提示词、参考、设置、seed，`--out` / `--tag` 指向的 take 文件夹，或者那个文件夹里已经有另一次运行的结果）批次号就变、确认随之失效；「继续」不等于确认了一个改过的批次。产物带 seed / 参数 / 指纹，重跑幂等跳过已完成段；一集的段全部过 QC 再开下一集。
 
 ## 单段样片先行
 
@@ -102,7 +102,7 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 | `scripts/make_character_board.py --face face.png --views full.png side.png back.png --out sheet.png` | 把单人单视图拼成 16:9 角色审阅板——只给人看，不当参考图 |
 | `scripts/fetch_models.py --comfyui <ComfyUI 目录> [--sets ref2va stills refine fl2va zimage music] [--download] [--verify-hash]`（`stills` = `t2i` + `edit`；营利项目用 `--sets ref2va edit zimage refine`；配乐模型是单独的一组 `music`，约 20 GB，要用才下） | 按清单（`assets/workflows/models.json`：HuggingFace 仓库、该放的目录、大小、SHA-256）核对附带工作流要用的模型文件：在不在、下没下全、是不是放错了目录；默认只检查、不改任何东西，加 `--download` 才下载缺的（断了重跑会接着下，边下边校验哈希；只用标准库、不需要 token） |
 | `scripts/project_status.py <ep.json> [--json logs/status.json]` | 项目进度总览（只读）：最前面抄出 `project.yaml` 里手记的画布 / 是否营利 / 草稿设置，再列还没截的音色样本（它一挂上，后面开口的段提示词就变，所以排在所有草稿之前）；然后逐段列出缺的图 / 音色、提示词状态（没出 / 已出 / 分镜改过之后过期）、草稿和二采、**提交了没取回的任务和没出结果的任务**、采纳的片段（偏离计划的写明偏在哪）及它的精修、剪辑单里用的片段是什么，带 `!!` 的行是要先处理的事（`first` 首帧早于上一段偏离计划的采纳、`shot 1` 首镜文字还是按计划写的、`cut` 已采纳的片段和前一段接不上、采纳的文件被替换），并给出下一步的命令——出片命令沿用项目里已有片段的工作流、尺寸、`--lora` / `--crf` 并带 `--log`（精修命令带的是被采纳的那条草稿自己的 `--lora`）；最后是剪辑单、字幕对时、混音、导出是否仍属于当前的剪辑，片子里各段尺寸是否一致，`selects/` 里有没有没在用的片段，以及配乐的命令。文件夹按其它脚本的默认名找（`prompts/<集>`、`takes/<集>`、`selects/<集>`、`edit/<集>.edl.json`、`final/<集>.mp4`），不在默认位置用 `--prompts` / `--takes` / `--selects` / `--edl` / `--final` 指 |
-| `scripts/check_setup.py [--server http://127.0.0.1:8188] [--json logs/setup.json]` | 只读地问正在运行的 ComfyUI：版本、PyTorch 构建（低于 CUDA 13 会提醒 int8 没有快速核）、启动参数（改变模型加载方式的会指出）、显存和内存、ComfyUI 要求而没装对版本的包；附带的 18 个工作流逐个标 READY / MISSING——缺节点就说装哪个节点包，缺模型文件就说放哪个目录、用 `fetch_models.py` 的哪一组，文件放深了一层也认得出。看不到的三样它会列出来：`sageattention` 包、启动日志、没下全的文件。Ref2VA 草稿工作流就绪时退出码 0 |
+| `scripts/check_setup.py [--server http://127.0.0.1:8188] [--json logs/setup.json]` | 只读地问正在运行的 ComfyUI：版本、PyTorch 构建（低于 CUDA 13 会提醒 int8 没有快速核）、启动参数（改变模型加载方式的会指出）、显存和内存、ComfyUI 要求而没装对版本的包；附带的 19 个工作流逐个标 READY / MISSING——缺节点就说装哪个节点包，缺模型文件就说放哪个目录、用 `fetch_models.py` 的哪一组，文件放深了一层也认得出。看不到的三样它会列出来：`sageattention` 包、启动日志、没下全的文件。Ref2VA 草稿工作流就绪时退出码 0 |
 | `scripts/selfcheck.py [--keep work]` | 装完 skill 先跑一次（约 1 分钟、不用 GPU、不用模型）：用合成素材把校验 → 提示词 → 技术 QC → 联络表 → 剪辑单 → 字幕 → 台词质检流程 → 音色检查 → 混音母带 → 两种工程导出整条链走一遍，逐步报 PASS / FAIL / SKIP，并列出缺哪些可选依赖。它不测语音识别本身和 ComfyUI |
 | `scripts/fetch_official_guides.py [目录]` | 拉取 MiniMax 官方提示词指南原文作对照 |
 | `scripts/h3lib/catalog.py build <dir> --kind prop --out props.json` | 把道具图目录化（稀有度从路径解析），供 `validate_episode.py --catalog props.json` 检查 |

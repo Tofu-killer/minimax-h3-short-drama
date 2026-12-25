@@ -228,6 +228,10 @@ def apply_sets(wf, sets, server, media, do_upload, by_title=False):
         nid = find_by_title(wf, node) if by_title else node
         if nid not in wf:
             die(f"node {nid} not in workflow")
+        if inp.startswith(REF_GROUPS) and wf[nid].get("class_type") == H3_REF:
+            die(f"--set {nid}.{inp}: a reference slot takes a connection from a loader node, not a value. Pictures and voice "
+                f"samples are wired by --media (prompts/<episode>/<segment>.media.json); a reference video is connected in the "
+                f"ComfyUI window and the workflow exported with it (references/beyond-h3.md, section 0b)")
         SET_TARGETS.append((nid, inp, inp in wf[nid]["inputs"]))
         old, new = wf[nid]["inputs"].get(inp), parse_value(raw, inp, server, media, do_upload)
         if isinstance(old, bool) and not isinstance(new, bool):
@@ -238,6 +242,14 @@ def apply_sets(wf, sets, server, media, do_upload, by_title=False):
                     if pair and inp in ("width", "height") else "")
             die(f"--set {nid}.{inp}={raw}: this input takes a number (the workflow file has {old}){hint}")
         wf[nid]["inputs"][inp] = new
+
+
+def free_tag(out: Path, tag: str, seed, second_pass: bool) -> str:
+    """A tag for a run that is to stand beside the take already in <tag>_<seed>: `<tag>_refine` for a second pass,
+    `<tag>_b`, `_c` ... otherwise - the first whose folder does not exist yet (a draft is never sent into the folder
+    of its own second pass)."""
+    names = ([f"{tag}_refine"] if second_pass and not tag.endswith("_refine") else []) + [f"{tag}_{c}" for c in "bcdefgh"]
+    return next((n for n in names if not (out / f"{n}_{seed}").exists()), names[-1])
 
 
 def audio_seconds(path: Path) -> float | None:
@@ -455,6 +467,11 @@ def apply_media(wf: dict, media_json: Path, server: str, media: dict, do_upload:
             secs = audio_seconds(path)
             lines.append(f"<Audio {n_aud}>    <- {path.name}" + ("" if secs is None else f"   ({secs:.1f} s"
                          + ("" if 2.0 <= secs <= 15.0 else " - outside the 2-15 s the model takes as a voice reference") + ")"))
+        else:                                # a reference video, or a type this script does not know: never dropped in silence
+            die(f"--media: {path.name} is listed as `{item['type']}`, and --media wires pictures and voice samples only. A "
+                f"reference video is connected in the ComfyUI window (LoadVideo -> GetVideoComponents -> the H3 node's ref_videos "
+                f"slot; the frames must already be 24 fps) and the workflow exported with it - take the item out of this file "
+                f"(references/beyond-h3.md, section 0b)")
     # --anchor: pin every frame picture where it belongs on the timeline - one MiniMaxH3AddGuide per picture, chained
     # behind the reference node as ComfyUI's multiframe reference template chains them for its keyframes
     if anchors and anchor and not guides:
@@ -859,6 +876,14 @@ def turbo_shift(lora_name: str) -> float | None:
 MODEL_USERS = ("BasicGuider", "CFGGuider", "DualCFGGuider", "KSampler", "KSamplerAdvanced", "SamplerCustom")   # run the model
 
 
+def is_distilled(lora_name: str) -> bool:
+    """A speed-up (distillation) LoRA, by its file name: turbo / lightx2v / pdd / distill, or a step count such as
+    `8step`, `4-steps`. The `step2000` of a training checkpoint (linlan_step2000.safetensors) is not one."""
+    low = lora_name.lower()
+    return any(t in low for t in ("turbo", "pdd", "lightx2v", "distill")) \
+        or bool(re.search(r"(?<![a-z0-9])\d{1,2}[-_ ]?steps?(?![a-z0-9])", low))
+
+
 def advice(wf: dict, ratio: str | None) -> list[str]:
     """Things the server cannot object to but that usually mean a mistake. Printed with the preview; never blocks.
     These are rules of the MiniMax H3 video model: a graph without an H3 node (a still-image workflow) gets none."""
@@ -898,7 +923,7 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
                     how = f"crop {(w - keep) // 2} px left and right to {keep}x{h}, then scale"
                 out.append(f"the canvas {w}x{h} is {got:.3f}:1, the episode is {ratio} ({RATIOS[ratio]:.3f}:1): "
                            f"bring it to {ratio} in the edit ({how}); mix_episode.py does this for the delivery size")
-    distilled = [x for x in loras if any(t in x.lower() for t in ("turbo", "pdd", "lightx2v", "distill", "step"))]
+    distilled = [x for x in loras if is_distilled(x)]
     # flow shift: the model's own default is video 12 / audio 3; MiniMaxH3SigmaShift changes it for whatever is wired after it
     shift_nodes = {k: literals(wf, v.get("inputs", {})) for k, v in wf.items() if v.get("class_type") == H3_SHIFT}
     shift = next((x.get("shift_video") for x in shift_nodes.values() if isinstance(x.get("shift_video"), (int, float))),
@@ -920,8 +945,14 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
     unet = next((u for u in unets if isinstance(u, str)), "")
     family = "ref2v" if "ref2va" in unet.lower() else "fl2v" if "fl2va" in unet.lower() else ""
     told = set()
+
+    def made_for(name: str) -> str:
+        return "ref2v" if "ref2v" in name.lower() else "fl2v" if "fl2v" in name.lower() else ""
+
     for name in distilled:
         want = turbo_shift(name)
+        if made_for(name) and family and made_for(name) != family:      # the value its authors publish is for their own weights
+            continue
         if want is not None and shift is not None and abs(shift - want) > 1e-6:
             fix = (f"set {H3_SHIFT} to 6 / 3 and wire the guider and the scheduler after it" if want == 6.0
                    else f"leave the shift at the model default (no {H3_SHIFT} node, or 12 / 3)")
@@ -932,10 +963,16 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
             and (family == "ref2v" or any("ref2v" in x.lower() for x in distilled)):
         out.append(f"Ref2VA at video shift {shift:g}: the only value published for Ref2V files is 12 / 3 (the model default), and a "
                    f"community test of Ref2VA at shift 6 came out black - remove {H3_SHIFT} or set it to 12 / 3")
+    swap = next((x for x in loras if "character_swap" in x.lower()), "")
     for name in distilled:                                       # a LoRA made for the other set of weights
-        fam = "ref2v" if "ref2v" in name.lower() else "fl2v" if "fl2v" in name.lower() else ""
+        fam = made_for(name)
         if fam and family and fam != family:
-            out.append(f"{name} is a {fam.upper()} LoRA but the diffusion model loaded is {unet} - use the LoRA made for those weights")
+            if swap and fam == "fl2v" and family == "ref2v":     # akatz-ai's character swap: his recipe, read from the model card
+                out.append(f"{name} is a FL2V LoRA on the Ref2VA weights ({unet}): that is the pairing the author of {swap} runs "
+                           f"it with (video shift 12 / 3, the model default; er_sde / normal) - nothing else is known to work "
+                           f"this way, and this pipeline has not run it")
+            else:
+                out.append(f"{name} is a {fam.upper()} LoRA but the diffusion model loaded is {unet} - use the LoRA made for those weights")
     for name in distilled:                                       # read from the files' headers, 2026-11-23: see comfyui-nodes.md
         low = name.lower()
         if "fl2v" in low and "8step" in low and "v1.2" in low and "pruned" in unet.lower():
@@ -962,9 +999,11 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
     beside = [(name, literals(wf, wf[k].get("inputs", {})).get("strength_model")) for k, name in lora_nodes.items()
               if isinstance(name, str) and name not in distilled]
     total = sum(abs(x) for _, x in beside if isinstance(x, (int, float)) and not isinstance(x, bool))
-    if distilled and len(beside) > 1 and total > 1.3 + 1e-9:
-        out.append(f"the LoRAs beside the speed-up LoRA add up to strength {total:g} ({', '.join(n for n, _ in beside)}): above "
-                   f"about 1.3 in total, small objects have come out transparent or doubled in others' tests - lower them")
+    if distilled and beside and total > 1.3 + 1e-9:
+        out.append((f"the LoRAs beside the speed-up LoRA add up to strength {total:g} ({', '.join(n for n, _ in beside)})"
+                    if len(beside) > 1 else f"{beside[0][0]} is loaded at strength {total:g} beside the speed-up LoRA")
+                   + ": above about 1.3 in total, small objects have come out transparent or doubled in others' tests - lower "
+                   + ("them" if len(beside) > 1 else "it"))
     classes = {v.get("class_type") for v in wf.values()}
     if "MiniMaxLowVRAMAttention" in classes and classes & {"PathchSageAttentionKJ", "MiniMaxH3MemoryEfficientSageAttentionPatch"}:
         out.append("MiniMaxLowVRAMAttention and a Sage attention patch are both in the model chain: this pairing has been measured at "
@@ -1156,7 +1195,23 @@ def segment_inputs(wf: dict, media: dict) -> str:
     return take_records.inputs_sha(prompts, media)
 
 
-def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str = "", refine: bool = True) -> str:
+def other_version(rec: dict, server_version: str | None, from_latent: bool = False) -> str:
+    """A take made on another ComfyUI than the one that answers now (an upgrade in the middle of an episode): the model
+    code differs between versions, so a first pass run again from the seed is not certain to be that take; a kept
+    latent still is the take, and what follows is done by the new code. '' when either version is unknown."""
+    made_on = str(rec.get("comfyui_version") or "")
+    if not made_on or not server_version or made_on == str(server_version):
+        return ""
+    if from_latent:
+        return (f". Note: that take was made on ComfyUI {made_on}, this server is {server_version} - the latent is the take; the "
+                f"second pass and the decoding are done by the new version's code (look at the result beside the draft)")
+    return (f". Note: that take was made on ComfyUI {made_on}, this server is {server_version} - the model code differs between "
+            f"versions, so the same seed and settings are not certain to give the same first pass: continue from its kept "
+            f"latent (--from-latent) if it has one, else compare this run's picture with that take before building on it")
+
+
+def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str = "", refine: bool = True,
+                   server_version: str | None = None) -> str:
     """Another finished take of this seed in the segment's folder (the accepted draft, when this is its refine run):
     say whether this job starts from the same prompt and references, and with the same first-pass settings.
     `refine` = the workflow has a second pass, so the run is meant to repeat that take: a difference is a WARNING.
@@ -1188,7 +1243,8 @@ def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str
                         f"h3_..._sage draft, the same Turbo switch, the same --anchor and --lora), or continue from its kept latent with --from-latent")
             return (f"; same prompt and references as {rj.parent.name}"
                     + (" and the same first-pass settings: this repeats that take" if theirs and first_pass
-                       else ": with the same first-pass settings this repeats that take"))
+                       else ": with the same first-pass settings this repeats that take")
+                    + other_version(r, server_version))
         if not refine:                  # a draft made again after its prompt changed: nothing is meant to be repeated
             return f"; {rj.parent.name} has this seed but another prompt or reference set: this is another take"
         return (f"; WARNING: {rj.parent.name} has this seed but was made from a different prompt or reference set - this run will "
@@ -1222,10 +1278,14 @@ def adopt_kept_canvas(wf: dict, folder: Path, h3_node: str | None) -> str:
     if frames and "length" not in explicit and isinstance(inputs.get("length"), int) and inputs["length"] != int(frames):
         changed.append(f"length {inputs['length']} -> {int(frames)} frames")
         inputs["length"] = int(frames)
+    ref = re.search(r"ref_image_size (\w+)", str(r.get("first_pass") or ""))       # the size its reference pictures were prepared at
+    if ref and "ref_image_size" not in explicit and isinstance(inputs.get("ref_image_size"), str) and inputs["ref_image_size"] != ref.group(1):
+        changed.append(f"ref_image_size {inputs['ref_image_size']} -> {ref.group(1)}")
+        inputs["ref_image_size"] = ref.group(1)
     if not changed:
         return ""
     return (f"node {nid} set from the kept take's record ({folder.name}): {', '.join(changed)} - the first pass is that take, so the "
-            f"node gets the size it was made with (an explicit --set {nid}.width / .height / .length is left alone)")
+            f"node gets the size it was made with (an explicit --set {nid}.width / .height / .length / .ref_image_size is left alone)")
 
 
 def made_from_hint(folder: Path) -> str:
@@ -1244,7 +1304,7 @@ def canvas_of(first_pass: str) -> str:
 
 
 def kept_latent_note(folder: Path, inputs_sha: str, frames: int = 0, first_pass: str = "", h3_node: str = "",
-                     media_json: str | None = None) -> str:
+                     media_json: str | None = None, server_version: str | None = None) -> str:
     """--from-latent: the latent already is that take. Say so - and say when the job around it is not the one the
     take was made with: other prompt or references (the second pass is steered by them), another canvas on the H3
     node (references and pinned frames are prepared for that size), another length (the latent has the old one)."""
@@ -1273,11 +1333,28 @@ def kept_latent_note(folder: Path, inputs_sha: str, frames: int = 0, first_pass:
         wrong.append(f"it was sampled with {('--lora ' + ', '.join(had)) if had else 'no --lora'} and this run has "
                      f"{('--lora ' + ', '.join(has)) if has else 'none'} - the second pass would rework it with another model than "
                      f"the one that made it (" + (" ".join(f"--lora {x.replace(' @ ', ':')}" for x in had) if had else "leave --lora out") + ")")
+    said = ""                                # stated, not warned about: a second pass with another speed-up setup is a choice
+    if r.get("first_pass") and first_pass:
+        (u0, l0, r0), (u1, l1, r1) = take_records.model_chain(r), take_records.model_chain({"first_pass": first_pass})
+        if u0 and u1 and u0 != u1:
+            wrong.append(f"it was sampled on {u0[0]} and this run loads {u1[0]} - the second pass would rework it with other weights")
+        if r0 and r1 and r0 != r1:
+            wrong.append(f"its reference pictures were prepared with ref_image_size {r0[0]} and the H3 node now has {r1[0]} - the "
+                         f"second pass would see them at another size than the first"
+                         + (f" (--set {h3_node}.ref_image_size={r0[0]})" if h3_node else ""))
+        if sorted(l0) != sorted(l1):
+            said = (f". Note: it was sampled with {', '.join(l0) if l0 else 'no speed-up LoRA in the chain (the 20-step way)'} and this "
+                    f"second pass runs the model with {', '.join(l1) if l1 else 'none'} - to give the second pass the model as the "
+                    f"first pass ran it, set the same Turbo switch"
+                    + (" (in the shipped workflows: --set 146.value=false - 105:126.value in h3_fl2va* - together with "
+                       "--set 300.steps_override=0)" if not l0 else "")
+                    + " or the same LoRA file")
+    said += other_version(r, server_version, from_latent=True)
     if wrong:
-        return f"; WARNING: continues the take in {folder.name}, but " + "; ".join(wrong)
+        return f"; WARNING: continues the take in {folder.name}, but " + "; ".join(wrong) + said
     same = (["same prompt and references"] if r.get("inputs_sha") else []) + (["same canvas"] if then and now else []) \
         + (["same length"] if frames and r.get("frames") else [])           # only what the take's record lets us compare
-    return f"; continues the take in {folder.name}" + (f" ({', '.join(same)})" if same else "")
+    return f"; continues the take in {folder.name}" + (f" ({', '.join(same)})" if same else "") + said
 
 
 def keep_inputs(dest: Path, wf: dict, spec: dict | None, media_json: str | None, h3_node: str = "") -> None:
@@ -2022,7 +2099,14 @@ def main():
         dest = out / f"{a.tag}_{seed}"
         state = "new" if a.force else take_state(dest, fp)
         plan.append({"seed": seed, "fp": fp, "dest": dest, "state": state})
-    batch_id = hashlib.sha256("|".join(p["fp"] for p in plan).encode()).hexdigest()[:12]
+    # What a confirmation is given for: what each take is made from (its fingerprint), the folder it goes to, and whether
+    # something gives way to it there - another run's files moved into _prev_, or a finished take made again by --force.
+    # (Not the state as such: a confirmed batch that was interrupted is collected by the same command, same id.)
+    for p in plan:
+        over = p["state"] == "new" and holds_earlier_run(p["dest"]) and not earlier_attempt(p["dest"], p["fp"])
+        again = bool(a.force) and take_state(p["dest"], p["fp"]) == "done"
+        p["lands"] = f"{p['fp']}>{p['dest'].resolve()}" + (">over" if over else "") + (">again" if again else "")
+    batch_id = hashlib.sha256("|".join(p["lands"] for p in plan).encode()).hexdigest()[:12]
     view = effective(wf)                 # what will really run: switches followed, unused branches left out
     h3_id = a.h3_node or next((k for k, v in view.items() if v.get("class_type") in (H3_REF, H3_I2V)), "")
     frames, pixels = job_size(view)
@@ -2084,6 +2168,7 @@ def main():
     print(f"  output folder: {out}")
     print(f"batch {batch_id}: {len(plan)} take(s) -> {len(todo)} to run; {est}")
     warned = 0
+    two_pass = any(str(v.get("class_type", "")).startswith(SECOND_PASS[:4]) for v in view.values())
     for p in plan:
         note = {"done": "already finished with identical inputs - skipped", "resume": "was queued before - will be collected, not resubmitted",
                 "new": "will be queued",
@@ -2105,14 +2190,14 @@ def main():
             else:
                 note += ("; this folder already holds an earlier run (another workflow or other inputs) - its files will be "
                          "moved into _prev_... inside it. To keep both side by side, give this run its own --tag "
-                         f"(e.g. --tag {a.tag + '_b' if a.tag.endswith('_refine') else a.tag + '_refine'})")
+                         f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
         if p["state"] == "pending":
             pass
         elif p["state"] != "done" and a.from_latent:
-            note += kept_latent_note(Path(a.from_latent), inputs_sha, frames, first_pass_signature(view), h3_id, a.media)
+            note += kept_latent_note(Path(a.from_latent), inputs_sha, frames, first_pass_signature(view), h3_id, a.media, version)
         elif p["state"] != "done":
-            note += same_seed_note(out, p["dest"], p["seed"], inputs_sha, first_pass_signature(view),
-                                   refine=any(str(v.get("class_type", "")).startswith(SECOND_PASS[:4]) for v in view.values()))
+            note += same_seed_note(out, p["dest"], p["seed"], inputs_sha, first_pass_signature(view), refine=two_pass,
+                                   server_version=version)
         print(f"  seed {p['seed']:<12} {p['dest']}  [{p['state']}] {note}")
         warned += "WARNING:" in note and p["state"] != "done"
         if "WARNING:" in note:           # goes into the take's record: what is made in spite of it stays marked
@@ -2134,8 +2219,9 @@ def main():
               f"To run exactly this batch: add --confirm {batch_id}" + (" (see the WARNING above first)" if warned else "")))
         return
     if a.confirm and a.confirm != batch_id:
-        print(f"the batch is now {batch_id}, not the confirmed {a.confirm}: inputs changed since it was approved - "
-              f"show the new --dry-run and confirm again", file=sys.stderr)
+        print(f"the batch is now {batch_id}, not the confirmed {a.confirm}: what would be made, or where it would go, is no longer "
+              f"what was approved (prompt, references, settings, seed, the take folder - --out / --tag -, or what that folder "
+              f"already holds) - show the new --dry-run and confirm again", file=sys.stderr)
         sys.exit(2)
 
     client = uuid.uuid4().hex

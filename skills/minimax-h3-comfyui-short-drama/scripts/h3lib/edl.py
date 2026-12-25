@@ -31,6 +31,38 @@ def timeline(edl: dict) -> tuple[float, list[dict], int]:
     return fps, out, acc
 
 
+def shape_loss(src_size: str, width: int, height: int) -> float:
+    """A clip of `src_size` ("768x1344") in a width x height film: the share of the clip's picture that `--fit cover`
+    cuts away - which is also the share of the frame that `--fit contain` leaves black. 0.0 when the shapes agree;
+    1344x768 in 1920x1080 gives 0.016 (6 rows of 768). ValueError when the size cannot be read."""
+    w, h = (int(x) for x in str(src_size).lower().split("x"))
+    clip, film = w / h, width / height
+    return 1 - min(clip, film) / max(clip, film)
+
+
+def shape_notes(segments: list, width: int, height: int, fit: str = "") -> list[str]:
+    """One line per clip whose shape is far from the film's (more than a tenth lost either way): what each way of
+    fitting does to it. `fit` = the way that will be used ('' = not decided yet: both are named)."""
+    out = []
+    for seg in segments:
+        size = str(seg.get("src_size") or "")
+        try:
+            lost = shape_loss(size, width, height)
+            w, h = (int(x) for x in size.lower().split("x"))
+        except (ValueError, ZeroDivisionError):
+            continue
+        if lost <= 0.10:
+            continue
+        tall = w / h < width / height
+        cover = f"--fit cover shows only the middle {100 - round(lost * 100)} % of its {'height' if tall else 'width'}"
+        contain = f"--fit contain leaves {round(lost * 100)} % of the frame black ({'left and right' if tall else 'above and below'})"
+        out.append(f"{seg.get('id', '?')}: the clip is {size} ({w / h:.2f}:1), the film {width}x{height} ({width / height:.2f}:1) - "
+                   + (cover if fit == "cover" else contain if fit == "contain" else f"{cover}; {contain}")
+                   + ". Cutting cannot turn one shape into the other: make the segment in the film's shape, or choose which loss "
+                     "you accept (references/qc-and-assembly.md, the --fit row)")
+    return out
+
+
 def resolve(edl_path: Path, p: str | Path) -> Path:
     """Paths in an EDL are used as written when they exist (absolute, or relative to the working
     directory - that is how make_edl.py writes them); otherwise they are tried relative to the EDL file."""

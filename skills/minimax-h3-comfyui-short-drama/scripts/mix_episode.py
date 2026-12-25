@@ -267,6 +267,22 @@ def main():
         conform = "" if abs(p["src_fps"] - fps) < 1e-3 else f"  ({p['src_fps']:g} fps clip conformed)"
         print(f"  {p['id']:>6}  t={p['start_s']:8.3f}s  {p['frames']:4d}f  clip[{s['in_frame']},{s['out_frame']})  "
               f"audio={s.get('audio') or '-'}  l_cut={s.get('l_cut', 0) or 0}  scene={s.get('scene') or '-'}{conform}")
+    # a clip of another shape than the film (a portrait source in a 16:9 film): the fit decides what is lost, and says so
+    misshapen = edl_lib.shape_notes([p["seg"] for p in plan], W, H, a.fit)
+    if a.fit == "contain" and not misshapen:
+        thin = []
+        for p in plan:
+            try:
+                w, h = (int(x) for x in str(p["seg"].get("src_size") or "").lower().split("x"))
+            except ValueError:
+                continue
+            side, top = (W - round(H * w / h)) // 2, (H - round(W * h / w)) // 2
+            if max(side, top) > 0:
+                thin.append(f"{max(side, top)} px {'left and right' if side > top else 'above and below'}")
+        if thin:
+            print(f"note: --fit contain keeps every clip whole and fills the rest of the {W}x{H} frame with black - here "
+                  f"{', '.join(sorted(set(thin)))} (a 1344x768 take is 1.75:1, the frame 1.78:1). The default, --fit cover, "
+                  f"crops that sliver instead and leaves no bars")
     # a score that stops before the film does is heard by everyone: it is not looped unless the edit list says so
     music_short = ""
     if music and not music.get("loop"):
@@ -286,7 +302,7 @@ def main():
             print("WARN  the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py before mixing with --ass")
         if music_short:
             print(f"WARN  {music_short}")
-        for w in not_chosen:
+        for w in not_chosen + misshapen:
             print(f"WARN  {w}")
         return
 
@@ -298,7 +314,7 @@ def main():
         warnings: list[str] = []
         if music_short:
             warnings.append(music_short)
-        warnings += not_chosen
+        warnings += not_chosen + misshapen
         seen_now = {w.split(":", 1)[0] for w in not_chosen}
         for p in plan:                                       # what make_edl.py found out about the clip travels to the master
             if p["seg"].get("take_check") and p["id"] not in seen_now:

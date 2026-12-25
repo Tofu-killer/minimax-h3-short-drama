@@ -228,6 +228,28 @@ def check_sections() -> None:
     record("section references between documents resolve", sorted(set(bad)))
 
 
+def check_counts() -> None:
+    """Numbers the documents state about the skill itself: how many workflows and scripts it ships, how many steps
+    the first-run checklist has. (A tester found "18 workflows" beside 19 files and "12 things" above 15 rows.)"""
+    flows, scripts = len(list(FLOWS.glob("*.api.json"))), len(list(SCRIPTS.glob("*.py")))
+    bad = []
+    for doc in documents():
+        text = doc.read_text(encoding="utf-8")
+        for m in re.finditer(r"(\d+) 个(?:附带的)?(工作流|脚本)", text):
+            want = flows if m.group(2) == "工作流" else scripts
+            near = text[max(0, m.start() - 12):m.start()]
+            if int(m.group(1)) != want and ("附带" in near or "附带" in m.group(0)):
+                line = text.count("\n", 0, m.start()) + 1
+                bad.append(f"{doc.relative_to(SKILL)}:{line}: says {m.group(0)} - the skill ships {want}")
+    check = SKILL / "assets" / "first-run-checklist.md"
+    text = check.read_text(encoding="utf-8")
+    title = re.search(r"^# .*?(\d+) (?:件事|步|项)", text, re.M)
+    rows = len(re.findall(r"^\| \d+[a-z]? \|", text, re.M))
+    if title and int(title.group(1)) != rows:
+        bad.append(f"assets/first-run-checklist.md:1: the title says {title.group(1)}, the table has {rows} rows")
+    record("counts the documents state about the skill match what it ships", bad)
+
+
 def check_models() -> None:
     manifest = json.loads((FLOWS / "models.json").read_text(encoding="utf-8"))
     listed = {Path(f["path"]).name for f in manifest["files"]}
@@ -313,6 +335,7 @@ def main() -> None:
     check_options()
     check_sets()
     check_sections()
+    check_counts()
     check_models()
     check_hygiene()
     if not a.fast:

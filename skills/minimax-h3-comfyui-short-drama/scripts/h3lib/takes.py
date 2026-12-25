@@ -131,16 +131,19 @@ def comparable_settings(rec: dict) -> list:
     return out
 
 
+MODEL_FILES = (".safetensors", ".sft", ".pt", ".pth", ".ckpt", ".bin", ".gguf")
+
+
 def lora_spec(spec: str) -> tuple:
     """`FILE[:STRENGTH]` as --lora takes it -> (file name as ComfyUI lists it, strength). The strength is 1.0 unless
-    given; a name without an extension gets `.safetensors`; a colon that is no strength belongs to the name."""
+    given; a name without a model file's extension gets `.safetensors`; a colon that is no strength belongs to the name."""
     name, sep, strength = str(spec).rpartition(":")
     try:
         strength = float(strength) if sep and strength.strip() else 1.0
     except ValueError:
         name, strength = str(spec), 1.0
     name = (name if sep else str(spec)).strip()
-    if name and "." not in Path(name).name:
+    if name and not name.lower().endswith(MODEL_FILES):          # `..._v1.5` has a dot and still no extension
         name += ".safetensors"
     return name, strength
 
@@ -150,6 +153,45 @@ def extra_loras(rec: dict) -> list:
     take's first-pass lines, which name them `[--lora N]`; a take made on the one day before the lines did (2026-12-24)
     has them only among its overrides, as typed. A LoRA node of the workflow itself is never counted."""
     return [m.group(1) for m in (re.match(r"\S+ \[--lora \d+\]: (.+)", line) for line in comparable_settings(rec)) if m]
+
+
+def model_chain(rec: dict) -> tuple:
+    """What a take's first pass ran the model with, read from its first-pass lines: the weights file, the LoRAs of
+    the workflow that were in the chain (`file @ strength`; those --lora added are compared apart), and the size its
+    reference pictures were prepared at."""
+    lines = comparable_settings(rec)
+    unet = [m.group(1) for m in (re.match(r"UNETLoader \[[^\]]+\]: (.+)", x) for x in lines) if m]
+    loras = [m.group(1) for m in (re.match(r"LoraLoader\w* \[(?!--lora )[^\]]+\]: (.+)", x) for x in lines) if m]
+    ref = [m.group(1) for m in (re.search(r"ref_image_size (\w+)", x) for x in lines) if m]
+    return unet, loras, ref
+
+
+def second_pass_mismatch(rec: dict, base: dict) -> list:
+    """A second pass (`rec`) against the take it works on (`base`): what makes its result something else than that
+    take refined. Continued from the kept latent, the first pass was not run again - what counts is the model the
+    second pass ran: the LoRAs --lora added, the weights file, the size the references were prepared at (the Turbo
+    switch is a choice there, see comfy_submit.py). Run again from the seed, every first-pass setting counts.
+    [] when both records hold their first-pass lines and nothing differs, or when one of them holds none."""
+    if not (rec.get("first_pass") and base.get("first_pass")):
+        return []
+    odd = []
+    if rec.get("from_latent"):
+        had, has = extra_loras(base), extra_loras(rec)
+        if sorted(had) != sorted(has):
+            odd.append(f"the take was sampled with {('--lora ' + ', '.join(had)) if had else 'no --lora'} and the second pass ran "
+                       f"with {('--lora ' + ', '.join(has)) if has else 'none'}")
+        (u0, _l0, r0), (u1, _l1, r1) = model_chain(base), model_chain(rec)
+        if u0 and u1 and u0 != u1:
+            odd.append(f"the take was sampled on {u0[0]} and the second pass loaded {u1[0]}")
+        if r0 and r1 and r0 != r1:
+            odd.append(f"the take's reference pictures were prepared with ref_image_size {r0[0]} and the second pass had {r1[0]}")
+        return odd
+    mine, theirs = comparable_settings(rec), comparable_settings(base)
+    if mine != theirs:
+        gone, added = [x for x in theirs if x not in mine], [x for x in mine if x not in theirs]
+        odd.append(f"its first pass was run again from the seed with other settings (the take: {'; '.join(gone) or 'nothing more'} | "
+                   f"this run: {'; '.join(added) or 'nothing more'})")
+    return odd
 
 
 def take_record(take: Path) -> Optional[dict]:
@@ -480,6 +522,18 @@ def provenance(seg: dict, clip: Path, episode: Path) -> tuple[str, str]:
                                     f"with other settings ({'; '.join(other)[:200] or 'see its run.json'}): with other steps, sampler or "
                                     f"canvas the same seed gives another take, not a second pass of the accepted one. If this is the "
                                     f"one you want in the film, accept it with observe_take.py")
+            if second:                                       # ... of that take: by the same model, on the same first pass?
+                odd = second_pass_mismatch(rec, accepted_record(acc, episode) or {})
+                if odd and rec.get("from_latent"):
+                    return "WARN", (f"{made_in} continues the accepted take ({was}) from its kept latent, but not with the model that "
+                                    f"made it: {'; '.join(odd)[:400]}. What the second pass added was drawn by another model than the "
+                                    f"take - compare it with the take before it goes into the film, or run the second pass again with "
+                                    f"the take's own settings (project_status.py prints that command)")
+                if odd:
+                    return "WARN", (f"{made_in} has the prompt, the references and the seed of the accepted take ({was}), but "
+                                    f"{'; '.join(odd)[:400]}: what it refined is another take than the accepted one. Run the second "
+                                    f"pass on the accepted take itself (project_status.py prints that command), or accept this clip "
+                                    f"with observe_take.py if it is the one you want")
             if rec.get("warnings"):                          # submitted although the preview warned (another canvas, length ...)
                 return "WARN", (f"{made_in} is a second pass of the accepted take ({was}), but it was submitted in spite of a warning: "
                                 f"{str(rec['warnings'][0])[:300]}")

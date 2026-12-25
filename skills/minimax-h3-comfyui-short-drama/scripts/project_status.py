@@ -150,12 +150,15 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
                            # the file was replaced since it was accepted: everything built on it was built on something else
                            "changed": bool(p.exists() and acc.get("sha256") and take_records.sha256_file(p) != acc["sha256"])}
     rep["second_passes"] = []
+    base = (take_records.accepted_record(acc, ep_path) or {}) if accepted else {}
     for name, rec in passes:
         of_accepted = bool(accepted and acc.get("inputs_sha") and rec.get("inputs_sha") == acc["inputs_sha"]
                            and (acc.get("seed") is None or rec.get("seed") == acc.get("seed")))
         clip = main_clip(folder / name, rec)
         rep["second_passes"].append({"take": name, "of_accepted": of_accepted, "size": clip_size(clip) if clip else "",
-                                     "file": str(clip) if clip else "", "warnings": rec.get("warnings") or []})
+                                     "file": str(clip) if clip else "", "warnings": rec.get("warnings") or [],
+                                     # same prompt, references and seed - and the model the take was made with?
+                                     "mismatch": take_records.second_pass_mismatch(rec, base) if of_accepted else []})
     rep["edit"] = None
     if entry:
         clip = Path(str(entry.get("video") or ""))
@@ -282,6 +285,10 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
     if rep.get("join"):
         return (f"look at the cut from the segment before: {rep['join']}")
     mine = [p for p in rep["second_passes"] if p["of_accepted"]]
+    odd = [p for p in mine if p.get("mismatch")]
+    mine = [p for p in mine if not p.get("mismatch")]
+    again = (f"the second pass there is ({odd[-1]['take']}) did not run the way the accepted take was made "
+             f"({'; '.join(odd[-1]['mismatch'])[:220]}) - run it again with the take's own settings: ") if odd else ""
     if not mine:
         folder = Path(rep["accepted"]["file"]).parent
         has_latent = any(folder.glob("*video*.latent"))
@@ -296,6 +303,17 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
         same = "".join(option(o) for o in made_rec.get("overrides") or [] if str(o).startswith("--lora "))
         pinned = any(x.startswith("MiniMaxH3AddGuide [--anchor]") for x in take_records.comparable_settings(made_rec))
         crf = "".join(option(o) for o in (way["refine"][3] if "refine" in way else []) if o.startswith("--crf "))
+        # ... and the --set its own command carried (the Turbo switch, a sampler, the reference size). Run again from the seed,
+        # all of them make the first pass; continued from the latent, canvas and length come from the take's record and the
+        # rest decides which model the second pass runs. Without the speed-up LoRA the second pass takes steps_override 0
+        typed = [str(o) for o in made_rec.get("overrides") or [] if not str(o).startswith("--") and "=@" not in str(o)]
+        sized = [o for o in typed if o.split("=", 1)[0].rsplit(".", 1)[-1] in ("width", "height", "length")]
+        own_sets = "".join(f" --set {cli(o)}" for o in typed if not (has_latent and o in sized))
+        if "overrides" not in made_rec and not has_latent:       # a record that kept no command: the size the drafts have
+            own_sets = draft_sets
+        slow = any(re.fullmatch(r"(146|105:126)\.value=(false|0)", o.lower()) for o in typed)
+        if slow and "_split" not in refine_wf.name and "steps_override" not in own_sets + refine_sets:
+            own_sets += " --set 300.steps_override=0"
         if not refine_sets:                  # a draft that is not 1344x768: the workflow's own 1920x1088 target is not for it
             made = re.search(r"(\d+)x(\d+), \d+ frames", str(made_rec.get("first_pass")))
             if made and (int(made.group(1)), int(made.group(2))) not in ((1344, 768), (768, 1344)):
@@ -308,9 +326,13 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
             else "<the seed this clip was made with - nothing on disk records it>"
         refine = (f"{py('comfy_submit.py')} {cli(refine_wf)} --media {cli(own if own.exists() else media)} "
                   + (f"--from-latent {cli(folder)}" if has_latent
-                     else f"--seed {seed_of}{draft_sets}" + (" --anchor" if pinned else ""))
-                  + f"{same}{crf}{refine_sets}{log} --dry-run"
+                     else f"--seed {seed_of}" + (" --anchor" if pinned else ""))
+                  + f"{own_sets}{same}{crf}{refine_sets}{log} --dry-run"
                   + (" (target size as in the second passes this project already has)" if refine_sets else target))
+        if again:                           # --tag: beside the one there is, so that the two can be compared
+            return (again + refine.replace(" --dry-run", f" --tag {sid}_refine_b --dry-run", 1)
+                    + f" - or, if {odd[-1]['take']} is the clip you want, accept it as it is: {py('observe_take.py')} "
+                      f"{cli(odd[-1]['file'])} --episode {cli(ep_path)} --segment {sid}")
         if rep["edit"] and rep["edit"]["level"] != "WARN":      # the draft is in the edit: a decision, not an open step
             rep["optional"] = f"no second pass: the draft is in the edit as it is. To refine it after all: {refine}"
             return ""
@@ -442,7 +464,8 @@ def main():
         for p in rep["second_passes"]:
             line += (f"; second pass {p['take']}" + (f" {p['size']}" if p["size"] else "")
                      + (" of the accepted take" if p["of_accepted"] else " (not of the accepted take)")
-                     + (" - made in spite of a warning" if p["warnings"] else ""))
+                     + (" - made in spite of a warning" if p["warnings"] else "")
+                     + (f" - !! not run the way the take was made: {'; '.join(p['mismatch'])[:260]}" if p.get("mismatch") else ""))
         print(f"     takes      {line}")
         if rep["edit"]:
             e = rep["edit"]
