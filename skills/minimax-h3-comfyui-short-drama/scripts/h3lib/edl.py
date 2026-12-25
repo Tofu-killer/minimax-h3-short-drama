@@ -11,11 +11,16 @@ from __future__ import annotations
 from pathlib import Path
 
 
+class CutError(ValueError):
+    """An entry of the edit list that shows no frame (in and out typed the wrong way round, or equal). The guard every
+    script runs through says it in one line."""
+
+
 def seg_times(seg: dict, fps: float) -> dict:
     sf = float(seg.get("src_fps") or fps)
     n_src = int(seg["out_frame"]) - int(seg["in_frame"])
     if n_src <= 0:
-        raise ValueError(f"segment {seg.get('id')}: out_frame must be greater than in_frame")
+        raise CutError(f"segment {seg.get('id')}: out_frame ({seg['out_frame']}) must be greater than in_frame ({seg['in_frame']})")
     frames = n_src if abs(sf - fps) < 1e-3 else max(1, int(round(n_src * fps / sf)))
     return {"src_fps": sf, "frames": frames, "src_in": int(seg["in_frame"]) / sf, "src_out": int(seg["out_frame"]) / sf}
 
@@ -95,14 +100,23 @@ def mix_is_stale(edl: dict, report_path=None, mix_path=None, edl_path=None) -> s
             rep = _json.loads(_P(report_path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             rep = {}
+        # the subtitle file this film burned, as it is NOW: one of a second set (another --out prefix) is not written
+        # again when the cut changes and one set is timed anew
+        burned = rep.get("subtitles_file")
+        old_file = bool(burned) and edl_path is not None and subtitle_file_stale(edl, edl_path, resolve(edl_path, burned))
+        first = ""
+        if old_file:
+            prefix, option = retime_options(edl, burned)
+            first = (f" - its subtitle file ({burned}) is of an earlier cut too: write that again first "
+                     f"(retime_subtitles.py <this edit list> --out {prefix}{option})")
         made = rep.get("cut_signature")
         if made and made != cut_signature(edl):
             return (f"{report_path} was made from another cut (in / out frames changed since): run mix_episode.py again, "
-                    f"then export once more")
+                    f"then export once more" + first)
         clips = rep.get("clips_signature")
         if clips and edl_path is not None and clips != clips_signature(edl, edl_path):
             return (f"{report_path} was made from other clips than the edit list points at now (a clip was replaced under the "
-                    f"same name): run mix_episode.py again, then export once more")
+                    f"same name): run mix_episode.py again, then export once more" + first)
         if not made and rep.get("total_frames") not in (None, total_frames):
             return f"{report_path} describes a {rep.get('total_frames')}-frame programme, this edit list has {total_frames} frames: mix again"
         sound = rep.get("sound_signature")                      # absent in reports written by an earlier version
@@ -130,9 +144,14 @@ def mix_is_stale(edl: dict, report_path=None, mix_path=None, edl_path=None) -> s
                     f"music ducking follow the old times - "
                     + ("run retime_subtitles.py, then mix_episode.py again" if subtitles_stale(edl, edl_path)
                        else "the lines are timed for this cut now, so run mix_episode.py again") + ", then export once more")
+        if old_file:                                            # the list's own times are this cut's - this file's are not
+            return (f"the subtitles in {rep.get('output') or 'the film'} ({burned}) were timed for another cut of this edit list: "
+                    f"the file was not written again after the cut changed - its lines show at the old times. Write it again "
+                    f"(retime_subtitles.py <this edit list> --out {prefix}{option}), then run mix_episode.py again with "
+                    f"--ass {burned}, then export once more")
         burned, burned_sha = rep.get("subtitles_file"), rep.get("subtitles_sha")
         if burned and burned_sha:
-            now = clip_sha(resolve(edl_path, burned) if edl_path is not None else burned)
+            now = subtitle_sha(resolve(edl_path, burned) if edl_path is not None else burned)
             if now and now != burned_sha:                       # '' = the file is gone: nothing can be said
                 return (f"the subtitles burned into the picture are an earlier version of {burned} (the file was written again "
                         f"after the mix): run mix_episode.py again with --ass {burned}, then export once more")
@@ -332,12 +351,111 @@ def clip_sha(path) -> str:
     return h.hexdigest()[:12]
 
 
-def clips_signature(edl: dict, edl_path) -> str:
+def clips_signature(edl: dict, edl_path, cards: bool = True) -> str:
     """Changes whenever a clip's CONTENT changes. cut_signature() only sees names and frame numbers: a new take copied
-    over selects/s03.mp4 keeps both, and the line times measured on the old take would pass as current."""
+    over selects/s03.mp4 keeps both, and the line times measured on the old take would pass as current.
+
+    `cards=False` leaves the title cards out - for the subtitles: what a card SHOWS has no bearing on when a line is
+    spoken (how long it stands has, and cut_signature() sees that), so a card made again with another background does
+    not make the line times stale. Without cards in the list both forms give the same value."""
     import hashlib
-    key = ";".join(f"{s['id']}:{clip_sha(resolve(edl_path, s.get('video', '')))}" for s in edl.get("segments", []))
+    import titles as _titles
+    key = ";".join(f"{s['id']}:{clip_sha(resolve(edl_path, s.get('video', '')))}" for s in edl.get("segments", [])
+                   if cards or not _titles.is_card(s))
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+# ---- which cut a subtitle file was timed for -----------------------------------------------------------------------
+# The edit list records the cut its lines were timed on, and the files of the LAST retime run. A second set of files
+# (retime_subtitles.py --out subs/ep01_bi --bilingual beside subs/ep01) is not in that record: after the cut changed and
+# one set was written again, the other still held the old times and nothing said so. So every .ass says it itself, in
+# two comment lines of its [Script Info] (a renderer skips lines that start with ";").
+
+def cut_away(edl: dict, ln: dict) -> bool:
+    """In a cut made by hand (a trailer, a recap) an entry shows a part of its clip. A line that is not spoken inside
+    that part was left without a time by retime_subtitles.py on purpose: there is nothing to subtitle, and nothing for
+    a recording of the line to replace. Such a line is not one that still waits for retime_subtitles.py."""
+    return bool(edl.get("free_cut")) and ln.get("needs_review") == "not_heard" and ln.get("start") is None
+
+
+STAMP_LINES = (b"; written by retime_subtitles.py", b"; h3-cut:", b"; h3-text:")
+
+
+def subtitle_sha(path) -> str:
+    """clip_sha() of a subtitle file without the lines of its stamp (subtitle_stamp): what the film shows. A file
+    written again by a version that stamps it - the same lines at the same times - is the file an earlier mix burned,
+    and a stamp of another cut on unchanged lines (the cut changed in a place that moves no line) is no other picture."""
+    import hashlib
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return ""
+    kept = b"".join(ln for ln in data.splitlines(keepends=True) if not ln.startswith(STAMP_LINES))
+    return hashlib.sha256(kept).hexdigest()[:12]
+
+
+def subtitle_stamp(edl: dict, edl_path, text: str) -> str:
+    """The comment lines retime_subtitles.py writes into an .ass: the cut it was timed for, and which text it holds
+    ("zh", "zh+en" - both languages in one picture -, "en")."""
+    return ("; written by retime_subtitles.py - the two lines below say which cut of the edit list this file was timed for\n"
+            f"; h3-cut: {cut_signature(edl)} {clips_signature(edl, edl_path, cards=False)}\n"
+            f"; h3-text: {text}\n")
+
+
+def read_subtitle_stamp(path) -> dict:
+    """{"cut", "clips", "text"} of an .ass written by retime_subtitles.py; {} when the file is not there or carries no
+    stamp (written by an earlier version, by another tool, or an .srt)."""
+    try:
+        head = Path(path).read_text(encoding="utf-8-sig", errors="replace")[:3000]
+    except OSError:
+        return {}
+    found: dict = {}
+    for line in head.splitlines():
+        if line.startswith("; h3-cut:"):
+            parts = line.split(":", 1)[1].split()
+            if parts:
+                found["cut"], found["clips"] = parts[0], (parts[1] if len(parts) > 1 else "")
+        elif line.startswith("; h3-text:"):
+            found["text"] = line.split(":", 1)[1].strip()
+        elif line.startswith("[") and "Script Info" not in line:
+            break
+    return found if found.get("cut") else {}
+
+
+def subtitle_file_stale(edl: dict, edl_path, path) -> bool:
+    """True when `path` says which cut it was timed for and the edit list is no longer that cut. False when it is
+    that cut - and when the file says nothing (no stamp: nothing can be told from it)."""
+    stamp = read_subtitle_stamp(path)
+    if not stamp:
+        return False
+    if stamp["cut"] != cut_signature(edl):
+        return True
+    return bool(stamp.get("clips")) and edl_path is not None and stamp["clips"] != clips_signature(edl, edl_path, cards=False)
+
+
+def subtitle_prefix(path) -> str:
+    """subs/ep01_bi.ass, subs/ep01_bi.en.ass, subs/ep01_bi.srt -> subs/ep01_bi: what retime_subtitles.py takes as --out."""
+    name = Path(path).as_posix()
+    for end in (".en.ass", ".en.srt", ".cues.json", ".ass", ".srt"):
+        if name.lower().endswith(end):
+            return name[:-len(end)]
+    return name
+
+
+def retime_options(edl: dict, path=None, edl_path=None) -> tuple[str, str]:
+    """(prefix, options) for the retime_subtitles.py run that writes `path` again - or, without a path, the files of
+    the edit list's own record. The option is " --bilingual" when the .ass of that prefix holds both languages (its
+    stamp says so; for the recorded files the record does), else "". With `edl_path`: a list that is a copy of another
+    one (borrowed_name) still carries THAT list's record - its files are not this list's, and the prefix is the list's
+    own name (subs/<name of the edit-list file>)."""
+    rec = edl.get("subtitles") if isinstance(edl.get("subtitles"), dict) else {}
+    files = [str(f) for f in rec.get("files") or []]
+    recorded = subtitle_prefix(files[0]) if files else ""
+    if edl_path is not None and (not recorded or borrowed_name(edl, edl_path)):
+        recorded = (Path("subs") / list_name(edl_path)).as_posix()
+    prefix = subtitle_prefix(path) if path else recorded
+    both = read_subtitle_stamp(prefix + ".ass").get("text") == "zh+en" or (bool(rec.get("bilingual")) and prefix == recorded)
+    return prefix, (" --bilingual" if both else "")
 
 
 def subtitles_stale(edl: dict, edl_path=None) -> bool:
@@ -349,4 +467,4 @@ def subtitles_stale(edl: dict, edl_path=None) -> bool:
     if made and made != cut_signature(edl):
         return True
     clips = sub.get("clips_signature")                      # absent in edit lists timed by an earlier version
-    return bool(clips) and edl_path is not None and clips != clips_signature(edl, edl_path)
+    return bool(clips) and edl_path is not None and clips != clips_signature(edl, edl_path, cards=False)

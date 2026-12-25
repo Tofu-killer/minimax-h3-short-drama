@@ -49,7 +49,7 @@ scripts/add_titles.py edit/ep01.edl.json --end-card "未完待续"              
 scripts/add_titles.py edit/ep01.edl.json --card-after s03 "三年后" --seconds 1.5   # 两段之间插一张卡
 scripts/add_titles.py edit/ep01.edl.json --list                                # 现在有哪些；--remove 序号 删掉
 scripts/add_titles.py edit/ep01.edl.json --preview logs/titles                 # 不混音，先出几张带字的图看位置
-→ scripts/retime_subtitles.py …   （加了 / 删了卡片才需要：成片长度变了）
+→ scripts/retime_subtitles.py …   （加了 / 删了卡片、或改了卡片的长度才需要：成片长度变了。只是把卡片换个底、改个字不用）
 → scripts/mix_episode.py edit/ep01.edl.json --out final/ep01.mp4 --ass subs/ep01.ass
 ```
 
@@ -80,8 +80,8 @@ scripts/make_cover.py --image bible/key_art.png --title "霜刃" --out covers/se
 ```
 scripts/make_edl.py episodes/ep01.json --free-cut-from edit/ep01.edl.json --out edit/ep01_trailer.edl.json
 （编辑 edit/ep01_trailer.edl.json 的 "segments"：删掉不要的条目、调顺序、改 in_frame / out_frame）
-scripts/retime_subtitles.py edit/ep01_trailer.edl.json --out subs/ep01_trailer        # 有台词才需要
-scripts/add_titles.py edit/ep01_trailer.edl.json --title "霜刃" --end-card "12 月 30 日上线"
+scripts/add_titles.py edit/ep01_trailer.edl.json --title "霜刃" --end-card "12 月 30 日上线"   # 先加卡片：它改成片的长度
+scripts/retime_subtitles.py edit/ep01_trailer.edl.json --out subs/ep01_trailer        # 有台词才需要；在卡片之后跑
 scripts/mix_episode.py edit/ep01_trailer.edl.json --out final/ep01_trailer.mp4 --ass subs/ep01_trailer.ass
 scripts/project_status.py episodes/ep01.json --edl edit/ep01_trailer.edl.json          # 这份剪辑单的状态
 ```
@@ -105,6 +105,8 @@ scripts/mix_episode.py edit/ep01.edl.json --out final/ep01_en.mp4 --ass subs/ep0
 
 - 每次跑 `retime_subtitles.py` 都会把分镜里新写 / 改过的 `en` 同步进剪辑单（打印「English text of N line(s) taken from the storyboard」）。没有 `en` 的台词会列出来；`--bilingual` 而一句英文都没有时会警告，不会悄悄只出中文。在剪辑单里手改过中文字幕文字的那一句，英文不会自动对上——把 `"en"` 直接写在剪辑单那一行上。
 - **三种成片各用各的 `.ass`**：中文版 `subs/ep01.ass`、英文版 `subs/ep01.en.ass`；双语版会**改写** `subs/ep01.ass`（中文版成片随之被标为过期）——要同时保留中文版和双语版，双语的用另一个前缀：`--out subs/ep01_bi --bilingual`。
+- **两套字幕文件各跑各的**：`retime_subtitles.py` 一次只写一个 `--out` 前缀的文件。剪辑改了之后（换了片段、动了切点、加了卡片）每个前缀都要重跑一次，双语的那次带上 `--bilingual`。忘了的那一套不会悄悄混进成片：每个 `.ass` 的开头记着它是给哪一次剪辑定的时（`; h3-cut:` 一行），`mix_episode.py --ass` 发现不是当前这次会警告，总览在那部成片后面写 `!! the subtitles in … were timed for another cut` 并给出该跑的命令。把双语的 `.ass` 不带 `--bilingual` 重写一遍，脚本也会警告「held both languages」；`add_titles.py` 和总览打印的重跑命令会带着上一次用过的 `--bilingual`。
+- **另一份剪辑单的成片不会被覆盖**：`mix_episode.py … --out final/ep01.mp4` 而那个文件是别的剪辑单混出来的（比如拿预告的剪辑单往正片的文件名上混），脚本停下并说明；确实要覆盖加 `--replace-film`。总览 `--edl` 给第二份剪辑单提议的文件名一律跟着剪辑单自己的文件名（`edit/ep02_recap.edl.json` → `final/ep02_recap.mp4`、`subs/ep02_recap`）。
 - **同一份剪辑单混出的第二部成片**（`final/ep01_en.mp4`）总览会跟踪：`also mixed final/ep01_en.mp4 (subtitles subs/ep01.en.ass) - belongs to this cut`，剪辑改了之后它和正片一样被标为过期。
 - **不烧字幕、上传字幕文件**（观众可开关，平台可翻译）：YouTube 收 SubRip（`.srt`），要求「plain UTF-8」「No style info (markup) is recognized」（<https://support.google.com/youtube/answer/2734698>）——`subs/ep01.srt` 和 `subs/ep01.en.srt` 就是这种文件。步骤（<https://support.google.com/youtube/answer/2734796>）：YouTube Studio → 左侧 Subtitles → 选视频 → ADD LANGUAGE → Subtitles 下点 ADD → Upload file → With timing → 选文件 → Save；每种语言加一次。这时成片用不带字幕的：`mix_episode.py …` 不传 `--ass`（另存一个文件名）。抖音 / B 站能不能上传字幕文件没查，按烧进画面处理。
 - 英文译文的长度：一行约 42 个字母，超过两行会警告——译短一点，短剧的字幕停留只有一两秒。翻译本身由写分镜的 LLM 做（意译、口语化，不逐字译）。

@@ -104,8 +104,11 @@ def main():
                                                    marked_range=TR(RT(at, rate), RT(dur, rate)),
                                                    color=otio.schema.MarkerColor.CYAN))
         for t in title_lib.overlapping(title_items, p["start_s"], p["dur_s"]):
-            if not p["start_s"] <= t["start"] < p["start_s"] + p["dur_s"]:
-                continue                                     # marked once, on the clip it starts over
+            # marked once, on the clip it starts over. Counted in frames: in seconds a text that starts exactly on a cut
+            # (31/24 + 48/24 against 79/24) also "starts" one frame past the end of the clip before
+            first = int(round(t["start"] * fps))
+            if not p["start_frame"] <= first < p["start_frame"] + p["frames"]:
+                continue
             at = int(s["in_frame"]) + int(round((t["start"] - p["start_s"]) * rate))
             dur = max(1, int(round((min(t["end"], p["start_s"] + p["dur_s"]) - t["start"]) * rate)))
             clip.markers.append(otio.schema.Marker(name=f"{t['kind'].upper()}: {t['text']}" + (f" / {t['sub']}" if t.get("sub") else ""),

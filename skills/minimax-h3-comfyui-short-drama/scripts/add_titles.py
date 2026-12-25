@@ -46,6 +46,7 @@ sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
 import titles as title_lib  # noqa: E402
+from guard import quoted, run as _guarded  # noqa: E402   a wrong path or a broken file ends in one line, not in a traceback
 
 
 def _utf8_console() -> None:
@@ -94,15 +95,20 @@ def card_clip(dest: Path, seconds: float, fps: float, size: tuple[int, int], fro
         ffmpeg(["-f", "lavfi", "-i", f"color=c=black:size={size[0]}x{size[1]}:rate={fps:g}", *enc], f"making the card {dest}")
         return frames
     clip, number = frozen
+    keep = max(0.0, min(1.0, 1.0 - dim))
+    look = f"format=yuv420p,lutyuv=y=16+(val-16)*{keep:g}:u=128+(val-128)*{keep:g}:v=128+(val-128)*{keep:g}" if dim > 0 else "format=yuv420p"
+    # The frame never leaves the clip's own Y'CbCr. Through a picture file (PNG) it went to RGB by the clip's colour tags
+    # and came back by the matrix of an untagged picture: for a clip tagged BT.709 the card was not the frame it holds.
     with tempfile.TemporaryDirectory() as td:
-        still = Path(td) / "still.png"
-        ffmpeg(["-i", str(clip), "-vf", f"select=eq(n\\,{number})", "-frames:v", "1", str(still)], f"reading frame {number} of {clip}")
-        if not still.is_file():
+        made = Path(td) / "card.mp4"
+        ffmpeg(["-i", str(clip), "-vf", f"select=eq(n\\,{number}),setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop={max(0, frames - 1)},{look}",
+                *enc[:-1], str(made)], f"making the card {dest} from frame {number} of {clip}")
+        got = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames",
+                              "-of", "csv=p=0", str(made)], capture_output=True, text=True).stdout.strip() if made.is_file() else ""
+        if not got.isdigit() or int(got) == 0:
             die(f"{clip} has no frame {number}: the edit list's out_frame of that entry does not fit the clip (was the clip replaced? "
                 f"run make_edl.py again)", 2)
-        keep = max(0.0, min(1.0, 1.0 - dim))
-        look = f"format=yuv420p,lutyuv=y=16+(val-16)*{keep:g}:u=128+(val-128)*{keep:g}:v=128+(val-128)*{keep:g}" if dim > 0 else "format=yuv420p"
-        ffmpeg(["-loop", "1", "-framerate", f"{fps:g}", "-i", str(still), "-vf", look, *enc], f"making the card {dest}")
+        shutil.move(str(made), str(dest))
     return frames
 
 
@@ -136,8 +142,18 @@ def main():
     try:
         edl = json.loads(edl_path.read_text(encoding="utf-8"))
         segments = edl["segments"]
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         die(f"cannot read the edit list {edl_path}: {e}")
+    # an edit list, not a storyboard (both have "segments"): asked before anything is written - a card's clip is
+    # made first, and would be left behind
+    kind = " (a storyboard has \"segments\" too - the edit list is the file make_edl.py writes, edit/<episode>.edl.json)"
+    if not isinstance(segments, list) or not segments:
+        die(f"{edl_path} is not an edit list: it has no entries" + kind)
+    odd = next((s for s in segments if not isinstance(s, dict) or "in_frame" not in s or "out_frame" not in s), None)
+    if odd is not None:
+        die(f"{edl_path} is not an edit list: its entry {odd.get('id') if isinstance(odd, dict) else repr(odd)[:40]} has no "
+            f"in_frame / out_frame" + kind)
+    edl_lib.timeline(edl)                                     # an entry cut to nothing is said now, in one line (the guard)
     fps = float(edl.get("fps", 24))
     W, H = int(edl.get("width", 1920)), int(edl.get("height", 1080))
     name = edl_lib.list_name(edl_path)
@@ -203,7 +219,11 @@ def main():
         for t in had:
             titles.remove(t)
         titles.append(new)
-        said.append(f"the caption \"{text}\" shows from {s0:g} to {s1:g} s of {sid}" + (f" (it replaces \"{had[0].get('text')}\")" if had else ""))
+        entry = next(s for s in segments if str(s.get("id")) == sid)
+        long = edl_lib.seg_times(entry, fps)["frames"] / fps          # a caption ends with its entry
+        said.append(f"the caption \"{text}\" shows from {s0:g} to {min(s1, long):g} s of {sid}"
+                    + (f" ({sid} is {long:g} s long: a caption ends with its entry - asked for was {s1:g} s)" if s1 > long + 1e-6 else "")
+                    + (f" (it replaces \"{had[0].get('text')}\")" if had else ""))
 
     # ---- cards ---------------------------------------------------------------------------------------------------
     wanted = [("card_end", real_ids()[-1] if real_ids() else None, a.end_card)] if a.end_card else []
@@ -260,7 +280,7 @@ def main():
                     + (" - it replaces the card that was there" if had_entry is not None else ""))
 
     if a.font:
-        edl["title_style"] = {**(edl.get("title_style") or {}), "font": a.font}
+        edl["title_style"] = {**title_lib.style(edl), "font": a.font}
         said.append(f"the titles of this edit list are set in {a.font}")
     if titles or "titles" in edl:
         edl["titles"] = titles
@@ -268,7 +288,7 @@ def main():
     # ---- what the film will show -----------------------------------------------------------------------------------
     _fps, plan, total_frames = edl_lib.timeline(edl)
     items, problems = title_lib.resolve(edl, plan, fps, total_frames)
-    font = (edl.get("title_style") or {}).get("font") or title_lib.default_font()
+    font = title_lib.style(edl).get("font") or title_lib.default_font()
     if a.list or not adding:
         cards = [p for p in plan if title_lib.is_card(p["seg"])]
         print(f"{edl_path}: {len(titles)} title(s), {len(cards)} card(s); film {total_frames / fps:.3f} s, {W}x{H}, font {font}")
@@ -282,13 +302,15 @@ def main():
                   + ("" if Path(edl_lib.resolve(edl_path, p["seg"].get("video") or "")).is_file() else "  <- NOT ON DISK: add the card again"))
     for w in problems:
         print(f"WARN  {w}")
-    lay = title_lib.layout(W, H)
     for t in items:                                          # a line too long for the frame is broken - say so once
-        room = W - lay["left"] - lay["right"]
-        cap = max(2, int(room / (lay[t["kind"]] * 1.12)))
-        if len(t["text"]) > cap:
-            print(f"note  \"{t['text'][:16]}\" is {len(t['text'])} characters; one line of a {t['kind']} holds about {cap} in a {W}x{H} "
-                  f"frame - it is broken into lines of equal length (see it: --preview <folder>)")
+        main, sub = title_lib.rows(t, W, H)
+        if main > 1:
+            print(f"note  \"{t['text'][:24]}\" does not fit on one line of a {t['kind']} in a {W}x{H} frame - it is drawn on "
+                  f"{main} lines, broken " + ("between words" if " " in t["text"] else "between characters")
+                  + " (see it: --preview <folder>)")
+        if sub > 1:
+            print(f"note  the second line \"{t['sub'][:24]}\" does not fit on one line of a {W}x{H} frame either - it is drawn "
+                  f"on {sub} lines (see it: --preview <folder>); a shorter one reads better")
 
     if a.preview:
         out = Path(a.preview)
@@ -319,12 +341,14 @@ def main():
         return
     edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
     here = Path(__file__).resolve().parent
-    record = (edl.get("subtitles") or {}).get("files") or []
+    record = (edl.get("subtitles") or {}).get("files") or [] if isinstance(edl.get("subtitles"), dict) else []
     nxt = []
     if cut_changed and record:
-        prefix = Path(str(record[0])).with_suffix("").as_posix()
-        nxt.append(f"python {here / 'retime_subtitles.py'} {edl_path} --out {prefix}   (the cut has another length now: the lines are timed again)")
-    nxt.append(f"python {here / 'mix_episode.py'} {edl_path} --out <the film>" + (" --ass <the subtitles>" if record else "")
+        prefix, option = edl_lib.retime_options(edl, None, edl_path)   # the files of the last retime run, written the way they were
+        nxt.append(f"python {quoted(here / 'retime_subtitles.py')} {quoted(edl_path)} --out {quoted(prefix)}{option}   (the cut has "
+                   f"another length now: the lines are timed again. A second set of subtitle files - another --out prefix - "
+                   f"needs its own run; project_status.py names a film whose subtitles are of the old cut)")
+    nxt.append(f"python {quoted(here / 'mix_episode.py')} {quoted(edl_path)} --out <the film>" + (" --ass <the subtitles>" if record else "")
                + "   (the titles are drawn by the mix)")
     print(f"wrote {edl_path}: {len(titles)} title(s), {sum(1 for s in segments if title_lib.is_card(s))} card(s); "
           f"film {total_frames / fps:.3f} s. See them before a long mix: --preview <folder>. Then:")
@@ -333,4 +357,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    _guarded(main)

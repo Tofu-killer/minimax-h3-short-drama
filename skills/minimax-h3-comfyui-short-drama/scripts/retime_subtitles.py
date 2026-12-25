@@ -142,11 +142,12 @@ def layout(w: int, h: int, bilingual: bool, margins: tuple | None = None) -> dic
             "cap": cap, "limit": min(18, cap), "cap_en": max(8, int(room / (en * 0.55)))}
 
 
-def write_ass(path: Path, cues: list[dict], w: int, h: int, font: str, bilingual: bool, margins: tuple | None = None) -> dict:
+def write_ass(path: Path, cues: list[dict], w: int, h: int, font: str, bilingual: bool, margins: tuple | None = None,
+              stamp: str = "") -> dict:
     lay = layout(w, h, bilingual, margins)
     k, zh, en, mv_zh = lay["k"], lay["zh"], lay["en"], lay["mv_zh"]
     head = f"""[Script Info]
-ScriptType: v4.00+
+{stamp}ScriptType: v4.00+
 PlayResX: {w}
 PlayResY: {h}
 WrapStyle: 2
@@ -173,14 +174,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return {**lay, "long": long}
 
 
-def write_ass_english(path: Path, cues: list[dict], w: int, h: int, margins: tuple | None = None) -> dict:
+def write_ass_english(path: Path, cues: list[dict], w: int, h: int, margins: tuple | None = None, stamp: str = "") -> dict:
     """The English text alone, where the single Chinese line sits: for a film with English subtitles only."""
     lay = layout(w, h, False, margins)
     k = lay["k"]
     size = int(round(46 * k))
     cap = max(12, min(42, int((w - lay["left"] - lay["right"]) / (size * 0.5))))        # letters one row holds
     head = f"""[Script Info]
-ScriptType: v4.00+
+{stamp}ScriptType: v4.00+
 PlayResX: {w}
 PlayResY: {h}
 WrapStyle: 2
@@ -344,16 +345,20 @@ def main():
            for i, c in enumerate(cues, 1)]
     Path(str(out) + ".srt").write_text("\n".join(srt), encoding="utf-8")
     fw, fh = int(edl.get("width", 1920)), int(edl.get("height", 1080))
-    lay = write_ass(Path(str(out) + ".ass"), cues, fw, fh, a.font, a.bilingual, margins)
-    Path(str(out) + ".cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
     english = [c for c in cues if c.get("en")]
+    both = bool(a.bilingual and english)                          # the .ass of this run holds the two languages
+    held = edl_lib.read_subtitle_stamp(str(out) + ".ass").get("text")       # what the file this run replaces held
+    lay = write_ass(Path(str(out) + ".ass"), cues, fw, fh, a.font, a.bilingual, margins,
+                    edl_lib.subtitle_stamp(edl, edl_path, "zh+en" if both else "zh"))
+    Path(str(out) + ".cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
     en_files, en_lay = [], None
     recorded = {str(Path(f)) for f in ((edl.get("subtitles") or {}).get("files") or [])}
     if english:                                                   # the English text alone: a second film, or a caption track
         Path(str(out) + ".en.srt").write_text(
             "\n".join(f"{i}\n{srt_time(c['start'])} --> {srt_time(c['end'])}\n{c['en']}\n" for i, c in enumerate(english, 1)),
             encoding="utf-8")
-        en_lay = write_ass_english(Path(str(out) + ".en.ass"), english, fw, fh, margins)
+        en_lay = write_ass_english(Path(str(out) + ".en.ass"), english, fw, fh, margins,
+                                   edl_lib.subtitle_stamp(edl, edl_path, "en"))
         en_files = [str(out) + ".en.srt", str(out) + ".en.ass"]
     else:                                                         # none any more: this script's earlier ones would be stale
         for old in (str(out) + ".en.srt", str(out) + ".en.ass"):
@@ -381,9 +386,10 @@ def main():
         for seg in edl["segments"]:
             if seg.get("lines"):
                 seg["subtitles_in_frame"] = seg.get("in_frame")          # so the next run can tell "moved" from "re-cut"
-        edl["subtitles"] = {"cut_signature": edl_lib.cut_signature(edl), "clips_signature": edl_lib.clips_signature(edl, edl_path),
+        edl["subtitles"] = {"cut_signature": edl_lib.cut_signature(edl), "clips_signature": edl_lib.clips_signature(edl, edl_path, cards=False),      # a card's picture times no line
                             "files": [str(out) + ".srt", str(out) + ".ass"] + en_files,
-                            "aligner": a.aligner if a.aligner != "faster-whisper" else f"faster-whisper {a.model}"}
+                            "aligner": a.aligner if a.aligner != "faster-whisper" else f"faster-whisper {a.model}",
+                            **({"bilingual": True} if both else {})}      # so the commands other tools print repeat the option
         edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
     for c in cues:
         mark = f"  <-- {c['needs_review']}" if c.get("needs_review") else ""
@@ -415,7 +421,11 @@ def main():
         if en_lay["long"]:
             print(f"WARN  {len(en_lay['long'])} English line(s) need three rows or more (a row holds {en_lay['cap']} letters): "
                   + "; ".join(f"[{c['segment']}] {c['en'][:24]}..." for c in en_lay["long"][:4]) + " - shorten the translation")
-    elif a.bilingual and cues:
+    if held == "zh+en" and not both:
+        print(f"WARN  {out}.ass held both languages (it was written with --bilingual); this run wrote the Chinese lines only, so "
+              f"a film mixed with it loses its English row. To keep both: run this again with --bilingual"
+              + ("" if english else " (and the lines need their \"en\" text again)"))
+    if not english and a.bilingual and cues:
         print("WARN  --bilingual: no line of this edit list carries English text, so the subtitles are Chinese only. Write "
               "\"en\" on each dialogue line of the storyboard (shots[].dialogue[].en - it is subtitle text only, in no prompt), "
               "then run this again")

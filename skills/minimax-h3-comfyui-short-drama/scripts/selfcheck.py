@@ -2294,6 +2294,370 @@ def case_next_episode(root: Path) -> list[str]:
     return notes
 
 
+def yuv_frame(clip: str, n: int, cwd: Path) -> list:
+    """The three planes of frame n of a clip as it is stored (no conversion): [Y, Cb, Cr] as lists of byte values,
+    or [] when ffmpeg gave nothing."""
+    size = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+                clip], cwd).stdout.strip()
+    try:
+        w, h = (int(x) for x in size.split("x")[:2])
+    except ValueError:
+        return []
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-vf", f"select=eq(n\\,{n})", "-frames:v", "1", "-f", "rawvideo",
+                          "-pix_fmt", "yuv420p", "-"], cwd=cwd, capture_output=True).stdout
+    if len(raw) < w * h * 3 // 2:
+        return []
+    return [raw[:w * h], raw[w * h:w * h + w * h // 4], raw[w * h + w * h // 4:w * h * 3 // 2]]
+
+
+def plane_gap(a: list, b: list) -> list:
+    """Mean absolute difference of each plane of two frames (see yuv_frame); [] when one of them is missing."""
+    if not a or not b or any(len(x) != len(y) for x, y in zip(a, b)):
+        return []
+    return [round(sum(abs(p - q) for p, q in zip(x, y)) / max(1, len(x)), 2) for x, y in zip(a, b)]
+
+
+def case_second_list(root: Path) -> list[str]:
+    """A second edit list of an episode - a recap of episode 1 named for episode 2, a trailer with a space in its file
+    name - keeps to files of its own: the overview proposes subtitles and a film named after the LIST, and the mix does
+    not write over the film of another list."""
+    py, notes = sys.executable, []
+    mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--free-cut-from", "edit/ep01.edl.json", "--out"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json", "--edl"]
+    mix = [py, str(HERE / "mix_episode.py")]
+
+    def nxt(text: str) -> str:
+        return next((ln for ln in text.splitlines() if ln.strip().startswith("next ")), "")
+
+    made = run(mk + ["edit/ep02_recap.edl.json"], root)
+    first = nxt(run(status + ["edit/ep02_recap.edl.json"], root).stdout)
+    if made.returncode != 0 or "retime_subtitles.py" not in first or "--out subs/ep02_recap" not in first or "subs/ep01" in first:
+        notes.append(f"the lines of a list named ep02_recap: the overview proposes {first.strip()[:220]!r}")
+    run([py, str(HERE / "retime_subtitles.py"), "edit/ep02_recap.edl.json", "--out", "subs/ep02_recap", "--aligner", "units",
+         "--units-dir", "units"], root)
+    second = nxt(run(status + ["edit/ep02_recap.edl.json"], root).stdout)
+    if "mix_episode.py" not in second or "--out final/ep02_recap.mp4" not in second or "--ass subs/ep02_recap.ass" not in second \
+            or "final/ep01.mp4" in second:
+        notes.append(f"the film of a list named ep02_recap: the overview proposes {second.strip()[:240]!r}")
+    # the recap mixed over the episode's film: refused, the film stays; a film of its own is mixed without a word about it
+    film = root / "final/ep01.mp4"
+    was = film.read_bytes()
+    over = run(mix + ["edit/ep02_recap.edl.json", "--out", "final/ep01.mp4", "--ass", "subs/ep02_recap.ass", "--preset", "ultrafast"], root)
+    if over.returncode != 2 or "is the film of another edit list (edit/ep01.edl.json" not in over.stderr \
+            or "--replace-film" not in over.stderr or film.read_bytes() != was:
+        notes.append(f"the recap mixed over the episode's film: exit {over.returncode}, the film "
+                     f"{'as it was' if film.read_bytes() == was else 'REPLACED'}: {(over.stderr.strip() or over.stdout.strip())[-260:]}")
+    own = run(mix + ["edit/ep02_recap.edl.json", "--out", "final/ep02_recap.mp4", "--ass", "subs/ep02_recap.ass", "--preset",
+                     "ultrafast"], root)
+    seen = run(status + ["edit/ep02_recap.edl.json"], root).stdout
+    if own.returncode != 0 or "is the film of another edit list" in own.stdout + own.stderr \
+            or "final/ep02_recap.mp4 belongs to this cut" not in seen:
+        notes.append(f"the recap's own film: exit {own.returncode}: {(own.stderr.strip() or seen.strip())[-260:]}")
+    # ... and mixing a list again over its OWN film is what every re-mix does; said on purpose, another list's is replaced
+    again = run(mix + ["edit/ep02_recap.edl.json", "--out", "final/ep02_recap.mp4", "--ass", "subs/ep02_recap.ass", "--preset",
+                       "ultrafast", "--dry-run"], root)
+    shutil.copyfile(film, root / "final/spare.mp4")
+    shutil.copyfile(root / "final/ep01.mix.report.json", root / "final/spare.mix.report.json")
+    told = run(mix + ["edit/ep02_recap.edl.json", "--out", "final/spare.mp4", "--ass", "subs/ep02_recap.ass", "--preset", "ultrafast",
+                      "--replace-film"], root)
+    try:
+        rep = json.loads((root / "final/spare.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    if again.returncode != 0 or "another edit list" in again.stdout + again.stderr or told.returncode != 0 \
+            or "ep02_recap" not in json.dumps(rep.get("edl") or rep.get("edit_list") or rep, ensure_ascii=False)[:4000]:
+        notes.append(f"a list mixed again over its own film (dry run): exit {again.returncode}; --replace-film over another "
+                     f"list's: exit {told.returncode}: {(told.stderr.strip() or told.stdout.strip())[-200:]}")
+    # a file name with a space in it: the commands of the overview can be run as they are printed
+    spaced = run(mk + ["edit/ep01 trailer.edl.json"], root)
+    line = nxt(run(status + ["edit/ep01 trailer.edl.json"], root).stdout)
+    if spaced.returncode != 0 or '"edit/ep01 trailer.edl.json"' not in line or '--out "subs/ep01 trailer"' not in line:
+        notes.append(f"a list in a file whose name holds a space: the overview proposes {line.strip()[:240]!r}")
+    # the episode's own list is as it was through all of it
+    mine = run([py, str(HERE / "project_status.py"), "episodes/ep01.json"], root).stdout
+    if "final/ep01.mp4 belongs to this cut" not in mine or "--out subs/ep01 " in nxt(mine) + " ":
+        notes.append(f"the episode's own film beside the recap: {mine.strip()[-260:]}")
+    return notes
+
+
+def case_subtitle_sets(root: Path) -> list[str]:
+    """Two sets of subtitle files for one film - Chinese, and both languages under another prefix. Each .ass says which
+    cut it was timed for, so the set that was not written again after the cut changed is named by the mix and by the
+    overview; the command that writes it again keeps --bilingual."""
+    py, notes = sys.executable, []
+    edl_path, ep_path = root / "edit/ep01.edl.json", root / "episodes/ep01.json"
+    ep = json.loads(ep_path.read_text(encoding="utf-8"))
+    for seg in ep["segments"]:
+        for shot in seg.get("shots") or []:
+            for d in shot.get("dialogue") or []:
+                d["en"] = "Let us begin."
+    ep_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--aligner", "units", "--units-dir", "units", "--out"]
+    mix = [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--preset", "ultrafast"]
+    add = [py, str(HERE / "add_titles.py"), "edit/ep01.edl.json"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+
+    def ass(name: str) -> str:
+        f = root / f"subs/{name}.ass"
+        return f.read_text(encoding="utf-8-sig") if f.is_file() else ""
+
+    def said(lines: str, start: str) -> str:
+        return next((ln for ln in lines.splitlines() if ln.strip().startswith(start)), "")
+
+    def first_time(name: str) -> str:
+        return next((ln.split(",")[1] for ln in ass(name).splitlines() if ln.startswith("Dialogue:")), "")
+
+    run(sub + ["subs/ep01"], root)
+    run(mix + ["--out", "final/ep01.mp4", "--ass", "subs/ep01.ass"], root)
+    two = run(sub + ["subs/ep01_bi", "--bilingual"], root)
+    run(mix + ["--out", "final/ep01_bi.mp4", "--ass", "subs/ep01_bi.ass"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    stamp_zh = [ln for ln in ass("ep01").splitlines() if ln.startswith("; h3-")]
+    stamp_bi = [ln for ln in ass("ep01_bi").splitlines() if ln.startswith("; h3-")]
+    seen = run(status, root).stdout
+    if two.returncode != 0 or len(stamp_zh) != 2 or len(stamp_bi) != 2 or stamp_zh[0] != stamp_bi[0] or not stamp_zh[0].startswith("; h3-cut: ") \
+            or stamp_zh[1] != "; h3-text: zh" or stamp_bi[1] != "; h3-text: zh+en" or (edl.get("subtitles") or {}).get("bilingual") is not True \
+            or ass("ep01_bi").count("Dialogue:") != 2 * ass("ep01").count("Dialogue:") \
+            or "final/ep01_bi.mp4 (subtitles subs/ep01_bi.ass) - belongs to this cut" not in seen:
+        notes.append(f"two sets of subtitle files: stamps {stamp_zh} / {stamp_bi}, the record says bilingual "
+                     f"{(edl.get('subtitles') or {}).get('bilingual')}: {said(seen, 'also mixed').strip()[:200]}")
+    # a card between the two segments: the film is longer, the line of s02 moves; the command that is printed writes the
+    # set the list recorded last - with --bilingual - and says that another set needs its own run
+    carded = run(add + ["--card-after", "s01", "三年后"], root)
+    line = said(carded.stdout, "python")
+    if "--out subs/ep01_bi --bilingual" not in line or "A second set of subtitle files" not in line:
+        notes.append(f"the command add_titles.py prints after a card: {line.strip()[:260]!r}")
+    # one set is written again and its film mixed; the other set is forgotten
+    old_time = first_time("ep01_bi")
+    run(sub + ["subs/ep01"], root)
+    run(mix + ["--out", "final/ep01.mp4", "--ass", "subs/ep01.ass"], root)
+    seen = run(status, root).stdout
+    other = said(seen, "also mixed")
+    if "timed for this cut" not in said(seen, "subtitles") or "final/ep01.mp4 belongs to this cut" not in said(seen, "mix ") \
+            or "!!" not in other or "write that again first" not in other or "--out subs/ep01_bi --bilingual" not in other:
+        notes.append(f"one set written again, the other forgotten: {said(seen, 'subtitles').strip()[:80]!r} / "
+                     f"{said(seen, 'mix ').strip()[:100]!r} / {other.strip()[:320]!r}")
+    # the forgotten set mixed as it is: the mix says whose times these are, and the overview does not call that film good
+    stale = run(mix + ["--out", "final/ep01_bi.mp4", "--ass", "subs/ep01_bi.ass"], root)
+    seen = run(status, root).stdout
+    other = said(seen, "also mixed")
+    warned = [ln for ln in stale.stdout.splitlines() if ln.startswith("WARN") and "was timed for another cut of this edit list" in ln]
+    if stale.returncode not in (0, 4) or len(warned) != 1 or "--out subs/ep01_bi --bilingual" not in warned[0] \
+            or first_time("ep01_bi") != old_time or first_time("ep01") == old_time \
+            or "the subtitles in final/ep01_bi.mp4 (subs/ep01_bi.ass) were timed for another cut" not in other \
+            or "belongs to this cut" in other:
+        notes.append(f"a film mixed with the set that was not written again: exit {stale.returncode}, {len(warned)} warning(s) "
+                     f"about it, the line of the overview {other.strip()[:260]!r}; first subtitle at {first_time('ep01_bi')} "
+                     f"(the set written again: {first_time('ep01')})")
+    # written again the way the command says: both languages, the new time, and the film is this cut's
+    run(sub + ["subs/ep01_bi", "--bilingual"], root)
+    fresh = run(mix + ["--out", "final/ep01_bi.mp4", "--ass", "subs/ep01_bi.ass"], root)
+    seen = run(status, root).stdout
+    if "was timed for another cut" in fresh.stdout or first_time("ep01_bi") != first_time("ep01") \
+            or "final/ep01_bi.mp4 (subtitles subs/ep01_bi.ass) - belongs to this cut" not in seen:
+        notes.append(f"the second set written again: first subtitle at {first_time('ep01_bi')} / {first_time('ep01')}: "
+                     f"{said(seen, 'also mixed').strip()[:200]!r}")
+    # the card made again with another background and the same length: no line moves - nothing to time again; a
+    # longer card moves them
+    frozen = run(add + ["--card-after", "s01", "三年后", "--background", "freeze"], root)
+    seen = run(status, root).stdout
+    longer = run(add + ["--card-after", "s01", "三年后", "--background", "freeze", "--seconds", "3"], root)
+    after = run(status, root).stdout
+    if frozen.returncode != 0 or "retime_subtitles.py" in frozen.stdout or "timed for this cut" not in said(seen, "subtitles") \
+            or "retime_subtitles.py" not in longer.stdout or "!!" not in said(after, "subtitles"):
+        notes.append(f"a card made again with another background: add_titles.py "
+                     f"{'asks for' if 'retime_subtitles.py' in frozen.stdout else 'does not ask for'} the lines to be timed again, "
+                     f"the overview says {said(seen, 'subtitles').strip()[:90]!r}; made longer: "
+                     f"{said(after, 'subtitles').strip()[:90]!r}")
+    # both languages written again WITHOUT the option: the file loses a row, and the run says so
+    lost = run(sub + ["subs/ep01_bi"], root)
+    if "held both languages" not in lost.stdout or "--bilingual" not in lost.stdout or ass("ep01_bi").count("Dialogue:") != 1 \
+            or "held both languages" in run(sub + ["subs/ep01_bi"], root).stdout:
+        notes.append(f"a two-language file written again without --bilingual: {ass('ep01_bi').count('Dialogue:')} line(s) left: "
+                     f"{[ln for ln in lost.stdout.splitlines() if ln.startswith('WARN')][:2]}")
+    return notes
+
+
+def case_texts_that_meet(root: Path) -> list[str]:
+    """Texts that meet each other or the edge of the frame: a title and a caption at the same time, a title in Latin
+    letters wider than the frame, a caption longer than its entry, a caption on a cut - and an entry cut backwards."""
+    py, notes = sys.executable, []
+    edl_path = root / "edit/ep01.edl.json"
+    base = edl_path.read_bytes()
+    add = [py, str(HERE / "add_titles.py"), "edit/ep01.edl.json"]
+    sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"]
+    mix = [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.ass", "--preset", "ultrafast", "--out", "final/ep01.mp4"]
+
+    def frames(sid: str, a: int, b: int) -> None:
+        edl = json.loads(edl_path.read_text(encoding="utf-8"))
+        seg = next(s for s in edl["segments"] if s["id"] == sid)
+        seg["in_frame"], seg["out_frame"] = a, b
+        edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    # the defaults collide: a title shows from 0.6 to 3.0 s, a caption on the first segment from 0 to 2 s
+    run(add + ["--title", "霜刃", "--sub", "第 1 集", "--caption", "s01", "三年前"], root)
+    if importlib.util.find_spec("pyJianYingDraft"):
+        run(sub, root)
+        run(mix, root)
+        (root / "drafts").mkdir(exist_ok=True)
+        out = run([py, str(HERE / "export_capcut_draft.py"), "edit/ep01.edl.json", "--drafts", "drafts", "--report",
+                   "final/ep01.mix.report.json", "--overwrite"], root)
+        try:
+            draft = json.loads((root / "drafts/ep01/draft_content.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            draft = {}
+        spans = {t.get("name"): [(s["target_timerange"]["start"], s["target_timerange"]["duration"]) for s in t.get("segments") or []]
+                 for t in draft.get("tracks") or [] if t.get("type") == "text" and str(t.get("name")).startswith("titles")}
+        if out.returncode != 0 or spans != {"titles": [(0, 2_000_000)], "titles_2": [(600_000, 2_400_000)]} \
+                or "2 text(s) on 2 tracks of their own (`titles`, `titles_2`" not in out.stdout:
+            notes.append(f"a title and a caption at the same time in the editor draft: exit {out.returncode}, text tracks {spans} "
+                         f"(the film shows the caption for 2 s and the title for 2.4 s): "
+                         f"{[ln.strip()[:150] for ln in out.stdout.splitlines() if 'titles:' in ln]}")
+    # a title in Latin letters: broken between words, never inside one that fits; its second line is wrapped too
+    edl_path.write_bytes(base)
+    sys.path.insert(0, str(HERE / "h3lib"))
+    import titles as title_lib
+    problems = []
+    for w, h in ((1920, 1080), (1080, 1920)):
+        lay = title_lib.layout(w, h)
+        room = w - lay["left"] - lay["right"]
+        for text in ("The Frost Blade Returns Again", "Frost Blade 第一集", "霜刃归来之风雪夜归人一二三四五六七八九十"):
+            rows = title_lib.wrap_lines(text, room, lay["title"], round(14 * lay["k"]))
+            words = text.split(" ")
+            if any(title_lib.text_px(r, lay["title"], round(14 * lay["k"])) > room * 1.001 for r in rows) \
+                    or "".join(rows).replace(" ", "") != text.replace(" ", "") \
+                    or (" " in text and any(piece not in words and not all(ord(c) > 0x2E7F for c in piece)
+                                            for r in rows for piece in r.split(" "))):
+                problems.append(f"{w}x{h} {text!r} -> {rows}")
+        one = title_lib.wrap_lines("霜刃", room, lay["title"], round(14 * lay["k"]))
+        cut = title_lib.wrap_lines("Supercalifragilisticexpialidocious" * 2, room, lay["title"], round(14 * lay["k"]))
+        if one != ["霜刃"] or len(cut) < 2 or "".join(cut) != "Supercalifragilisticexpialidocious" * 2:
+            problems.append(f"{w}x{h}: a short title {one}, one long word on {len(cut)} line(s)")
+    item = {"kind": "title", "text": "Frost Blade", "sub": "Episode 1: the long way home again and again", "pos": "top",
+            "start": 0.0, "end": 3.0, "at": "start"}
+    title_lib.write_ass(root / "logs/wrapped.ass", [item], 1080, 1920)
+    shown = next((ln for ln in (root / "logs/wrapped.ass").read_text(encoding="utf-8-sig").splitlines() if ln.startswith("Dialogue:")), "")
+    second = shown.split("}")[-1] if shown else ""
+    if problems or r"\N" not in second or any(piece not in item["sub"].split(" ") for row in second.split(r"\N") for piece in row.split(" ")):
+        notes.append(f"titles wider than the frame: {problems[:3]}; the second line as it is drawn in 1080x1920: {second!r}")
+    said = run(add + ["--title", "The Frost Blade Returns Again", "--sub", "Episode 1: the long way home again and again and again"], root)
+    clip = json.loads(base.decode("utf-8"))["segments"][0]["video"]
+    cover = run([py, str(HERE / "make_cover.py"), "--from", clip, "--at", "1.0", "--title", "The Frost Blade Returns",
+                 "--sub", "Episode 1: the long way home again", "--out", "covers/long", "--shapes", "16x9,9x16"], root)
+    plain = run([py, str(HERE / "make_cover.py"), "--from", clip, "--at", "1.0", "--title", "霜刃", "--sub", "第 1 集",
+                 "--out", "covers/short", "--shapes", "9x16"], root)
+    if "it is drawn on 2 lines, broken between words" not in said.stdout or "the second line" not in said.stdout \
+            or "note  9x16: the title is drawn on" not in cover.stdout or "(broken between words)" not in cover.stdout \
+            or "is drawn on" in plain.stdout:
+        notes.append(f"what is said about a title that does not fit: add_titles.py "
+                     f"{[ln.strip()[:120] for ln in said.stdout.splitlines() if ln.startswith('note')]}, make_cover.py "
+                     f"{[ln.strip()[:120] for ln in cover.stdout.splitlines() if ln.startswith('note')]}; a short title: "
+                     f"{[ln.strip()[:80] for ln in plain.stdout.splitlines() if ln.startswith('note')]}")
+    # a caption on an entry one second long: it ends with the entry - the card behind it shows its own text alone
+    edl_path.write_bytes(base)
+    frames("s01", 2, 26)
+    short = run(add + ["--caption", "s01", "北京", "--card-after", "s01", "三年后"], root)
+    listed = run(add + ["--list"], root).stdout
+    row = next((ln for ln in listed.splitlines() if "caption" in ln and "北京" in ln), "")
+    if "a caption ends with its entry" not in short.stdout or "0.000s -   1.000s" not in row or "its entry s01" not in listed:
+        notes.append(f"a caption on an entry shorter than the caption: {row.strip()[:120]!r}; add_titles.py said "
+                     f"{[ln.strip()[:160] for ln in short.stdout.splitlines() if '北京' in ln][:2]}")
+    # a caption that starts exactly on a cut is marked once in the timeline, on the clip it shows over
+    edl_path.write_bytes(base)
+    frames("s01", 2, 33)
+    run(add + ["--card-after", "s01", "三年后", "--caption", "s02", "北京"], root)
+    if importlib.util.find_spec("opentimelineio"):
+        out = run([py, str(HERE / "export_otio.py"), "edit/ep01.edl.json", "--out", "edit/ep01"], root)
+        timeline = (root / "edit/ep01.otio").read_text(encoding="utf-8") if (root / "edit/ep01.otio").is_file() else ""
+        if out.returncode != 0 or "2 yellow marker(s)" not in out.stdout or timeline.count("CAPTION: 北京") != 1:
+            notes.append(f"a caption that starts on a cut, in the exported timeline: exit {out.returncode}, "
+                         f"{timeline.count('CAPTION: 北京')} marker(s) for it: "
+                         f"{[ln.strip()[:120] for ln in out.stdout.splitlines() if 'marker' in ln][:1]}")
+    # a freeze card that went stale: the command that makes it again is the card's own - length, darkness, place
+    edl_path.write_bytes(base)
+    run(add + ["--card-after", "s01", "三年后", "--seconds", "1", "--background", "freeze", "--dim", "0.2", "--pos", "bottom"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    frames("s01", int(edl["segments"][0]["in_frame"]), int(edl["segments"][0]["out_frame"]) - 4)
+    dry = run(mix + ["--dry-run"], root)
+    repair = next((ln for ln in (dry.stdout + dry.stderr).splitlines() if "card_after_s01: this card holds the last frame" in ln), "")
+    if '--card-after s01 "三年后" --seconds 1 --background freeze --dim 0.2 --pos bottom' not in repair:
+        notes.append(f"the command that makes a stale card again: {repair.strip()[-200:]!r}")
+    # an entry cut backwards (out_frame before in_frame): every tool that reads the list ends in one line that says so
+    edl_path.write_bytes(base)
+    frames("s02", 60, 40)
+    was = edl_path.read_bytes()
+    tools = {"the overview": [py, str(HERE / "project_status.py"), "episodes/ep01.json"],
+             "add_titles.py": add + ["--end-card", "未完待续"], "retime_subtitles.py": sub,
+             "export_otio.py": [py, str(HERE / "export_otio.py"), "edit/ep01.edl.json", "--out", "edit/back"],
+             "mix_episode.py": mix + ["--dry-run"]}
+    for name, cmd in tools.items():
+        r = run(cmd, root)
+        err = r.stderr.strip()
+        if r.returncode != 2 or "Traceback" in err or "out_frame (40) must be greater than in_frame (60)" not in err \
+                or len(err.splitlines()) > 3 or edl_path.read_bytes() != was:
+            notes.append(f"an entry cut backwards, {name}: exit {r.returncode}, {'a traceback' if 'Traceback' in err else err[-160:]!r}"
+                         + ("" if edl_path.read_bytes() == was else "; the edit list was CHANGED"))
+    return notes
+
+
+def case_freeze_card(root: Path) -> list[str]:
+    """A card that holds the last frame of the segment before it: the frame is the clip's own - also for a clip that
+    says it is BT.709 -, and under --match-scenes the card moves with the segment it holds."""
+    py, notes = sys.executable, []
+    edl_path = root / "edit/ep01.edl.json"
+    add = [py, str(HERE / "add_titles.py"), "edit/ep01.edl.json"]
+    mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out", "edit/ep01.edl.json"]
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    clip, last = edl["segments"][1]["video"], int(edl["segments"][1]["out_frame"]) - 1
+
+    def card_gap() -> list:
+        made = run(add + ["--end-card", "完", "--background", "freeze", "--dim", "0"], root)
+        now = json.loads(edl_path.read_text(encoding="utf-8"))
+        card = now["segments"][-1]
+        if made.returncode != 0 or not isinstance(card.get("card"), dict):
+            return []
+        return plane_gap(yuv_frame(clip, last, root), yuv_frame(card["video"], 0, root))
+
+    plain = card_gap()
+    # the same pictures, now saying which matrix they are in (the tags a player reads): nothing about the frame changes
+    tagged = run(["ffmpeg", "-v", "error", "-y", "-i", clip, "-c", "copy", "-bsf:v",
+                  "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1", "logs/tagged.mp4"], root)
+    if tagged.returncode == 0 and (root / "logs/tagged.mp4").is_file():
+        shutil.move(str(root / "logs/tagged.mp4"), str(root / clip))
+        run(mk + ["--pick", f"s02={clip}"], root)
+    told = card_gap()
+    if not plain or not told or max(plain) > 0.5 or max(told) > 0.5:
+        notes.append(f"a freeze card against the frame it holds (mean difference of Y, Cb, Cr in 8-bit steps; under 0.5 is the "
+                     f"encoder alone): {plain} for the clip as it is, {told} for the same clip tagged BT.709"
+                     + ("" if tagged.returncode == 0 else " (the tags could not be set here)"))
+    # the segment the card holds is darker than its neighbour of the same scene: --match-scenes lifts it, and the card with it
+    dark = run(["ffmpeg", "-v", "error", "-y", "-i", clip, "-vf", "format=gbrp,lutrgb=r=val*0.88:g=val*0.88:b=val*0.88,format=yuv420p",
+                "-c:v", "libx264", "-crf", "10", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "copy", "logs/dark.mp4"], root)
+    if dark.returncode == 0:
+        shutil.move(str(root / "logs/dark.mp4"), str(root / clip))
+    run(mk + ["--pick", f"s02={clip}"], root)
+    run(add + ["--end-card", "完", "--background", "freeze", "--dim", "0"], root)
+    run([py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"], root)
+    film = run([py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--preset", "ultrafast", "--out", "final/matched.mp4",
+                "--match-scenes"], root)
+    now = json.loads(edl_path.read_text(encoding="utf-8"))
+    first_of_card = sum(int(s["out_frame"]) - int(s["in_frame"]) for s in now["segments"][:-1])
+    before, after = yuv_frame("final/matched.mp4", first_of_card - 1, root), yuv_frame("final/matched.mp4", first_of_card, root)
+    step = abs(sum(before[0]) - sum(after[0])) / max(1, len(before[0])) if before and after else -1.0
+    try:
+        rep = json.loads((root / "final/matched.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    moved = "s02" in ((rep.get("match_scenes") or {}).get("fixes") or {})
+    if film.returncode != 0 or not moved or not 0 <= step <= 1.5 or "card_end  holds the last frame of s02 and moves with it" not in film.stdout \
+            or (rep.get("match_scenes") or {}).get("cards") != {"card_end": "s02"}:
+        notes.append(f"--match-scenes with a freeze card behind a segment it moves: exit {film.returncode}, s02 "
+                     f"{'moved' if moved else 'NOT moved'}, the mean brightness steps by {step:.2f} of 255 where the card begins "
+                     f"(the card is the segment's last frame: no step), cards in the report "
+                     f"{(rep.get('match_scenes') or {}).get('cards')}: {(film.stderr.strip() or film.stdout.strip())[-200:]}")
+    return notes
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--keep", help="keep the working files in this folder")
@@ -4304,7 +4668,21 @@ def main():
                      ("handoff", "a segment that goes on from a frame of the one before it (extract_tail_frame.py --sharpest "
                                  "and a frame the clip has; make_edl.py says how far the earlier clip runs past that frame, and "
                                  "--cut-at-handoff ends it there unless a line would be cut)",
-                      case_handoff))
+                      case_handoff),
+                     ("names", "a second edit list keeps to files of its own (the overview proposes subtitles and a film "
+                               "named after the list, in quotes when the name holds a space; the mix does not write over the "
+                               "film of another list unless it is told to)", case_second_list),
+                     ("subsets", "two sets of subtitle files for one film (each .ass says which cut it was timed for: the set "
+                                 "that was not written again after a card is named by the mix and by the overview, with the "
+                                 "command that writes it; --bilingual is kept in that command and missed when it is left out; "
+                                 "a card made again with another background moves no line)", case_subtitle_sets),
+                     ("meet", "texts that meet (a title and a caption at the same time stand on two tracks of the editor "
+                              "draft, each for its whole time; a title in Latin letters is broken between words, its second "
+                              "line too; a caption ends with its entry and is marked once on a cut; a stale card's command "
+                              "keeps its length, darkness and place; an entry cut backwards ends every tool in one line)",
+                      case_texts_that_meet),
+                     ("freezecard", "a card that holds the last frame (the frame is the clip's own, also for a clip tagged "
+                                    "BT.709; under --match-scenes the card moves with the segment it holds)", case_freeze_card))
             for folder, title, case in cases:
                 if trouble:
                     record(title.split(" (")[0], "FAIL", "the small episode it starts from was not made")

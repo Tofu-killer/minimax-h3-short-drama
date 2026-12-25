@@ -28,6 +28,8 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
+sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
+from guard import quoted, run as _guarded  # noqa: E402   a wrong path or a broken file ends in one line, not in a traceback
 SHARED = ("characters", "scenes", "props", "stagings")
 
 
@@ -58,6 +60,15 @@ def read(path: Path) -> dict:
         die(f"{path} is not valid JSON: {e}", 2)
     if not isinstance(raw, dict) or not isinstance(raw.get("segments"), list):
         die(f"{path} is not a storyboard (no \"segments\" list)", 2)
+    if "characters" not in raw and "scenes" not in raw:          # an edit list has "segments" too
+        cut = any(isinstance(s, dict) and "in_frame" in s for s in raw["segments"])
+        die(f"{path} is not a storyboard: it has neither \"characters\" nor \"scenes\""
+            + (" - it is an edit list (its entries have in_frame / out_frame). Give the episode's own JSON, the file "
+               "build_prompts.py reads (episodes/<episode>.json)" if cut else ""), 2)
+    for key in SHARED:                                            # read below as lists of objects
+        if key in raw and not (isinstance(raw[key], list) and all(isinstance(x, dict) for x in raw[key])):
+            die(f"{path}: \"{key}\" is a list of objects ([{{...}}, ...]), found {type(raw[key]).__name__} - "
+                f"validate_episode.py lists what else is wrong with the file", 2)
     return raw
 
 
@@ -232,12 +243,13 @@ def main():
           f"bible/{out.stem}_first_s01.png - bible/ is shared and the segments count from s01 again; a name the earlier "
           f"episode uses is refused by validate_episode.py. What plan_stills.py names itself (frame prompt files, scene "
           f"crops) carries {out.stem}_ for this episode.")
-    print(f"  4. validate_episode.py {out} ; then project_status.py {out} - prompts, takes, selects and the edit list of this "
-          f"episode get folders of their own, named after the file ({out.stem}): build_prompts.py {out} --out prompts/{out.stem}. "
-          f"QC reports that share a folder (qc/probe, qc/sheets ...) are best given one per episode: --out qc/{out.stem}/probe.")
-    print(f"  later, before generating: new_episode.py {prev_path} --check {out} lists every shared asset that no longer "
+    print(f"  4. validate_episode.py {quoted(out)} ; then project_status.py {quoted(out)} - prompts, takes, selects and the edit "
+          f"list of this episode get folders of their own, named after the file ({out.stem}): build_prompts.py {quoted(out)} "
+          f"--out {quoted('prompts/' + out.stem)}. QC reports that share a folder (qc/probe, qc/sheets ...) are best given one per "
+          f"episode: --out {quoted('qc/' + out.stem + '/probe')}.")
+    print(f"  later, before generating: new_episode.py {quoted(prev_path)} --check {quoted(out)} lists every shared asset that no longer "
           f"reads the same in the two files.")
 
 
 if __name__ == "__main__":
-    main()
+    _guarded(main)

@@ -234,6 +234,15 @@ def _resolve(base: Path, src: Optional[str]) -> Optional[str]:
     return str((base / src).resolve())
 
 
+def _one_path(owner: dict, key: str, where: str) -> Optional[str]:
+    """A field that names ONE file. A list there (["bible/a.png"]) used to end in a traceback further down."""
+    value = owner.get(key)
+    if value is not None and not isinstance(value, str):
+        raise StoryboardError(f"{where}: \"{key}\" is one file path (a text in quotes), found {type(value).__name__} "
+                              f"({str(value)[:40]!r})")
+    return value
+
+
 def unknown_fields(raw: dict) -> list[str]:
     """Field names the loader does not know. They are dropped when the file is read, so a typo ("endhold",
     "use_scene_referense") silently turns a setting off - say so. Names starting with _ or $ are comments."""
@@ -293,13 +302,17 @@ def load_episode(path: str | Path) -> Episode:
             if isinstance(look, dict) and isinstance(look.get("reference_images"), list):
                 look["reference_images"] = [_resolve(base, i) for i in look["reference_images"]]
     for c in characters:
+        if c.voice_reference is not None and not isinstance(c.voice_reference, str):
+            raise StoryboardError(f"character {c.id}: \"voice_reference\" is one file path (a text in quotes), found "
+                                  f"{type(c.voice_reference).__name__} ({str(c.voice_reference)[:40]!r})")
         c.voice_reference = _resolve(base, c.voice_reference)
     segments = []
     for s in _list(raw, "segments", "episode"):
         seg_at = label("segment", s)
         if not isinstance(s, dict):
             raise StoryboardError(f"{seg_at}: a segment is an object ({{ ... }}), found {type(s).__name__} ({str(s)[:40]!r})")
-        s = {**s, "first_frame": _resolve(base, s.get("first_frame")), "last_frame": _resolve(base, s.get("last_frame"))}
+        s = {**s, "first_frame": _resolve(base, _one_path(s, "first_frame", seg_at)),
+             "last_frame": _resolve(base, _one_path(s, "last_frame", seg_at))}
         s.pop("first_frame_prompt", None)   # LLM-stage field, not needed at generation time
         s.setdefault("style", raw.get("style", "Live-action, cinematic"))   # episode style is the default for every segment
         shots = []
@@ -308,11 +321,16 @@ def load_episode(path: str | Path) -> Episode:
             if not isinstance(sh, dict):
                 raise StoryboardError(f"{shot_at}: a shot is an object ({{ ... }}), found {type(sh).__name__} ({str(sh)[:40]!r})")
             dl = [_from_dict(Dialogue, d, f"{shot_at} dialogue") for d in _list(sh, "dialogue", shot_at, required=False)]
-            shots.append(_from_dict(Shot, {**sh, "dialogue": dl, "keyframe": _resolve(base, sh.get("keyframe"))}, shot_at))
+            shots.append(_from_dict(Shot, {**sh, "dialogue": dl, "keyframe": _resolve(base, _one_path(sh, "keyframe", shot_at))}, shot_at))
         segments.append(_from_dict(Segment, {**s, "shots": shots}, seg_at))
+    stagings = raw.get("stagings", []) or []
+    if not isinstance(stagings, list) or not all(isinstance(x, dict) for x in stagings):
+        odd = stagings if not isinstance(stagings, list) else next(x for x in stagings if not isinstance(x, dict))
+        raise StoryboardError(f"episode: \"stagings\" is a list of objects ([{{\"scene_id\": ..., \"segment\": ..., ...}}, ...]), "
+                              f"found {type(odd).__name__} ({str(odd)[:40]!r})")
     ep = Episode(title=raw["title"], ratio=raw["ratio"], style=raw.get("style", "Live-action, cinematic"),
                  characters=characters, scenes=scenes, props=props, segments=segments,
-                 synopsis=raw.get("synopsis", ""), stagings=raw.get("stagings", []) or [],
+                 synopsis=raw.get("synopsis", ""), stagings=stagings,
                  previous_episode=raw["previous_episode"] if isinstance(raw.get("previous_episode"), dict) else {})
     ep.unknown = unknown_fields(raw)            # reported by validate_episode(); not part of the stored episode
     return ep

@@ -336,7 +336,7 @@ class Plan:
             default = (1024, 1024) if text_model else (1344, 768)
             if tuple(size) != default:
                 sets.append(f"--set {holder}.width={size[0]} --set {holder}.height={size[1]}")
-        cmd = f"{self.script} {quoted(W / workflow)} {' '.join(sets)} --batch {n} --seed 1 --out {quoted(out)} --tag {tag}"
+        cmd = f"{self.script} {quoted(W / workflow)} {' '.join(sets)} --batch {n} --seed 1 --out {quoted(out)} --tag {quoted(tag)}"
         state = self.picture_state(dest, prompt, [i for i in images or [] if not str(i).startswith("<")])
         self.items.append({"phase": phase, "what": what, "dest": dest, "have": state == "have", "stale": state == "stale", "n": n,
                            "cmd": cmd, "size": size, "problems": problems or [], "needs": needs or [], "out": out, "tag": tag})

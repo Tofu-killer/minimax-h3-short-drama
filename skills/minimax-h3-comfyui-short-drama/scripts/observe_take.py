@@ -85,7 +85,29 @@ def handover(raw: dict, i: int) -> str:
     return str(prev.get("end_state") or "").strip()
 
 
-def check_take(take: Path, raw: dict, i: int) -> tuple[list[str], list[str], dict]:
+def other_storyboard(take: Path, rec: dict, ep_path: Path, seg_id: str) -> str:
+    """Why this clip is a take of ANOTHER storyboard ('' when nothing says so). Every episode counts its segments from
+    s01, so the segment id in a take's record does not say whose take it is; the folders do: comfy_submit.py files a
+    take under takes/<name of the prompts folder>/, and a storyboard's prompts are built into prompts/<its own name>/."""
+    named = Path(str(rec["media_json"])).parent.name if rec.get("media_json") else ""
+    parents = take.resolve().parents
+    filed = parents[2].name if len(parents) > 3 and parents[3].name == "takes" else ""
+    name = named or filed
+    if not name or name == ep_path.stem:
+        return ""
+    sibling = ep_path.parent / f"{name}.json"
+    own = Path("prompts") / ep_path.stem / f"{seg_id}.media.json"
+    if not sibling.is_file() and not own.is_file():
+        return ""                                    # folders named another way: nothing to tell the two apart by
+    return ("it is a take of another storyboard: "
+            + (f"its record names {rec['media_json']}" if named else f"it lies under takes/{filed}/")
+            + (f", and {sibling.as_posix()} is a storyboard of its own" if sibling.is_file()
+               else f", and the prompt of this storyboard's {seg_id} is {own.as_posix()}")
+            + f" - this one is {ep_path.as_posix()}, whose takes lie under takes/{ep_path.stem}/ (every episode counts its "
+              f"segments from s01 again: the segment id alone does not say whose take a clip is)")
+
+
+def check_take(take: Path, raw: dict, i: int, ep_path: Path | None = None) -> tuple[list[str], list[str], dict]:
     """(wrong, stale, record): reasons this clip is not a take of the segment at all, reasons it was made from
     something the segment no longer has, and the run.json beside it ({} when there is none)."""
     seg = raw["segments"][i]
@@ -94,6 +116,9 @@ def check_take(take: Path, raw: dict, i: int) -> tuple[list[str], list[str], dic
     made_for = rec.get("segment")
     if made_for and made_for != seg["id"]:
         wrong.append(f"it was made for segment {made_for} (run.json beside it), not for {seg['id']}")
+    theirs = other_storyboard(take, rec, ep_path, seg["id"]) if ep_path is not None else ""
+    if theirs:
+        wrong.append(theirs)
     want = frames_for_seconds(seg["duration"])
     if rec.get("frames"):
         if int(rec["frames"]) != want:
@@ -180,7 +205,7 @@ def main():
                          "words (H3 said a word differently and the storyboard was changed to match; a line reworded on "
                          "purpose). Recorded with the accepted take: subtitles, the mix and the overview then stop asking. "
                          "On its own - without --write / --as-planned - it is added to the take that is already accepted")
-    ap.add_argument("--force", action="store_true", help="record a clip that was made for another segment or has another length")
+    ap.add_argument("--force", action="store_true", help="record a clip that was made for another segment or another storyboard, or has another length")
     a = ap.parse_args()
 
     take, ep_path = Path(a.take), Path(a.episode)
@@ -218,7 +243,7 @@ def main():
               + (" / ".join(acc["lines"]) or "(no line)"))
         return
 
-    wrong, stale, rec = check_take(take, raw, i)
+    wrong, stale, rec = check_take(take, raw, i, ep_path)
     if a.as_planned:
         if a.write or a.deviation:
             sys.exit("--as-planned means there is nothing to add: leave out --write and --deviation, or describe the end state with --write")

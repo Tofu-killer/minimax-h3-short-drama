@@ -28,6 +28,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import titles as title_lib  # noqa: E402
+from guard import run as _guarded  # noqa: E402   a wrong path ends in one line, not in a traceback
 
 SHAPES = {"16x9": (1920, 1080), "9x16": (1080, 1920), "3x4": (1080, 1440), "4x3": (1440, 1080), "1x1": (1080, 1080)}
 TYPE_SCALE = 1.45
@@ -115,6 +116,7 @@ def main():
         size = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
                     str(still)], "measuring the picture").stdout.strip()
         sw, sh = (int(x) for x in size.split("x")[:2])
+        broken: list[str] = []
         out = Path(a.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         font = a.font or title_lib.default_font()
@@ -133,6 +135,11 @@ def main():
                         "start": 0.0, "end": 10.0, "at": "start"}
                 title_lib.write_ass(tmp / f"{shape}.ass", [item], w, h, font, fade=False, scale=TYPE_SCALE)
                 vf += f",subtitles={shape}.ass"
+                main, sub = title_lib.rows(item, w, h, TYPE_SCALE)
+                if main > 1 or sub > 1:              # a cover is read at the size of a thumbnail: say what was broken
+                    broken.append(f"{shape}: " + " and ".join(
+                        ([f"the title is drawn on {main} lines (broken {'between words' if ' ' in item['text'] else 'between characters'})"]
+                         if main > 1 else []) + ([f"the second line on {sub} lines"] if sub > 1 else [])))
             dest = Path(f"{out}_{shape}.{'png' if a.png else 'jpg'}")
             run(["ffmpeg", "-v", "error", "-y", "-i", "still.png", "-vf", vf, "-frames:v", "1", *([] if a.png else ["-q:v", "2"]),
                  str(dest.resolve())], f"writing {dest}", cwd=tmp)
@@ -143,6 +150,8 @@ def main():
             if grow > 1.15:
                 said += f", enlarged {grow:.2f}x (a still made in this shape is sharper)"
             print(said)
+    for line in broken:
+        print(f"note  {line} - look at the picture: a cover is read small, and a shorter text (or the title alone) reads better")
     if a.clip and "final" in {p.lower() for p in src.parts[:-1]}:
         print("note: the frame comes from a file under final/ - a finished film carries its subtitles and titles in the picture, and "
               "they are part of this cover now. A take's own clip is clean.")
@@ -151,4 +160,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    _guarded(main)

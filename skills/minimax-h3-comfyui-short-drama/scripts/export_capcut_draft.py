@@ -205,7 +205,26 @@ def main():
     shutil.rmtree(drafts / building, ignore_errors=True)
     script = lib.DraftFolder(str(drafts)).create_draft(building, W, H, fps=int(round(fps)), allow_replace=False)
     notes: list[str] = []
-    said: dict[str, list] = {"filled": [], "focused": [], "barred": [], "unknown_shape": [], "recorded": [], "muted": [], "unmuted": [], "titles": []}
+    said: dict[str, list] = {"filled": [], "focused": [], "barred": [], "unknown_shape": [], "recorded": [], "muted": [], "unmuted": [],
+                             "titles": [], "title_tracks": [], "titles_left": [], "cut_away": []}
+    total_us_plan = int(round(total_frames / fps * SEC))
+
+    # Texts that show at the same time (a title over the opening and a caption on the first segment) cannot share a
+    # track: each goes on the first track where it is free, so none is shortened or left out to make room.
+    title_rows: list[tuple[int, int, dict, int]] = []
+    ends: list[int] = []
+    for t in sorted(title_items, key=lambda t: (t["start"], t["end"])):
+        st, en = int(round(t["start"] * SEC)), min(int(round(t["end"] * SEC)), total_us_plan)
+        if en - st < 100_000:                         # under a tenth of a second: the editor shows nothing of it
+            said["titles_left"].append(t)
+            continue
+        lane = next((i for i, e in enumerate(ends) if e <= st), len(ends))
+        if lane == len(ends):
+            ends.append(en)
+        else:
+            ends[lane] = en
+        title_rows.append((st, en, t, lane))
+    title_tracks = ["titles" if i == 0 else f"titles_{i + 1}" for i in range(len(ends))]
 
     def add_track(kind: str, track: str, mute: bool = False) -> None:
         ttype = getattr(lib.TrackType, kind)
@@ -277,8 +296,8 @@ def main():
             add_track("audio", "master_mix", mute=True)
         if not a.no_subtitles:
             add_track("text", "subtitle")
-        if title_items:
-            add_track("text", "titles")
+        for track in title_tracks:
+            add_track("text", track)
 
         stem_i = 0
         for i, p in enumerate(plan):
@@ -390,6 +409,9 @@ def main():
             rows = []
             for p in plan:
                 for ln in p["seg"].get("lines") or []:
+                    if edl_lib.cut_away(edl, ln):                      # a free cut: not spoken in the part that is shown
+                        said["cut_away"].append((p["id"], ln))
+                        continue
                     if ln.get("start") is None or ln.get("end") is None:
                         untimed += 1
                         continue
@@ -406,23 +428,17 @@ def main():
                 script.add_segment(lib.TextSegment(text, lib.trange(st, en - st), style=style, clip_settings=place,
                                                    border=border), "subtitle")
                 cues += 1
-        if title_items:
+        if title_rows:
             # the mix draws these into the film; here they are editable text, sized against the subtitle (7.0 = its type)
             lay = title_lib.layout(W, H)
-            rows = sorted(([int(round(t["start"] * SEC)), int(round(t["end"] * SEC)), t] for t in title_items), key=lambda r: r[0])
-            for x, y in zip(rows, rows[1:]):                           # segments on one track may not overlap
-                x[1] = min(x[1], y[0])
-            for st, en, t in rows:
-                en = min(en, total_us)
-                if en - st < 100_000:
-                    continue
+            for st, en, t, lane in title_rows:
                 type_px = lay[t["kind"]]
                 edge = {"top": 1.0 - (lay["top"] + 0.6 * type_px) / (H / 2.0), "center": 0.0,
                         "bottom": -1.0 + (lay["bottom"] + 0.6 * type_px) / (H / 2.0)}[t["pos"]]
                 tstyle = lib.TextStyle(size=round(7.0 * type_px / (58 * lay["k"]), 1), color=(1.0, 1.0, 1.0), align=1)
                 script.add_segment(lib.TextSegment(t["text"] + (f"\n{t['sub']}" if t.get("sub") else ""), lib.trange(st, en - st),
                                                    style=tstyle, clip_settings=lib.ClipSettings(transform_y=round(edge, 2)),
-                                                   border=lib.TextBorder(color=(0.06, 0.06, 0.06), width=30.0)), "titles")
+                                                   border=lib.TextBorder(color=(0.06, 0.06, 0.06), width=30.0)), title_tracks[lane])
                 said["titles"].append(t)
         return cues, untimed, where
 
@@ -473,9 +489,15 @@ def main():
             print(f"  {len(small)} clip(s) are a few pixels off the canvas shape ({', '.join(sorted({f'{cw}x{ch}' for _i, cw, ch, _s in small}))}): "
                   f"enlarged by {(max(x[3] for x in small) - 1) * 100:.1f} % to fill it, as the mix crops them")
     if said["titles"]:
-        print(f"  titles: {len(said['titles'])} text(s) on a track of their own (`titles`), editable there - type size and place "
-              f"follow what mix_episode.py draws, by the library's description; not opened in the editor here: compare the first "
-              f"one with the film")
+        many = len(title_tracks) > 1
+        print(f"  titles: {len(said['titles'])} text(s) on "
+              + (f"{len(title_tracks)} tracks of their own ({', '.join('`' + x + '`' for x in title_tracks)}: texts that show at the same "
+                 f"time stand on different tracks, each for its whole time)" if many else "a track of their own (`titles`)")
+              + ", editable there - type size and place follow what mix_episode.py draws, by the library's description; not opened "
+                "in the editor here: compare the first one with the film")
+    for t in said["titles_left"]:
+        print(f"  NOTE the {t['kind']} \"{t['text'][:16]}\" ({t['start']:.2f}-{t['end']:.2f} s) is shorter than a tenth of a second "
+              f"inside the film and was left out of the draft - the film mixed by mix_episode.py shows it for those frames")
     if said["barred"]:
         print(f"  {len(said['barred'])} clip(s) are another shape than the {W}x{H} canvas and are left whole, with bars (contain - "
               f"as the film was mixed, or as --fit asked)")
@@ -507,6 +529,10 @@ def main():
                  "film, whose .ass sets the size by the short side" if H > W else ""))
     if untimed:
         print(f"  {untimed} line(s) have no times and were left out of the subtitle track - run retime_subtitles.py first")
+    if said["cut_away"]:
+        print(f"  {len(said['cut_away'])} line(s) are not spoken in the part of the clip this cut shows ("
+              + "; ".join(f"{sid} \"{ln.get('text', '')[:10]}\"" for sid, ln in said["cut_away"][:4])
+              + (" ..." if len(said["cut_away"]) > 4 else "") + "): no subtitle for them, as in the film - nothing to run")
     if music:
         print(f"  music placed {STATIC_DUCK_DB:g} dB under its mix level (no ducking in 剪映) - ride it by hand")
     if a.mix:

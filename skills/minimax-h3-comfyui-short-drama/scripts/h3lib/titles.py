@@ -53,13 +53,19 @@ def listed(edl: dict) -> list[dict]:
     return [t for t in raw if isinstance(t, dict)] if isinstance(raw, list) else []
 
 
+def style(edl: dict) -> dict:
+    """`title_style` of the edit list ({"font": ...}); {} when it is missing or was written by hand as something else."""
+    s = edl.get("title_style")
+    return s if isinstance(s, dict) else {}
+
+
 def signature(edl: dict) -> str:
     """Changes whenever a title, its place, its time or the font changes. '' when the edit list has no titles - a mix
     report written before titles existed, and one of a film without any, say the same."""
     items = listed(edl)
     if not items:
         return ""
-    key = {"titles": items, "style": edl.get("title_style") or {}}
+    key = {"titles": items, "style": style(edl)}
     return hashlib.sha1(json.dumps(key, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:12]
 
 
@@ -95,18 +101,21 @@ def resolve(edl: dict, plan: list[dict], fps: float, total_frames: int) -> tuple
                             f"\"start\", \"end\" or one of: {', '.join(first)}) - it is left out")
             continue
         s, e = base + a, base + b
-        if at in first and is_card(first[at]["seg"]):          # the text of a card never leaves its card
+        # the text of a card never leaves its card, and a line set on one entry (a caption) ends with that entry: over
+        # the next shot - or over the next card's own text - it would be a caption on the wrong picture
+        inside = "the film"
+        lo, hi = 0.0, total
+        if at in first:
             lo, hi = first[at]["start_s"], first[at]["start_s"] + first[at]["dur_s"]
-        else:
-            lo, hi = 0.0, total
+            inside = "its card" if is_card(first[at]["seg"]) else f"its entry {at} ({first[at]['dur_s']:.2f} s long)"
         s2, e2 = max(lo, s), min(hi, e)
         if e2 - s2 < 2.0 / fps:
             problems.append(f"{tag} would show from {s:.2f} to {e:.2f} s of a {total:.2f} s film - nothing of that is inside "
-                            f"{'its card' if (lo, hi) != (0.0, total) else 'the film'}: it is left out")
+                            f"{inside}: it is left out")
             continue
         if (s2, e2) != (s, e):
             problems.append(f"{tag} was set from {s:.2f} to {e:.2f} s and is shown from {s2:.2f} to {e2:.2f} s (the part inside "
-                            f"{'its card' if (lo, hi) != (0.0, total) else 'the film'})")
+                            f"{inside})")
         pos = t.get("pos") if t.get("pos") in POSITIONS else DEFAULT_POS[kind]
         out.append({"kind": kind, "text": text, "sub": " ".join(str(t.get("sub") or "").split()), "pos": pos,
                     "start": s2, "end": e2, "at": at})
@@ -125,8 +134,15 @@ def card_notes(edl: dict, edl_path=None) -> list[str]:
             continue
         card, cid = s["card"], str(s.get("id"))
         after = str(card.get("after") or "")
+        # the card as it was made: a bare command would put its length, its darkness and the place of its text back to
+        # the defaults (2 s, 0.45, the middle)
+        words = next((x for x in listed(edl) if str(x.get("at")) == cid), {})
         again = (f"--end-card \"{card.get('text')}\"" if cid == "card_end" else f"--card-after {after} \"{card.get('text')}\"") \
-            + (" --background freeze" if card.get("background") == "freeze" else "")
+            + (f" --seconds {float(card['seconds']):g}" if isinstance(card.get("seconds"), (int, float)) and card["seconds"] != 2.0 else "") \
+            + (" --background freeze" if card.get("background") == "freeze" else "") \
+            + (f" --dim {float(card['dim']):g}" if card.get("background") == "freeze" and isinstance(card.get("dim"), (int, float))
+               and card["dim"] != 0.45 else "") \
+            + (f" --pos {words['pos']}" if words.get("pos") in POSITIONS else "")
         where = f"add_titles.py {edl_path or '<edit list>'} {again}"
         before = next((e for e in reversed(segments[:i]) if not is_card(e)), None)
         if before is None or str(before.get("id")) != after:
@@ -150,7 +166,9 @@ def card_notes(edl: dict, edl_path=None) -> list[str]:
 
 
 def overlapping(items: list[dict], start_s: float, dur_s: float) -> list[dict]:
-    return [t for t in items if t["start"] < start_s + dur_s and t["end"] > start_s]
+    """The texts that show inside this stretch of the film. A text that starts exactly where the stretch ends (or ends
+    where it starts) is not one of them - sums of frame times in seconds are off by a few 1e-16."""
+    return [t for t in items if t["start"] < start_s + dur_s - 1e-6 and t["end"] > start_s + 1e-6]
 
 
 def layout(w: int, h: int, scale: float = 1.0) -> dict:
@@ -178,13 +196,102 @@ def _clean(text: str) -> str:
     return text.replace("\\", "/").replace("{", "(").replace("}", ")")
 
 
-def wrap(text: str, cap: int) -> str:
-    """A title longer than one line of the frame is broken into lines of equal length."""
-    if cap <= 0 or len(text) <= cap:
-        return text
-    rows = -(-len(text) // cap)
-    size = -(-len(text) // rows)
-    return r"\N".join(text[i:i + size] for i in range(0, len(text), size))
+# How wide a line is drawn, for breaking it. A Chinese character is counted as wide as the type size - true for a font
+# whose line is one em high (SimHei), generous for the others (measured with WenQuanYi Zen Hei at size 120: 95 px). A
+# Latin letter, a digit or a space is counted as 0.56 of the size: what the widest letters (M, W) took in that
+# measurement; ordinary mixed-case text took 0.36, capitals 0.43, and a font with half-width Latin letters gives 0.5.
+# Both figures err towards an early break: a line may be broken that would just have fitted, none runs off the frame.
+LATIN = 0.56
+
+
+def _wide(ch: str) -> bool:
+    import unicodedata
+    return unicodedata.east_asian_width(ch) in ("W", "F")
+
+
+def text_px(text: str, size: float, spacing: float = 0.0) -> float:
+    """About how wide a line of this text is drawn, in pixels of the frame the type size is given for."""
+    return sum((size if _wide(ch) else size * LATIN) + spacing for ch in text)
+
+
+def _fill(pieces: list[str], limit: float, size: float, spacing: float) -> list[str]:
+    lines, cur = [], ""
+    for a in pieces:
+        if a == " ":
+            cur += " " if cur else ""
+            continue
+        if cur.strip() and text_px((cur + a).rstrip(), size, spacing) > limit:
+            lines.append(cur.rstrip())
+            cur = a
+        else:
+            cur += a
+    if cur.strip():
+        lines.append(cur.rstrip())
+    return lines
+
+
+def wrap_lines(text: str, room: float, size: float, spacing: float = 0.0) -> list[str]:
+    """A text wider than one line of the frame, as lines of about equal width. It is broken between words where it has
+    spaces (a title in Latin letters is never cut inside a word that fits on a line), between characters where it has
+    none (Chinese)."""
+    total = text_px(text, size, spacing)
+    if room <= 0 or total <= room:
+        return [text]
+    atoms, word = [], ""                     # a run of Latin letters is one piece, a Chinese character stands alone
+    for ch in text:
+        if ch == " " or _wide(ch):
+            if word:
+                atoms.append(word)
+                word = ""
+            atoms.append(ch)
+        else:
+            word += ch
+    if word:
+        atoms.append(word)
+    pieces = []
+    for a in atoms:                          # a single word longer than a line: cut where the line ends
+        if a != " " and text_px(a, size, spacing) > room:
+            cut = ""
+            for ch in a:
+                if cut and text_px(cut + ch, size, spacing) > room:
+                    pieces.append(cut)
+                    cut = ""
+                cut += ch
+            pieces.append(cut)
+        else:
+            pieces.append(a)
+    rows = max(2, -(-int(total) // max(1, int(room))))
+    while True:
+        limit = total / rows
+        while limit <= room:                 # the narrowest lines that still make `rows` of them
+            lines = _fill(pieces, limit, size, spacing)
+            if len(lines) <= rows:
+                return lines
+            limit += max(1.0, size * 0.2)
+        lines = _fill(pieces, room, size, spacing)
+        if len(lines) <= rows or rows >= 12:
+            return lines
+        rows += 1
+
+
+def wrap(text: str, room: float, size: float, spacing: float = 0.0) -> str:
+    return r"\N".join(wrap_lines(text, room, size, spacing))
+
+
+def rows(item: dict, w: int, h: int, scale: float = 1.0) -> tuple[int, int]:
+    """How many lines the text of a title, and its second line (`sub`), take in a frame of w x h - (1, 1) when both
+    fit. For the notes of add_titles.py and make_cover.py."""
+    lay = layout(w, h, scale)
+    room = w - lay["left"] - lay["right"]
+    kind = item.get("kind") if item.get("kind") in KINDS else "caption"
+    main = len(wrap_lines(_clean(str(item.get("text") or "")), room, lay[kind], _spacing(lay)[kind]))
+    sub = len(wrap_lines(_clean(str(item.get("sub") or "")), room, lay["sub"], round(8 * lay["k"]))) if item.get("sub") else 0
+    return main, sub
+
+
+def _spacing(lay: dict) -> dict:
+    k = lay["k"]
+    return {"title": round(14 * k), "caption": round(10 * k), "card": round(16 * k)}
 
 
 def write_ass(path: Path, items: list[dict], w: int, h: int, font: str | None = None, shift: float = 0.0,
@@ -199,7 +306,7 @@ def write_ass(path: Path, items: list[dict], w: int, h: int, font: str | None = 
     room = w - lay["left"] - lay["right"]
     align = {"top": 8, "center": 5, "bottom": 2}
     margin = {"top": lay["top"], "center": 0, "bottom": lay["bottom"]}
-    spacing = {"title": round(14 * k), "caption": round(10 * k), "card": round(16 * k)}
+    spacing = _spacing(lay)
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {w}
@@ -219,10 +326,9 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
     for t in items:
         s, e = t["start"] - shift, t["end"] - shift
         ms = int(round(min(0.4, max(0.0, e - s) / 3) * 1000)) if fade else 0
-        cap = max(2, int(room / (lay[t["kind"]] + spacing[t["kind"]])))
-        text = wrap(_clean(t["text"]), cap)
-        if t.get("sub"):
-            text += rf"\N{{\fs{lay['sub']}\fsp{round(8 * k)}}}" + _clean(t["sub"])
+        text = wrap(_clean(t["text"]), room, lay[t["kind"]], spacing[t["kind"]])
+        if t.get("sub"):                    # the second line wraps too: it ran off both edges when it was long
+            text += rf"\N{{\fs{lay['sub']}\fsp{round(8 * k)}}}" + wrap(_clean(t["sub"]), room, lay["sub"], round(8 * k))
         rows.append(f"Dialogue: 1,{ass_time(s)},{ass_time(e)},{t['kind']}_{t['pos']},,0,0,0,,"
                     f"{{\\fad({ms},{ms})\\blur{max(1, round(k))}}}{text}")
     path.write_text(head + "\n".join(styles) + "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, "

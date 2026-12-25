@@ -31,6 +31,9 @@ def run(main) -> None:
     except json.JSONDecodeError as e:
         _stop(f"a file given on the command line is not valid JSON: {e.msg} at line {e.lineno}, column {e.colno}")
     except ValueError as e:
+        if type(e).__name__ == "CutError":                   # h3lib/edl.py: an entry of the edit list shows no frame
+            _stop(f"the edit list cannot be used as it is - {e}. An entry shows the frames in_frame ... out_frame - 1 of its "
+                  f"clip: set the two numbers of that entry so that out_frame is the larger")
         if type(e).__name__ != "StoryboardError":            # h3lib/storyboard.py: the file is not a usable storyboard
             raise
         _stop(f"the storyboard cannot be used as it is - {e}. Run validate_episode.py on the file: it lists everything that "
@@ -38,6 +41,15 @@ def run(main) -> None:
     except KeyError as e:
         _stop(f"a field is missing: {e}. Most often the file given is the wrong kind - an episode JSON, an edit list from "
               "make_edl.py and a ComfyUI workflow are three different files. For the full traceback set H3_DEBUG=1 and run again")
+
+
+def quoted(path) -> str:
+    """A path or a name as it has to stand in a command a tool prints for the user to run: in double quotes when it
+    holds a space (cmd, PowerShell and sh agree on that), with forward slashes."""
+    import re
+    from pathlib import Path
+    text = Path(path).as_posix() if not isinstance(path, str) else path
+    return f'"{text}"' if re.search(r"\s", text) else text
 
 
 def _stop(message: str) -> None:

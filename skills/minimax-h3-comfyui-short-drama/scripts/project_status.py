@@ -679,11 +679,15 @@ def main():
     entries = {s["id"]: s for s in edl.get("segments", []) if not title_lib.is_card(s)}   # a card is no segment of the storyboard
     # a second edit list of the episode (edit/ep01_9x16.edl.json, named ep01_9x16 by make_edl.py) is another film: its
     # subtitles and its mix have their own files, or the commands printed here would write over those of the first
-    cut = name
-    own = str(edl.get("name") or "")
-    if own != name and own.startswith(name) and re.fullmatch(r"[\w.-]+", own):
-        cut = own
+    # The name is the FILE's (as make_edl.py prints its commands): a recap edit/ep02_recap.edl.json or "ep01 trailer" is
+    # not named after the storyboard given here, and took the episode's own film and subtitle names before
+    cut = edl_lib.list_name(edl_path)
     final = Path(a.final) if a.final else Path("final") / f"{cut}.mp4"
+
+    def retime(burned=None) -> str:
+        """The command that times the lines again: the prefix and the option of the files it wrote last, or of `burned`."""
+        prefix, option = edl_lib.retime_options(edl, burned, edl_path)
+        return f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path(prefix))}{option}"
 
     total = sum(s.duration for s in ep.segments)
     print(f"{ep.title} - {len(ep.segments)} segment(s), {total} s  ({ep_path})")
@@ -917,12 +921,12 @@ def main():
         elif not sub:
             post["subtitles"] = "not timed"
             print("     subtitles  not timed yet")
-            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / cut)}"
+            todo = todo or retime()
         elif edl_lib.subtitles_stale(edl, edl_path):
             post["subtitles"] = "stale"
             print("     subtitles  !! timed on another cut (a clip or an in / out frame changed since): the times in the edit list "
                   "and the .srt / .ass belong to the old one")
-            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / cut)}"
+            todo = todo or retime()
         elif any(ln.get("start") is None or ln.get("end") is None for ln in lines):
             # an entry rebuilt since (make_edl.py --pick / --overwrite): same clip and frames, its lines without their times
             bare = sorted({s["id"] for s in edl.get("segments", []) for ln in s.get("lines") or []
@@ -931,7 +935,7 @@ def main():
             post["subtitles"] = "stale"
             print(f"     subtitles  !! {len(bare)} segment(s) have lines without a time ({', '.join(bare[:6])}) - their entries were "
                   f"rebuilt after the subtitles were timed")
-            todo = todo or f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / cut)}"
+            todo = todo or retime()
         else:
             review = [ln for ln in lines if ln.get("needs_review")]
             post["subtitles"] = "timed"
@@ -941,8 +945,14 @@ def main():
             post["mix"] = "not made"
             print(f"     mix        not made yet ({final})")
             if not absent and post["subtitles"] in ("timed", "no lines"):
+                # with the list's own subtitle file when it is there and of this cut; else with the .ass the last retime
+                # run wrote (the lines may have been timed under another prefix than the list's name)
+                own = Path("subs") / (cut + ".ass")
+                timed = next((str(f) for f in (sub or {}).get("files") or []
+                              if str(f).lower().endswith(".ass") and not str(f).lower().endswith(".en.ass")), None)
+                fits = own.is_file() and not edl_lib.subtitle_file_stale(edl, edl_path, own)
                 todo = todo or f"{py('mix_episode.py')} {cli(edl_path)} --out {cli(final)}" \
-                               + (f" --ass {cli(Path('subs') / (cut + '.ass'))}" if post["subtitles"] == "timed" else "")
+                               + (f" --ass {cli(own if fits or not timed else Path(timed))}" if post["subtitles"] == "timed" else "")
         else:
             stale = edl_lib.mix_is_stale(edl, report_path=report if report.exists() else None, edl_path=edl_path)
             post["mix"] = "stale" if stale else "made"
@@ -961,6 +971,8 @@ def main():
                 if not report.exists() and post["subtitles"] == "timed":
                     burned = str(Path("subs") / (cut + ".ass"))
                 evened = made_as.get("match_scenes") if isinstance(made_as.get("match_scenes"), dict) else None
+                if burned and edl_lib.subtitle_file_stale(edl, edl_path, edl_lib.resolve(edl_path, burned)):
+                    todo = todo or retime(burned)        # the file it burns is of the old cut: that file first, then the mix
                 todo = todo or f"{py('mix_episode.py')} {cli(edl_path)} --out {cli(final)}" + (f" --ass {cli(Path(burned))}" if burned else "") \
                     + (f" --match-scenes --match-strength {evened.get('strength', 0.7):g}" if evened and evened.get("fixes") else "")
                 if evened and evened.get("fixes"):       # ... and evened out between takes, if it was

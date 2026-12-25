@@ -230,6 +230,11 @@ def voice_span(path: Path, tmp: Path) -> tuple[float, float] | None:
     return round(on * hop, 3), round(off * hop, 3)
 
 
+def free_cut_skips(edl: dict, ln: dict) -> bool:
+    """A line of a cut made by hand that is not spoken in the part of the clip its entry shows (see edl.cut_away)."""
+    return edl_lib.cut_away(edl, ln)
+
+
 def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, warnings: list) -> dict:
     """Lines spoken again by the user (`lines[].audio`): where each recording goes, how loud, and how long the clip's
     own sound gives way. Prints one line for each and adds to `warnings`. -> {segment id: [(line, placement)]}"""
@@ -237,7 +242,7 @@ def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, w
     for p in plan:
         s = p["seg"]
         for ln in s.get("lines") or []:
-            if not ln.get("audio"):
+            if not ln.get("audio") or ln.get("start") is None or ln.get("end") is None:   # no time: a line a free cut leaves out
                 continue
             rec = resolve(ln["audio"])
             length = stream_duration(rec, "a")
@@ -321,6 +326,9 @@ def main():
                     help="bring neighbouring segments of one scene closer in brightness and tint (see stage 1 above)")
     ap.add_argument("--match-strength", type=float, default=look.STRENGTH,
                     help="with --match-scenes: how far each clip moves towards the middle of its group, 0..1 (default %(default)s)")
+    ap.add_argument("--replace-film", action="store_true",
+                    help="write over --out although the film there was mixed from ANOTHER edit list (without this the mix "
+                         "stops: a recap or a trailer mixed over the episode's film is gone for good)")
     ap.add_argument("--no-titles", action="store_true",
                     help="leave out the titles of the edit list (a version without words on the picture; cards stay as "
                          "plain pictures)")
@@ -384,12 +392,27 @@ def main():
             problems.append(f"{a.ass} was laid out for a {res['PlayResX']}x{res['PlayResY']} frame, this edit list makes a {W}x{H} "
                             f"film: burned in, the text would be stretched and out of place. Run retime_subtitles.py on this "
                             f"edit list (it writes the .ass for the edit list's own size)")
+    try:                                                     # the film this run would write over: whose is it?
+        there = json.loads(Path(a.out).with_suffix(".mix.report.json").read_text(encoding="utf-8")) if Path(a.out).exists() else {}
+    except (OSError, ValueError):
+        there = {}
+    other = str(there.get("edl") or "") if isinstance(there, dict) else ""
+    if other and Path(other).is_file() and Path(other).resolve() != Path(edl_path).resolve() and not a.replace_film:
+        problems.append(f"{a.out} is the film of another edit list ({other}, says {Path(a.out).with_suffix('.mix.report.json').name}): "
+                        f"mixing {edl_path} over it would replace that film. Give this edit list its own file "
+                        f"(--out {Path(a.out).with_name(edl_lib.list_name(edl_path) + Path(a.out).suffix)}), or add --replace-film "
+                        f"to write over it on purpose")
+    unspoken_here = []                                       # free cut: recorded lines that this part of the clip does not hold
     for p in plan:                                           # a recording that takes the place of one line
         for ln in p["seg"].get("lines") or []:
             if not ln.get("audio"):
                 continue
             if not resolve(ln["audio"]).exists():
                 problems.append(f"{p['id']}: missing recording for the line '{str(ln.get('text'))[:12]}': {ln['audio']}")
+            elif free_cut_skips(edl, ln):
+                unspoken_here.append(f"{p['id']}: the line '{str(ln.get('text'))[:12]}' is not spoken in the part of the clip this entry "
+                                     f"shows (a free cut; retime_subtitles.py left it out), so its recording ({ln['audio']}) is not "
+                                     f"laid here")
             elif ln.get("start") is None or ln.get("end") is None:
                 problems.append(f"{p['id']}: the line '{str(ln.get('text'))[:12]}' has a recording ({ln['audio']}) but no time - "
                                 f"run retime_subtitles.py first: the recording is laid where the line is spoken in the clip")
@@ -401,6 +424,17 @@ def main():
     if problems:
         print("cannot mix:\n  " + "\n  ".join(problems), file=sys.stderr)
         sys.exit(2)
+    for w in unspoken_here:
+        print(f"note  {w}")
+    # the subtitle file itself says which cut it was timed for. The edit list's record is about the files of the last
+    # retime run; a second set (another prefix: the two-language version) goes stale without it
+    timed_elsewhere = []
+    if a.ass and not edl_lib.subtitles_stale(edl, edl_path) and edl_lib.subtitle_file_stale(edl, edl_path, a.ass):
+        prefix, option = edl_lib.retime_options(edl, a.ass)
+        timed_elsewhere.append(f"{a.ass} was timed for another cut of this edit list - it was not written again after the cut "
+                               f"changed (retime_subtitles.py writes the files of one --out prefix; a second set stays as it "
+                               f"was): burned in, its lines show at the old times. Write it again - retime_subtitles.py "
+                               f"{edl_path} --out {prefix}{option} - and mix once more")
     for p in plan:
         focus(p["seg"], "focus_x"), focus(p["seg"], "focus_y")
     # a sound file under "audio" stands for the segment's WHOLE sound, from the clip's first frame. One that ends long
@@ -493,6 +527,7 @@ def main():
                        + "; this run has no --ass, so the new film has none. To keep them, add: --ass "
                        + str(before.get("subtitles_file") or "<the .ass file>"))
     matched = None
+    card_fixes: dict[str, str] = {}                          # freeze card -> the entry whose fix it gets
     if a.match_scenes:
         if not 0 < a.match_strength <= 1:
             sys.exit("--match-strength takes a value above 0 and up to 1")
@@ -502,6 +537,13 @@ def main():
             for sid, f in matched["fixes"].items():
                 print(f"  {sid:>6}  {look.fix_said(f)}  (luma x{f['gain']:.3f} {f['lift'] * 219:+.1f}, chroma "
                       f"{f['du'] * 224:+.1f} / {f['dv'] * 224:+.1f} in 8-bit steps; group {', '.join(f['group'])})")
+            # a freeze card is a frame of the entry before it: it moves with that entry, or the picture steps where the
+            # card begins (measured: 2.6 % of the range for a card that is not darkened)
+            for s in edl["segments"]:
+                held = str(s["card"].get("after") or "") if title_lib.is_card(s) and s["card"].get("background") == "freeze" else ""
+                if held in matched["fixes"]:
+                    card_fixes[str(s["id"])] = held
+                    print(f"  {s['id']:>6}  holds the last frame of {held} and moves with it")
         elif matched["apart"]:                               # a difference, and too large to be a drift between two takes
             print(f"--match-scenes: nothing changed - {len(matched['apart'])} clip(s) differ from their scene by more than this "
                   f"option corrects (the lines below say which, and what to do)")
@@ -522,7 +564,7 @@ def main():
             print("WARN  the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py before mixing with --ass")
         if music_short:
             print(f"WARN  {music_short}")
-        for w in not_chosen + unsaid + copied + dropped + misshapen + short_sound + title_notes:
+        for w in not_chosen + unsaid + copied + dropped + misshapen + short_sound + title_notes + timed_elsewhere:
             print(f"WARN  {w}")
         for w in respelled:
             print(f"note  {w}")
@@ -542,7 +584,7 @@ def main():
         warnings: list[str] = []
         if music_short:
             warnings.append(music_short)
-        warnings += not_chosen + unsaid + copied + dropped + misshapen + short_sound + title_notes
+        warnings += not_chosen + unsaid + copied + dropped + misshapen + short_sound + title_notes + timed_elsewhere
         for w in respelled:
             print(f"note  {w}")
         seen_now = {w.split(":", 1)[0] for w in not_chosen}
@@ -562,7 +604,7 @@ def main():
         titles_name = None
         if title_items:                          # one file for the whole film, in the film's time
             titles_name = "titles.ass"
-            title_lib.write_ass(tmp / titles_name, title_items, W, H, (edl.get("title_style") or {}).get("font"))
+            title_lib.write_ass(tmp / titles_name, title_items, W, H, title_lib.style(edl).get("font"))
         gop = str(max(1, int(round(fps / 2))))
         names = []
         for i, p in enumerate(plan):
@@ -575,8 +617,9 @@ def main():
                          f"crop={W}:{H}:(iw-{W})*{0.5 if fx is None else fx:g}:(ih-{H})*{0.5 if fy is None else fy:g}")
             vf = (f"trim=start_frame={s['in_frame']}:end_frame={s['out_frame']},setpts=PTS-STARTPTS,fps={fps:g},"
                   f"tpad=stop_mode=clone:stop_duration=1,{geo_s},setsar=1")
-            if matched and p["id"] in matched["fixes"]:      # before the subtitles: the text keeps its own white
-                vf += ",format=yuv420p," + look.lut(matched["fixes"][p["id"]])
+            fix_of = card_fixes.get(p["id"], p["id"])
+            if matched and fix_of in matched["fixes"]:       # before the subtitles: the text keeps its own white
+                vf += ",format=yuv420p," + look.lut(matched["fixes"][fix_of])
             burn = ([titles_name] if titles_name and title_lib.overlapping(title_items, p["start_s"], p["dur_s"]) else []) \
                 + ([subs_name] if subs_name else [])
             if burn:
@@ -904,12 +947,13 @@ def main():
                   "music_duck_db": duck_db, "music_duck_method": duck_how, "subtitles_burned": bool(a.ass),
                   "titles": len(title_items), "titles_signature": "" if a.no_titles else title_lib.signature(edl),
                   "titles_left_out": bool(a.no_titles and title_lib.listed(edl)),
-                  "match_scenes": ({"strength": a.match_strength, "fixes": matched["fixes"], "left_alone": matched["apart"]}
+                  "match_scenes": ({"strength": a.match_strength, "fixes": matched["fixes"], "left_alone": matched["apart"],
+                                    **({"cards": card_fixes} if card_fixes else {})}
                                    if matched else None),
                   "cut_signature": edl_lib.cut_signature(edl), "clips_signature": edl_lib.clips_signature(edl, edl_path),
                   "sound_signature": edl_lib.sound_signature(edl, edl_path), "music_used": bool(music),
                   "output_sha": edl_lib.clip_sha(out),
-                  "subtitles_file": str(a.ass) if a.ass else None, "subtitles_sha": edl_lib.clip_sha(a.ass) if a.ass else None,
+                  "subtitles_file": str(a.ass) if a.ass else None, "subtitles_sha": edl_lib.subtitle_sha(a.ass) if a.ass else None,
                   "checks": checks, "warnings": warnings}
         for e in seg_report:
             if e.get("gain_db") is not None:
