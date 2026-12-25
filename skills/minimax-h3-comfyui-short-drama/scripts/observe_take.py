@@ -110,10 +110,11 @@ def check_take(take: Path, raw: dict, i: int) -> tuple[list[str], list[str], dic
     if media_json is not None and not wrong:
         # the segment's prompt as it is at this moment: written into the storyboard with the acceptance, so that a prompt
         # built again LATER can be told from one the take was knowingly accepted beside (--stale-ok)
-        rec["_prompt_now"] = take_records.media_inputs_sha(media_json)
+        sent = take_records.Sent(media_json)
+        rec["_prompt_now"], rec["_prompt_now_words"] = sent.sha, sent.words
     if rec.get("inputs_sha") and media_json is not None and not wrong:
-        now = rec["_prompt_now"]
-        if now and now != rec["inputs_sha"]:
+        # by the words: a prompt file that was only saved again (line ends, a final newline) is the prompt it was made from
+        if sent.other(rec, take.parent):
             detail = take_records.what_changed(rec, media_json, take.parent)
             voice = any("voice sample" in d and "was added" in d for d in detail)
             stale.append(f"the prompt or the references in {media_json} have changed since it was made"
@@ -272,6 +273,8 @@ def main():
                 seg["accepted_take"][key] = rec[key]
         if rec.get("_prompt_now") and not wrong:
             seg["accepted_take"]["prompt_then"] = rec["_prompt_now"]
+            if rec.get("_prompt_now_words"):         # the same by its words: a file saved again later is still that prompt
+                seg["accepted_take"]["prompt_then_words"] = rec["_prompt_now_words"]
         state = handover(raw, i)
         if state:
             # the clip of the segment before, as it is now: the one this take is accepted beside. A sentence can stay the

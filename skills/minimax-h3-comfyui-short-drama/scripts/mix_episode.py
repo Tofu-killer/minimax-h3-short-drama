@@ -136,6 +136,16 @@ def measure(path: Path, pre: str = "") -> tuple[float, float] | None:
     return i, (tp if not (math.isinf(tp) or math.isnan(tp)) else -99.0)
 
 
+def recording_level(path: Path, length: float | None) -> tuple[float, float] | None:
+    """measure() for the recording of one line. A word shorter than the meter's 0.4 s block (one syllable, cut tight)
+    reads "-inf" there however loud it is, so a short file is looped before it is measured - repeating the same
+    material does not change its loudness. None: there really is no sound in it."""
+    got = measure(path)
+    if got is not None or not length or length >= 3.0:
+        return got
+    return measure(path, f"aresample={AR},aloop=loop=-1:size={max(1, int(length * AR))},atrim=end=6")
+
+
 def window_lufs(path: Path, t0: float, t1: float) -> float | None:
     """Integrated loudness of [t0, t1). Windows under 3 s are looped to 6 s first: the meter needs a few
     seconds of signal, and repeating the same material does not change its loudness."""
@@ -235,7 +245,7 @@ def line_recordings(plan: list, resolve, tmp: Path, loud: dict, amb_cfg: dict, w
             shift = float(ln.get("audio_shift") or 0.0)
             start, end = float(ln["start"]), float(ln["end"])
             spoken = max(end - start, off - on)                  # the recording may run longer than the line it replaces
-            level = measure(rec)
+            level = recording_level(rec, length)
             g = 0.0 if level is None else max(-20.0, min(20.0, loud["dialogue_lufs"] - level[0], -1.0 - level[1]))
             dubs.setdefault(p["id"], []).append((ln, {"path": rec, "at": start + shift - on, "gain": g, "length": length,
                                                       "mute": (start + min(0.0, shift), start + shift + spoken)}))
@@ -379,7 +389,8 @@ def main():
             elif ln.get("start") is None or ln.get("end") is None:
                 problems.append(f"{p['id']}: the line '{str(ln.get('text'))[:12]}' has a recording ({ln['audio']}) but no time - "
                                 f"run retime_subtitles.py first: the recording is laid where the line is spoken in the clip")
-            elif measure(resolve(ln["audio"])) is None:      # a dead microphone, the wrong file: the line would be silence
+            elif recording_level(resolve(ln["audio"]), stream_duration(resolve(ln["audio"]), "a")) is None:
+                # a dead microphone, the wrong file: the line would be silence
                 problems.append(f"{p['id']}: the recording for the line '{str(ln.get('text'))[:12]}' ({ln['audio']}) holds no sound "
                                 f"that can be measured (silence, or below -60 LUFS). The clip's own voice is muted under a recorded "
                                 f"line, so the line would be silent in the film - record it again, or take \"audio\" off the line")

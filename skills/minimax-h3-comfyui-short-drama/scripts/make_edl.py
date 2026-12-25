@@ -393,7 +393,8 @@ def main():
             # the entry was made from a clip named with --pick (a take in its own folder): --overwrite measures that clip
             # again, it does not fall back to whatever lies in the selects folder
             found = [earlier]
-            print(f"  note {sid}: rebuilt from {earlier} (the clip this entry was picked from), not from {selects}")
+            print(f"  note {sid}: rebuilt from {earlier} (the clip this entry was picked from)"
+                  + (f", not from {selects}" if a.selects else ""))
         if len(found) > 1:                                   # which of them is the film? not for this script to guess
             ambiguous.append(sid)
             kinds = {c: provenance(seg, c, ep_path)[0] for c in found}
@@ -441,8 +442,9 @@ def main():
         check(seg, clip, segments[-1])
         if not drift:
             words(seg, segments[-1])
-        elif any(ln.get("text") for ln in segments[-1]["lines"]):
-            # rebuilt while the storyboard's line is not what the take speaks: the entry now carries the storyboard's words
+        elif any(level == "STOP" for level, _why in take_records.subtitle_text_notes(segments[-1], seg, ep_path)):
+            # rebuilt while the storyboard's line is not what the take speaks: the entry now carries the storyboard's words.
+            # (Not when a line was only taken OUT of the storyboard: every subtitle that is left is spoken by the clip.)
             print(f"  WARN {sid}: this entry was built with the storyboard's line as it is now - its subtitle shows words the "
                   f"clip was not made to speak, and mix_episode.py ends with exit code 4 until the line above is settled")
         if not in_selects(clip) or len(candidates(selects, sid)) > 1:
@@ -452,14 +454,18 @@ def main():
     if second and name == ep_path.stem:
         # a copy of the episode's first edit list, still carrying that list's name
         name = own_name
-        print(f"note: this edit list is named {own_name} from now on (it carried the name of {ep_path.stem}'s first edit list, "
-              f"which it was copied from): its editor draft gets that name and does not land on the other one")
+        print(f"note: this edit list is named {own_name} from now on (it carried the name of {ep_path.stem}'s first edit list - "
+              f"a copy of it, or a list written before edit lists were named after their file): its editor draft gets that name "
+              f"and does not land on the other one")
         theirs = (prev.get("subtitles") or {}).get("files") or []
-        if theirs:                                           # the record names the OTHER film's subtitle files
+        other = edl_lib.owned_elsewhere({}, out_path, theirs) if theirs else ""
+        if other:                                            # the record names the OTHER film's subtitle files
             prev = {k: v for k, v in prev.items() if k != "subtitles"}
-            print(f"note: the subtitles record it carried names the other list's files ({', '.join(str(f) for f in theirs[:2])}) and "
+            print(f"note: the subtitles record it carried names the files of {other} ({', '.join(str(f) for f in theirs[:2])}) and "
                   f"was dropped - this list gets its own: retime_subtitles.py {out_path} --out "
                   f"{(Path(str(theirs[0])).parent / own_name).as_posix()}")
+        # a record that names files no other list names is this list's own (a second edit list written before lists
+        # were named after their file): it stays
     edl = {"name": name,
            "title": ep.get("title", ""), "fps": a.fps, "width": w, "height": h,
            "episode": str(ep_path),                          # mix_episode.py compares the clips with it again, at mix time

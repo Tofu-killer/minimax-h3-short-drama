@@ -69,6 +69,8 @@ def main():
     report = a.report
     if not report and a.mix and str(a.mix).lower().endswith(".mix.wav"):  # mix_episode.py writes <name>.mix.wav and <name>.mix.report.json
         report = str(a.mix)[:-len(".wav")] + ".report.json"
+    if a.report and not Path(a.report).is_file():            # named and not there: a mistyped path, not "no report"
+        raise FileNotFoundError(2, "No such file or directory", str(a.report))
     try:
         rep = json.loads(Path(report).read_text(encoding="utf-8")) if report and Path(report).is_file() else None
     except ValueError:
@@ -116,7 +118,7 @@ def main():
     if a.mix:
         mix_ref = otio.schema.ExternalReference(target_url=Path(a.mix).resolve().as_uri(), available_range=whole)
         tracks["A4"].append(otio.schema.Clip(name="master mix", media_reference=mix_ref, source_range=whole))
-    placed, cursor = [], 0
+    placed, rows, cut_short = [], [], []
     for r in sorted(recorded, key=lambda r_: r_["film_s"]):  # each recording where the mix puts the file's first sample
         length = r.get("length_s")
         if not length:
@@ -128,10 +130,17 @@ def main():
         length = float(length or (r["mute"][1] - r["mute"][0]))
         at = max(0, int(round(r["film_s"] * fps)))
         skip = int(round(max(0.0, -r["film_s"]) * fps))
-        if at < cursor:                                      # one track: a recording that runs into the next loses its tail
-            skip, at = skip + cursor - at, cursor
         n_rec = min(int(round(length * fps)) - skip, total_frames - at)
-        if n_rec <= 0:
+        if n_rec > 0:
+            rows.append([at, n_rec, skip, length, r])
+    rows.sort(key=lambda x: x[0])
+    for x, y in zip(rows, rows[1:]):                         # one track: a recording that runs into the next loses its tail -
+        if x[0] + x[1] > y[0]:                               # the next one starts on its line, from its first sample
+            cut_short.append(x[4])
+            x[1] = y[0] - x[0]
+    cursor = 0
+    for at, n_rec, skip, length, r in rows:
+        if n_rec <= 0:                                       # two recordings on the same frame: the later one is what is left
             continue
         if at > cursor:
             tracks["A5"].append(otio.schema.Gap(source_range=TR(RT(0, fps), RT(at - cursor, fps))))
@@ -182,6 +191,9 @@ def main():
               + ", or use the mastered mix track"
               + ("" if all(r["exact"] for r in placed) else ". Without the mix report (--report, or --mix beside it) each "
                  "recording is laid from the start of its line, not from where the mix found its first sound"))
+    for r in cut_short:
+        print(f"NOTE: the recording of {r['id']} ({r['file']}) runs into the next recorded line: on A5 it is cut where that one "
+              f"starts - move one of them to a track of its own in the editor to hear both, as the mix plays them")
     W_, H_ = int(edl.get("width", 1920)), int(edl.get("height", 1080))
     if edl_lib.shape_notes([p["seg"] for p in plan], W_, H_, "contain"):
         print(f"NOTE: this edit list is {W_}x{H_} and its clips are another shape: the film (mix_episode.py) crops them to fill the "

@@ -79,7 +79,7 @@ def main():
     shot_words = {}
     if media_path.exists():
         import json
-        meta = json.loads(media_path.read_text(encoding="utf-8"))
+        meta = json.loads(media_path.read_text(encoding="utf-8-sig"))
         shot_words = meta.get("shot_words") or {}
         kinds = [m.get("type") for m in meta.get("media", [])]
         if a.seconds is None: a.seconds = float(meta["duration"])

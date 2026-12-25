@@ -195,17 +195,25 @@ def borrowed_name(edl: dict, edl_path) -> str:
     if not name or name == stem or not stem.startswith(name):
         return ""
     return (f"{edl_path} still carries the name `{name}`: it looks like a copy of that edit list which make_edl.py has not been "
-            f"run on yet. Nothing in it differs from `{name}` so far - its size is {edl.get('width', '?')}x{edl.get('height', '?')}, and "
-            f"its subtitles, its mix and its editor draft would be taken for the other list's, or written over them. Run "
-            f"make_edl.py <storyboard> --out {edl_path} [--size WIDTHxHEIGHT] first: it gives the copy its own name")
+            f"run on yet (or it was written by an earlier version of these scripts, which named every edit list after the "
+            f"episode). Under that name its subtitles, its mix and its editor draft are taken for the other list's, or written "
+            f"over them; its size is {edl.get('width', '?')}x{edl.get('height', '?')}. Run make_edl.py <storyboard> --out {edl_path} "
+            f"[--size WIDTHxHEIGHT] first: it gives this list its own name and keeps what is its own")
+
+
+def _same_file_key(f) -> str:
+    """One spelling for a file named in a record or on a command line: subs/ep01.ass, ./subs/ep01.ass, an absolute path
+    to it and (on Windows) another letter case are the same file."""
+    import os
+    return os.path.normcase(os.path.abspath(str(f)))
 
 
 def owned_elsewhere(edl: dict, edl_path, files: list) -> str:
     """'' - or the other edit list (a *.edl.json beside this one) whose subtitles record names one of `files`, when this
     list's own record does not: writing them would replace the other film's subtitles."""
     import json as _json
-    mine = {str(Path(f)) for f in ((edl.get("subtitles") or {}).get("files") or [])}
-    want = {str(Path(f)) for f in files}
+    mine = {_same_file_key(f) for f in ((edl.get("subtitles") or {}).get("files") or [])}
+    want = {_same_file_key(f) for f in files}
     if want & mine:
         return ""
     here = Path(edl_path)
@@ -215,7 +223,7 @@ def owned_elsewhere(edl: dict, edl_path, files: list) -> str:
         return ""
     for other in others:
         try:
-            theirs = {str(Path(f)) for f in ((_json.loads(other.read_text(encoding="utf-8")).get("subtitles") or {}).get("files") or [])}
+            theirs = {_same_file_key(f) for f in ((_json.loads(other.read_text(encoding="utf-8")).get("subtitles") or {}).get("files") or [])}
         except (OSError, ValueError, AttributeError):
             continue
         if want & theirs:

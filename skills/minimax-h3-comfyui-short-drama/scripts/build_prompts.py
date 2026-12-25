@@ -60,14 +60,6 @@ def srt_time(t: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def portable(path: str) -> str:
-    """A path below the working directory written relative to it (forward slashes); anything else as it is."""
-    try:
-        return Path(path).resolve().relative_to(Path.cwd().resolve()).as_posix()
-    except (ValueError, OSError):
-        return path
-
-
 def said_differently(built: str, on_disk: str, limit: int = 4) -> list[str]:
     """What a prompt file says that the build would not write, in short phrases (word level, with the words before for orientation)."""
     a, b = built.split(), on_disk.split()
@@ -118,8 +110,8 @@ def main():
             continue
         if seg.status.startswith("accepted") and not only and (out / f"{seg.id}.txt").exists():
             kept.append(seg.id)        # its take was rendered from these files: a same-seed refine run needs them unchanged
-            made_from = (seg.accepted_take or {}).get("inputs_sha")
-            if made_from and made_from != take_records.media_inputs_sha(out / f"{seg.id}.media.json"):
+            sent = take_records.Sent(out / f"{seg.id}.media.json")
+            if sent.other(*take_records.accepted_as_take(seg.accepted_take or {}, Path(a.episode))):
                 kept_stale.append(seg.id)
             continue
         try:
@@ -143,7 +135,7 @@ def main():
         text = next(c["text"] for c in bp.content if c["type"] == "text")
         # reference paths as they are from the project root (the folder every script runs from): a project that is moved
         # to another drive or machine keeps working, and so do the copies kept beside each take
-        media = [dict(c, path=portable(c["path"])) if c.get("path") else c for c in bp.content if c["type"] != "text"]
+        media = [dict(c, path=take_records.portable(c["path"])) if c.get("path") else c for c in bp.content if c["type"] != "text"]
         frames = frames_for_seconds(seg.duration)
         target = out / f"{seg.id}.txt"
         media_file = out / f"{seg.id}.media.json"
@@ -169,8 +161,12 @@ def main():
         spec["built_sha"] = take_records.text_sha(text)
         spec["built_spec_sha"] = take_records.spec_fingerprint(spec)
         touched = take_records.hand_edited(media_file) if old_spec else []
-        agree = (before is not None and old_spec is not None and take_records.text_sha(before) == spec["built_sha"]
-                 and take_records.spec_fingerprint(old_spec) == spec["built_spec_sha"])       # the storyboard now gives exactly this
+        # does each file a person changed say exactly what the storyboard gives now? (The edit was written into the
+        # storyboard - what the tool asks for.) A file nobody touched is the builder's own record and is simply written
+        # again: the words counted per shot change with the text, and that is not a second edit
+        says_now = {target.name: before is not None and take_records.text_sha(before) == spec["built_sha"],
+                    media_file.name: old_spec is not None and take_records.spec_fingerprint(old_spec) == spec["built_spec_sha"]}
+        agree = bool(touched) and all(says_now.get(n, False) for n in touched)
         what = []                                                      # what the edited files say that this build would not write
         if touched and not agree:
             what = said_differently(text, before) if target.name in touched and before is not None else []
@@ -211,9 +207,14 @@ def main():
                 note += (f"  [its first frame {seg.first_frame} was made for the earlier opening: re-make it too if the pose or the "
                          f"positions differ, and re-read this segment's first shot - its action was written for the planned state]")
         # said on every build, not only on the one that changed the prompt: takes that belong to an earlier version of it
-        old_takes = take_records.stale_takes(takes_root / seg.id, take_records.media_inputs_sha(out / f"{seg.id}.media.json"))
+        old_takes = take_records.stale_takes(takes_root / seg.id, take_records.Sent(out / f"{seg.id}.media.json"))
         if old_takes:
             shown = ", ".join(old_takes[:4]) + (f" and {len(old_takes) - 4} more" if len(old_takes) > 4 else "")
+            # what the first of them was made from that the segment does not send now (a picture replaced, another text)
+            first_old = takes_root / seg.id / old_takes[0]
+            differs = take_records.what_changed(take_records.take_record(first_old / "-") or {}, out / f"{seg.id}.media.json", first_old)
+            if differs:
+                shown += (": " if len(old_takes) == 1 else f" - {old_takes[0]}: ") + "; ".join(differs)[:260]
             note += (f"  [{len(old_takes)} finished take(s) in {takes_root / seg.id} were made from an EARLIER prompt or other references "
                      f"({shown}): they do not show what this prompt asks for - re-make them from this build]")
         print(f"{seg.id}: {built_as} {seg.duration}s = {frames} frames, {len(text.split())} words, {len(media)} media{note}")

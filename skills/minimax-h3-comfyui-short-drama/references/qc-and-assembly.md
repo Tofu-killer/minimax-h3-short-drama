@@ -271,7 +271,7 @@ camera:  {workflow: h3_ref2va_sage.api.json, set: "146.value=false 123.sampler_n
   - `output/`：ComfyUI 渲染出的每条片段、每个 latent 都在这里留了一份——`comfy_submit.py` 取回的是拷贝。报告数出其中多少在项目里已经有同名同大小的文件：这一部分可以清掉；其余的不是这个项目的（别的项目、在浏览器里跑的工作流），看过再删。**项目文件夹自己就建在 `output/` 里**的话，报告把那一部分单独列为「THIS PROJECT itself」——那是项目本身，不是副本，不要删；下次建项目放到 `output/` 外面，免得清理时混在一起。
   - `input/`：每次上传的参考图、音色样本和 `--from-latent` 传回去的 latent；要用时 `comfy_submit.py` 会再传，可以清。自己为浏览器里的工作流手放进去的文件除外。
   - `temp/`：预览图。ComfyUI 每次启动和正常退出时自己清空这个文件夹（读的是 0.37.2 的源码），不用管。
-  - HuggingFace 缓存（用户目录下的 `.cache\huggingface`，或 `HF_HOME` 指的地方）：用 `huggingface-cli` / `hf download` 这类带缓存的工具下过模型才会有，可能和 `models/` 里是同样的文件各存了一份——缓存里的那份可以删（`fetch_models.py --download` 不留缓存）。
+  - HuggingFace 缓存（用户目录下的 `.cache\huggingface`，或 `HF_HOME` 指的地方；模型本体另设了 `HF_HUB_CACHE` 的也一并算。位置按 `huggingface_hub` 自己的找法找，快照里的链接不重复计）：用 `huggingface-cli` / `hf download` 这类带缓存的工具下过模型才会有，可能和 `models/` 里是同样的文件各存了一份——缓存里的那份可以删（`fetch_models.py --download` 不留缓存）。
   - **删之前关掉 ComfyUI**，至少等它的队列跑空：任务开始时读 `input/`、结束时写 `output/`；模型文件被它打开着的时候 Windows 不让删。不想跑脚本只想看大小：PowerShell 里 `"{0:N1} GB" -f ((Get-ChildItem -Recurse -File '<文件夹>' | Measure-Object Length -Sum).Sum / 1GB)`。
   - 核对过的范围：报告在一个仿造的 ComfyUI 文件夹上核对过（分组、同名同大小的对照、缺文件夹时的提示）；真机上各文件夹实际多大没有量过。
 - **项目文件夹**：在项目根目录跑 `scripts/disk_report.py`。它只读、不删任何东西，把 `takes/` 下的东西按「片子还靠不靠它」分档，并列出其余文件夹的大小：

@@ -219,7 +219,7 @@ def main():
     copied = edl_lib.borrowed_name(edl, edl_path)
     # a copy that make_edl.py has not been run on still carries the other list's record: that record is not its own
     theirs = edl_lib.owned_elsewhere({} if copied else edl, edl_path, [a.out + ".srt", a.out + ".ass"])
-    if theirs and not a.no_write_back:
+    if theirs:                                               # with --no-write-back too: the files would be replaced all the same
         own = Path(a.out).with_name(edl_lib.list_name(edl_path))
         sys.exit(f"{a.out}.srt / .ass are the subtitle files of another edit list ({theirs} names them). Written from "
                  f"{edl_path}, they would replace that film's subtitles. Nothing was written - give this edit list its own "

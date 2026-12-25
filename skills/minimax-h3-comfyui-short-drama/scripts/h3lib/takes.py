@@ -96,11 +96,20 @@ def hand_edited(media_json) -> list:
     return out
 
 
+def portable(path: str) -> str:
+    """A path below the working directory written relative to it (forward slashes); anything else as it is. This is
+    how build_prompts.py writes reference paths into a media.json."""
+    try:
+        return Path(path).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except (ValueError, OSError):
+        return path
+
+
 def media_inputs_sha(media_json: Path) -> Optional[str]:
     """The inputs_sha a take gets when it is submitted with `--media <this file>` as it is on disk now.
     None when the file, its prompt or one of its references cannot be read."""
     try:
-        spec = json.loads(Path(media_json).read_text(encoding="utf-8"))
+        spec = json.loads(Path(media_json).read_text(encoding="utf-8-sig"))
         prompt = read_prompt(Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt"))
         media = {}
         for item in spec.get("media", []):
@@ -109,6 +118,70 @@ def media_inputs_sha(media_json: Path) -> Optional[str]:
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
         return None
     return inputs_sha([prompt], media)
+
+
+def by_words(prompt_text: str, media_shas) -> str:
+    """inputs_sha() with the prompt read by its WORDS - every run of spaces and line ends counts as one space - so
+    that a prompt file an editor saved again (a final newline, other line ends) is the same prompt. inputs_sha is
+    taken over the text exactly as it is sent and changes with such a save; the takes made before and after it were
+    asked for the same thing."""
+    return inputs_sha([" ".join(str(prompt_text).split())], dict(enumerate(sorted(str(s) for s in media_shas))))
+
+
+def take_words(rec: Optional[dict], folder) -> Optional[str]:
+    """by_words() of a finished take, from what it kept: the prompt beside the clip (prompt.txt) and the file list of
+    its record. None when either is gone - such a take is compared by its recorded inputs_sha alone."""
+    if not rec or folder is None or not isinstance(rec.get("media_sha256"), dict):
+        return None
+    if (Path(folder) / "prompt_2.txt").exists():           # a workflow with two different prompts: told apart exactly only
+        return None
+    try:
+        text = read_prompt(Path(folder) / "prompt.txt")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return by_words(text, [v for k, v in rec["media_sha256"].items() if not str(k).lower().endswith(".latent")])
+
+
+def media_words(media_json) -> Optional[str]:
+    """by_words() of what `--media <this file>` sends as it is on disk now. None when it cannot be read."""
+    try:
+        spec = json.loads(Path(media_json).read_text(encoding="utf-8-sig"))
+        prompt = read_prompt(Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt"))
+        shas = [sha256_file(find_media(item["path"])) for item in spec.get("media", [])]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+    return by_words(prompt, shas)
+
+
+class Sent:
+    """What `--media <media.json>` sends at this moment, for telling which takes were made from it. `sha` is the
+    inputs_sha a take submitted now would record (None when the files cannot be read), `words` the same by words.
+
+    Two questions are kept apart. "Does this take show what the prompt asks for now?" (is a draft out of date, was the
+    accepted take made from this prompt) is answered here, by the words: a prompt file that an editor saved again
+    asks for the same film. "Is this run a repetition of that take?" (a second pass from the same seed) is answered
+    by the recorded inputs_sha alone, wherever it is asked: the model is given the text as it is, line ends and all,
+    and only the same text is sure to give the same first pass."""
+
+    def __init__(self, media_json=None, sha: Optional[str] = None, words: Optional[str] = None):
+        self.sha = media_inputs_sha(Path(media_json)) if media_json is not None else sha
+        self.words = (media_words(Path(media_json)) if self.sha else None) if media_json is not None else words
+
+    def __bool__(self) -> bool:
+        return bool(self.sha)
+
+    def made(self, rec: Optional[dict], folder=None) -> bool:
+        """True when the take was made from this: the same fingerprint, or the same words and the same files."""
+        if not self.sha or not rec or not rec.get("inputs_sha"):
+            return False
+        if rec["inputs_sha"] == self.sha:
+            return True
+        mine = take_words(rec, folder) if self.words else None
+        return bool(mine) and mine == self.words
+
+    def other(self, rec: Optional[dict], folder=None) -> bool:
+        """True when the take has a fingerprint, this can be read, and the take was NOT made from it."""
+        return bool(self.sha and rec and rec.get("inputs_sha")) and not self.made(rec, folder)
 
 
 AUDIO_EXT = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac")
@@ -120,7 +193,7 @@ def what_changed(rec: dict, media_json: Path, take_folder: Optional[Path] = None
     [] when nothing can be told apart (a record without the file list)."""
     then = {k: v for k, v in (rec.get("media_sha256") or {}).items() if not k.lower().endswith(".latent")}
     try:
-        spec = json.loads(Path(media_json).read_text(encoding="utf-8"))
+        spec = json.loads(Path(media_json).read_text(encoding="utf-8-sig"))
         now_prompt = read_prompt(Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt"))
         now = {}
         for item in spec.get("media", []):
@@ -145,7 +218,11 @@ def what_changed(rec: dict, media_json: Path, take_folder: Optional[Path] = None
         out.append(f"{len(gone)} file(s) it was given are no longer in the list ({', '.join(stem(n) for n in gone[:3])})")
     kept = (Path(take_folder) / "prompt.txt") if take_folder else None
     if kept is not None and kept.is_file():
-        if kept.read_text(encoding="utf-8") != now_prompt:
+        was = read_prompt(kept)
+        if was != now_prompt and text_sha(was) == text_sha(now_prompt):
+            out.append("the prompt says the same, word for word, but its spaces or line ends differ (the file was saved again by an "
+                       "editor, or built again after one had saved it)")
+        elif was != now_prompt:
             out.append("the prompt text is another one")
     elif not out:
         out.append("the prompt text is another one")       # same files, another fingerprint: only the text is left
@@ -267,8 +344,7 @@ def out_of_date(clip) -> bool:
     rec = take_record(Path(clip))
     if not rec or not rec.get("inputs_sha") or not rec.get("media_json"):
         return False
-    now = media_inputs_sha(Path(str(rec["media_json"])))
-    return bool(now) and now != rec["inputs_sha"]
+    return Sent(Path(str(rec["media_json"]))).other(rec, Path(clip).parent)
 
 
 STILLS_RECORD = Path("bible/prompts/.stills_plan.json")       # plan_stills.py's manifest, at its default place
@@ -323,15 +399,39 @@ def _plain(text) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).split())
 
 
+def look_picture(look: dict, own_refs) -> str | None:
+    """The picture that shows a look's clothes: the one of its `reference_images` with "full" in its name, else the
+    first that is neither the entry's own (the frozen face) nor a face. One rule for the stills plan, which names it
+    in the frame prompt, and for the check below, which looks for it among what a frame was made from."""
+    own = {str(x) for x in own_refs or []}
+    mine = [str(x) for x in (look.get("reference_images") or []) if isinstance(x, str) and str(x) not in own]
+    return next((x for x in mine if "full" in Path(x).stem.lower()), None) \
+        or next((x for x in mine if "face" not in Path(x).stem.lower()), None)
+
+
+def _made_from(key: str, seen: dict, depth: int = 0) -> list[str]:
+    """Every picture a recorded picture was made from - through the step pictures too: a frame that needs more than
+    three pictures is made in two steps, and the record of the finished frame names only the step picture."""
+    was = seen.get(key) if isinstance(seen.get(key), dict) else None
+    inputs = was.get("inputs") if was and isinstance(was.get("inputs"), dict) else {}
+    out: list[str] = []
+    for i in inputs:
+        out.append(str(i))
+        if depth < 8:
+            out += _made_from(str(i), seen, depth + 1)
+    return out
+
+
 def outfit_first_frames(raw: dict, episode: Path, stills_record: Path | None = None) -> dict:
-    """{segment id: {"picture", "kind": "outfit", "who", "look", "token", "why", "fix"}} for first frames that are on
-    disk and were made WITHOUT a picture of the look a person wears in that segment (`wardrobe` -> the character's
-    `variants`): the frame then shows the other outfit, and every draft starts from it. Typical: the change of
-    clothes was written into the storyboard after the first frames were made, and the frame prompt was left as it
-    was - nothing is out of date by its own record. Told from what the picture was made from (the stills record keeps
-    the input pictures of each frame; when it has none for this file, from the frame prompt: no "outfit shown in
-    Picture N" sentence). Not for accepted segments. `plan_stills.py --fits <picture>` records that someone looked
-    and the picture does show the look (`token` is what it stores)."""
+    """{segment id: {"picture", "kind": "outfit", "who", "look", "people", "token", "why", "fix"}} for first frames
+    that are on disk and were made WITHOUT a picture of the look a person wears in that segment (`wardrobe` -> the
+    character's `variants`): the frame then shows the other outfit, and every draft starts from it. Typical: the
+    change of clothes was written into the storyboard after the first frames were made, and the frame prompt was left
+    as it was - nothing is out of date by its own record. Told from what the picture was made from (the stills record
+    keeps the input pictures of each frame, and of each step picture a frame was built on; when it has none for this
+    file, from the frame prompt: no "outfit shown in Picture N" sentence). Not for accepted segments. Everyone in the
+    frame this is true of is named in one entry: `plan_stills.py --fits <picture>` records that someone looked and
+    the picture does show them in those looks (`token` is what it stores - one for the frame, not one per person)."""
     out: dict = {}
     try:
         rec = json.loads((stills_record or STILLS_RECORD).read_text(encoding="utf-8"))
@@ -355,7 +455,13 @@ def outfit_first_frames(raw: dict, episode: Path, stills_record: Path | None = N
         prompt = seg.get("first_frame_prompt")
         text = " ".join(str(x) for x in prompt) if isinstance(prompt, list) else str(prompt or "")
         flat = _plain(text)
+        was = seen.get(str(first)) if isinstance(seen.get(str(first)), dict) else None
+        recorded = bool(was and was.get("mtime") == made and isinstance(was.get("inputs"), dict) and was["inputs"])
+        inputs = _made_from(str(first), seen) if recorded else []
+        lacking: list[tuple[str, str, str]] = []             # (who, the look, its picture) the frame was made without
         for cid, vname in worn.items():
+            if not isinstance(vname, str):                   # not a look's name: the validator says so
+                continue
             look = ((chars.get(cid) or {}).get("variants") or {}).get(vname) if isinstance((chars.get(cid) or {}).get("variants"), dict) else None
             if not isinstance(look, dict):
                 continue
@@ -363,30 +469,38 @@ def outfit_first_frames(raw: dict, episode: Path, stills_record: Path | None = N
             quoted = any(_plain(ph) and _plain(ph) in flat for ph in (look.get("sheet_phrase"), chars[cid].get("sheet_phrase")))
             if not quoted and not (named and list(named) == [cid]) and not (not text and cid in (named or seg.get("character_ids") or [])):
                 continue
-            own = {str(x) for x in chars[cid].get("reference_images") or []}
-            full = [str(x) for x in look.get("reference_images") or [] if str(x) not in own and "face" not in Path(str(x)).stem.lower()]
+            full = look_picture(look, chars[cid].get("reference_images"))
             if not full:
                 continue                                     # a look without a picture of its own: the validator's warning
-            token = text_sha(f"{cid}={vname}|{full[0]}")
-            if fits.get(str(first)) == token:
+            if recorded:
+                if any(Path(i).as_posix() == Path(full).as_posix() for i in inputs):
+                    continue                                 # the outfit picture was one of its inputs (or of a step it was built on)
+            elif re.search(OUTFIT_IN_PROMPT, text):
                 continue
-            was = seen.get(str(first)) if isinstance(seen.get(str(first)), dict) else None
-            if was and was.get("mtime") == made and isinstance(was.get("inputs"), dict) and was["inputs"]:
-                if any(Path(i).as_posix() == Path(full[0]).as_posix() for i in was["inputs"]):
-                    continue                                 # the outfit picture was one of its inputs
-                how = f"the pictures it was made from ({', '.join(Path(i).name for i in was['inputs'])}) do not include that look's {Path(full[0]).name}"
-            else:
-                if re.search(OUTFIT_IN_PROMPT, text):
-                    continue
-                how = f"its prompt gives the edit model no picture of that outfit ({Path(full[0]).name})"
-            out[seg["id"]] = {
-                "picture": str(first), "previous": "", "deviations": [], "kind": "outfit", "who": cid, "look": vname, "token": token,
-                "why": f"{first} is on disk, and {cid} wears the look `{vname}` in {seg['id']}: {how} - the frame shows the other outfit, "
-                       f"and every draft of {seg['id']} starts from it",
-                "fix": f"Name the outfit picture in {seg['id']}'s first_frame_prompt (\"..., wearing the outfit shown in Picture N: same "
-                       f"cut, color and fabric\" - assets/image-prompts.md section 6) and run plan_stills.py again: the picture is then "
-                       f"listed to make again. If the picture on disk does show {cid} in that look: plan_stills.py {episode} --fits {first}"}
-            break
+            lacking.append((str(cid), vname, full))
+        if not lacking:
+            continue
+        # one token for the frame: a second person's confirmation would replace the first's, and the check never settle
+        token = text_sha("|".join(sorted(f"{cid}={vname}|{full}" for cid, vname, full in lacking)))
+        if fits.get(str(first)) == token:
+            continue
+        who = " and ".join(f"{cid} wears the look `{vname}`" for cid, vname, _ in lacking)
+        pics = ", ".join(Path(full).name for _, _, full in lacking)
+        if recorded:
+            how = (f"the pictures it was made from ({', '.join(dict.fromkeys(Path(i).name for i in inputs))}) do not include "
+                   f"{'that look' + chr(39) + 's' if len(lacking) == 1 else 'those looks' + chr(39)} {pics}")
+        else:
+            how = f"its prompt gives the edit model no picture of {'that outfit' if len(lacking) == 1 else 'those outfits'} ({pics})"
+        names = " and ".join(cid for cid, _, _ in lacking)
+        out[seg["id"]] = {
+            "picture": str(first), "previous": "", "deviations": [], "kind": "outfit", "who": lacking[0][0], "look": lacking[0][1],
+            "people": [(cid, vname) for cid, vname, _ in lacking], "token": token,
+            "why": f"{first} is on disk, and {who} in {seg['id']}: {how} - the frame shows the other outfit, "
+                   f"and every draft of {seg['id']} starts from it",
+            "fix": f"Name the outfit picture in {seg['id']}'s first_frame_prompt (\"..., wearing the outfit shown in Picture N: same "
+                   f"cut, color and fabric\" - assets/image-prompts.md section 6) and run plan_stills.py again: the picture is then "
+                   f"listed to make again. If the picture on disk does show {names} in "
+                   f"{'that look' if len(lacking) == 1 else 'those looks'}: plan_stills.py {episode} --fits {first}"}
     return out
 
 
@@ -471,12 +585,28 @@ def pending_takes(folder: Path) -> list:
     return out
 
 
-def stale_takes(folder: Path, current_sha: Optional[str]) -> list:
+def stale_takes(folder: Path, sent) -> list:
     """Names of the finished takes in a segment's folder that were made from another prompt or other references
-    than the segment has now. Takes without a recorded fingerprint cannot be judged and are not listed."""
-    if not current_sha:
-        return []
-    return [name for name, rec in finished_takes(folder) if rec.get("inputs_sha") and rec["inputs_sha"] != current_sha]
+    than the segment has now (`sent`: a Sent, or the inputs_sha of now). Takes without a recorded fingerprint cannot
+    be judged and are not listed."""
+    if not isinstance(sent, Sent):
+        sent = Sent(sha=sent)
+    return [name for name, rec in finished_takes(folder) if sent.other(rec, Path(folder) / name)]
+
+
+def accepted_as_take(acc: dict, episode: Path) -> tuple[dict, Optional[Path]]:
+    """The accepted take of a segment in the shape the comparisons above take: (its fingerprint as the storyboard
+    records it, with the file list of its run.json when that is still there; the folder it lies in, or None)."""
+    rel = Path(str(acc.get("path") or ""))
+    like: dict = {"inputs_sha": acc.get("inputs_sha"), "seed": acc.get("seed")}
+    if not rel.name:
+        return like, None
+    for base in ([Path()] if rel.is_absolute() else [Path.cwd(), Path(episode).resolve().parent.parent]):
+        rec = take_record(base / rel)
+        if rec is not None:
+            like["media_sha256"] = rec.get("media_sha256")
+            return like, (base / rel).parent
+    return like, None
 
 
 # ---- which take a clip is, and what the accepted take was made with -----------------------------------------
@@ -526,7 +656,7 @@ def lines_of_take(seg: dict, episode: Path, confirmed: bool = True) -> list[str]
         if rec.get("media_json"):
             media = Path(rec["media_json"]) if Path(rec["media_json"]).is_absolute() else base / rec["media_json"]
             try:
-                spec = json.loads(media.read_text(encoding="utf-8"))
+                spec = json.loads(media.read_text(encoding="utf-8-sig"))
                 places.append(media.parent / spec.get("prompt_file", f"{spec.get('segment', seg['id'])}.txt"))
             except (OSError, json.JSONDecodeError):
                 pass
@@ -579,13 +709,20 @@ def script_drift(seg: dict, episode: Path, entry: dict | None = None) -> str:
     made = lines_of_take(seg, episode)
     if made is None:
         return ""
-    gone, new = _apart(made, storyboard_lines(seg))
+    now = storyboard_lines(seg)
+    gone, new = _apart(made, now)
     dubbed = [str(ln.get("text") or "") for ln in (entry or {}).get("lines") or [] if ln.get("audio")]
     for text in dubbed:                                      # the storyboard's new words are what the recording says
         hit = next((y for y in new if sounds(y) == sounds(text)), None)
         if hit is not None:
             new.remove(hit)
-            if gone:
+            # the take's line it replaces is the one in the same place (the second line of the segment stands for the
+            # second line of the take) - not simply the first one that is still open
+            place = now.index(hit)
+            old = made[place] if place < len(made) else None
+            if old is not None and old in gone:
+                gone.remove(old)
+            elif gone:
                 gone.pop(0)
     if not gone and not new:
         return ""
@@ -651,8 +788,9 @@ def subtitle_text_notes(entry: dict, seg: dict, episode: Path) -> list[tuple[str
         else:
             out.append(("WARN", f"the subtitle text \"{text[:60]}\" is neither what the take was made to speak ("
                                 + (" / ".join(f'"{m[:40]}"' for m in made) or "no line") + ") nor the storyboard's line: it was "
-                                "changed in the edit list. Subtitles are written from the edit list, so this is what the film "
-                                "shows - write the same words into the storyboard if they are meant to stay"))
+                                "changed in the edit list, or this entry was built for an earlier take. Subtitles are written "
+                                f"from the edit list, so this is what the film shows - to take the storyboard's words: {again}; "
+                                "if these words are meant to stay, write them into the storyboard"))
     if left_now and kept:                                    # edited in the storyboard, the entry still as the take speaks
         out.append(("WARN", "the storyboard's line reads " + " / ".join(f'"{b[:60]}"' for b in left_now) + " now; this entry was "
                             "built before that and its subtitle still shows " + " / ".join(f'"{x[:60]}"' for x in kept)

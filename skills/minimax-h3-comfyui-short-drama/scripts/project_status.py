@@ -106,13 +106,16 @@ def prompt_state(ep, seg, prompts: Path) -> tuple[str, str]:
     if seg.status.startswith("accepted"):
         return "kept", "kept as it was built (the segment is accepted)"
     try:
-        spec = json.loads(media.read_text(encoding="utf-8"))
+        spec = json.loads(media.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
+        spec = None
+    if not isinstance(spec, dict):
         return "changed", f"{media} cannot be read - build it again"
     planned = ((spec.get("opens_from") or {}).get("source") == "planned")
     prompt_builder.ALLOW_PLANNED = planned        # compare with a build of the same kind as the one on disk
     try:
-        now = next(c["text"] for c in prompt_builder.build(ep, seg).content if c["type"] == "text")
+        built = prompt_builder.build(ep, seg)
+        now = next(c["text"] for c in built.content if c["type"] == "text")
     except NotObservedYet:
         return "waits", "built from the plan; the segment before it is not accepted yet"
     except FileNotFoundError as e:
@@ -122,6 +125,11 @@ def prompt_state(ep, seg, prompts: Path) -> tuple[str, str]:
     finally:
         prompt_builder.ALLOW_PLANNED = False
     touched = take_records.hand_edited(media)
+    if touched == [txt.name] and take_records.text_sha(now) == take_records.text_sha(take_records.read_prompt(txt)):
+        # the edit was written into the storyboard since: the file says what the storyboard gives, and a plain build
+        # takes it back as its own
+        return "changed", ("the hand edit is in the storyboard now: the file says what the storyboard gives - build once more and "
+                           "it counts as built from it again")
     if touched:                                     # a person changed the files: the build does not replace them unasked
         files = " and ".join(touched)
         drop = f"build_prompts.py ... --only {seg.id} --discard-edits writes what the storyboard gives"
@@ -132,8 +140,25 @@ def prompt_state(ep, seg, prompts: Path) -> tuple[str, str]:
         return "edited", (f"!! {files} edited by hand after the build - drafts are made from the edited file, and nothing else "
                           f"knows of the edit (validation, the table, the next segment and the subtitles read the storyboard). "
                           f"Put it into the storyboard and build again ({drop})")
-    if now != take_records.read_prompt(txt):
+    # by the words, as the build judges it: a file an editor saved again (line ends, a final newline) says the same
+    if take_records.text_sha(now) != take_records.text_sha(take_records.read_prompt(txt)):
         return "changed", "out of date: the storyboard (or the end of the segment before it) changed after it was built"
+
+    def files(items) -> list:                       # the files sent along, each with what it is sent as
+        out = []
+        for c in items if isinstance(items, list) else []:
+            if isinstance(c, dict) and c.get("type") != "text":
+                where = take_records.find_media(c["path"]) if c.get("path") else None
+                out.append(({k: v for k, v in c.items() if k != "path"}, str(where.resolve()) if where is not None else ""))
+        return out
+
+    try:
+        other_files = files(json.loads(json.dumps(built.content))) != files(spec.get("media"))
+    except (OSError, TypeError, ValueError):
+        other_files = False
+    if other_files:                                 # the same words, another picture or voice sample behind them
+        return "changed", ("out of date: the storyboard gives this segment other reference files than the build wrote into "
+                           f"{media.name} (the text is the same)")
     return "built", "built" + (" from the planned end of the segment before it" if planned else "")
 
 
@@ -168,7 +193,10 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
     rep["missing_files"] = missing_files(ep, seg, ep_path.resolve().parent)
     rep["prompt"], rep["prompt_note"] = prompt_state(ep, seg, prompts)
     folder = takes / seg.id
-    current = take_records.media_inputs_sha(prompts / f"{seg.id}.media.json")
+    # what --media sends now. Whether a take shows what the prompt asks for is judged by the words (a prompt file saved
+    # again is the same prompt); whether a second pass repeats a take, further down, by the recorded fingerprints alone
+    sent = take_records.Sent(prompts / f"{seg.id}.media.json")
+    current = sent.sha
     drafts, passes = [], []
     for name, rec in take_records.finished_takes(folder):
         # a second pass says so in its record; takes made before that was written are told by their workflow or folder name
@@ -183,7 +211,7 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
     rep["pending"] = [{"take": n, "folder": str(folder / n), "seed": h.get("seed"), "queued_at": h.get("queued_at")}
                       for n, h in take_records.pending_takes(folder)]
     rep["failed"] = [{"take": n, "status": st, "error": err} for n, st, err in take_records.failed_takes(folder)]
-    rep["drafts_out_of_date"] = [n for n, r in drafts if current and r.get("inputs_sha") and r["inputs_sha"] != current]
+    rep["drafts_out_of_date"] = [n for n, r in drafts if sent.other(r, folder / n)]
     acc = raw_seg.get("accepted_take") or {}
     accepted = seg.status.startswith("accepted") and bool(acc.get("path"))
     rep["accepted"] = None
@@ -197,16 +225,22 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
                            "deviations": [str(d) for d in raw_seg.get("accepted_deviations") or []],
                            # the file was replaced since it was accepted: everything built on it was built on something else
                            "changed": bool(p.exists() and acc.get("sha256") and take_records.sha256_file(p) != acc["sha256"])}
-        if current and acc.get("inputs_sha") and current != acc["inputs_sha"] and rep["prompt"] == "kept":
+        if sent.other(*take_records.accepted_as_take(acc, ep_path)) and rep["prompt"] == "kept":
             # two ways there: the take was accepted although its prompt had already moved on (observe_take.py --stale-ok: a
             # decision, the take stays), or the prompt was built again AFTER the acceptance (the segment is being made again).
             # The acceptance records the prompt of that moment; a storyboard written before it did is read by the file times
-            then = acc.get("prompt_then")
+            then, then_words = acc.get("prompt_then"), acc.get("prompt_then_words")
             try:
                 later = (prompts / f"{seg.id}.media.json").stat().st_mtime > float(acc.get("accepted_at") or 0) + 1.0
             except (OSError, TypeError, ValueError):
                 later = False
-            if (then != current) if then else later:
+            if then and then == current:
+                moved = False
+            elif then and then_words and sent.words:        # the file saved again since, or built again: the same prompt
+                moved = then_words != sent.words
+            else:
+                moved = bool(then) or later
+            if moved:
                 rep["prompt"] = "rebuilt"
                 rep["prompt_note"] = ("built again after the take was accepted (build_prompts.py --only): the accepted take was made "
                                       "from the prompt before it")
@@ -215,7 +249,7 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
                     rep["hand_edit"] = touched
                     rep["prompt_note"] = (f"!! {' and '.join(touched)} edited by hand after the take was accepted: the accepted take "
                                           f"was made from the prompt before the edit, and the storyboard does not contain the edit")
-                rep["redrafts"] = [n for n, r in drafts if r.get("inputs_sha") == current and n != p.parent.name]
+                rep["redrafts"] = [n for n, r in drafts if sent.made(r, folder / n) and n != p.parent.name]
             else:
                 rep["prompt"] = "moved_on"
                 rep["prompt_note"] = ("not the prompt the accepted take was made from - the take was accepted as it is, with the "

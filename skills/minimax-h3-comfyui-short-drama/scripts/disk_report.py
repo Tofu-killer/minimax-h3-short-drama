@@ -222,14 +222,39 @@ def comfyui_report(given: Path, project: Path | None) -> tuple[list[str], dict]:
                  "temp": {"bytes": sum(n for _f, n in tmp_files), "files": len(tmp_files)}})
 
     import os
-    cache = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    # where huggingface_hub keeps what it downloads: HF_HOME (else XDG_CACHE_HOME/huggingface, else ~/.cache/huggingface),
+    # its models in hub/ below that - unless HF_HUB_CACHE (or the older HUGGINGFACE_HUB_CACHE) names another folder for them
+    cache = Path(os.environ.get("HF_HOME") or (Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "huggingface"))
+    hub = Path(os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or cache / "hub")
+    if not cache.is_dir() and hub.is_dir():
+        cache = hub
     if cache.is_dir():
-        n = sum(x for _f, x in files_under(cache))
+        # snapshots/ holds links into blobs/ where the system allows links: a link is not a second copy
+        real = [(f, x) for f, x in files_under(cache) if not f.is_symlink()]
+        if hub.is_dir() and cache != hub and cache not in hub.parents:               # the models live somewhere else
+            real += [(f, x) for f, x in files_under(hub) if not f.is_symlink()]
+        n = sum(x for _f, x in real)
+        repos: dict = {}                                     # <hub>/models--<owner>--<name>/...
+        for f, x in real:
+            try:
+                inside = f.relative_to(hub).parts
+            except ValueError:
+                continue
+            if len(inside) > 1:
+                repos[inside[0]] = repos.get(inside[0], 0) + x
         if n >= 100 * 2**20:
-            lines.append(f"  HuggingFace cache {cache}: {gb(n)} - kept by tools that download through huggingface_hub "
+            apart = hub.is_dir() and cache != hub and cache not in hub.parents
+            lines.append(f"  HuggingFace cache {cache}{' and ' + str(hub) if apart else ''}: {gb(n)} - kept by tools that download through huggingface_hub "
                          f"(fetch_models.py does not use it). A model that is in models/ as well is there twice: the copy in "
                          f"the cache can go, and a tool that wants it downloads it again")
-        data["huggingface_cache"] = {"path": str(cache), "bytes": n}
+            for repo, size in sorted(repos.items(), key=lambda kv: -kv[1])[:6]:
+                if size < 50 * 2**20:
+                    break
+                lines.append(f"          {gb(size):>10}  {repo}"
+                             + ("  <- the speech model of retime_subtitles.py / qc_dialogue.py: without it the next run of "
+                                "either downloads it again" if "faster-whisper" in repo.lower() else ""))
+        data["huggingface_cache"] = {"path": str(cache), "bytes": n,
+                                     "largest": [[r_, s_] for r_, s_ in sorted(repos.items(), key=lambda kv: -kv[1])[:6]]}
     lines.append("  before deleting anything there: close ComfyUI, or at least let its queue run empty - a job reads input/ when "
                  "it starts and writes output/ when it ends, and Windows does not delete a model file that is open")
     return lines, data

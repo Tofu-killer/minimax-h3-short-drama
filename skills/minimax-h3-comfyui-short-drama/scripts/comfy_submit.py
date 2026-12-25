@@ -361,7 +361,7 @@ def apply_media(wf: dict, media_json: Path, server: str, media: dict, do_upload:
     A Ref2VA segment's frame pictures (its first frame, the keyframes of later shots) are references the prompt
     names as those frames; with `anchor` each is also pinned on the timeline by a MiniMaxH3AddGuide node, chained
     between the reference node and whatever read its conditioning. Returns the lines of the wiring table."""
-    spec = json.loads(media_json.read_text(encoding="utf-8"))
+    spec = json.loads(media_json.read_text(encoding="utf-8-sig"))
     mode = spec.get("mode", "ref2va")
     want = H3_REF if mode == "ref2va" else H3_I2V
     hits = [k for k, v in wf.items() if v.get("class_type") == want]
@@ -2164,7 +2164,7 @@ def main():
     ratio = None
     if a.media:
         try:
-            meta_in = json.loads(Path(a.media).read_text(encoding="utf-8"))
+            meta_in = json.loads(Path(a.media).read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as e:
             die(f"cannot read {a.media}: {e}")
         ratio = meta_in.get("ratio")

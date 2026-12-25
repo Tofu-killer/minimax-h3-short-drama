@@ -374,8 +374,9 @@ class Plan:
                 if not isinstance(look_v, dict):
                     continue
                 own = [r for r in look_v.get("reference_images") or [] if r not in refs]
+                import takes as take_records                  # one rule for "the picture of this look's clothes", here and in its check
                 c["_looks"][vname] = {"_face": pick(own, "face") or paths["face"], "sheet_phrase": (look_v.get("sheet_phrase") or "").strip(),
-                                      "_full": pick(own, "full") or next((r for r in own if "face" not in Path(r).stem.lower()), None)}
+                                      "_full": take_records.look_picture(look_v, refs)}
                 c["_front"] |= set(own)
                 if not own:
                     self.notes.append(f"character {cid}, look {vname}: reference_images names no picture of its own - list the frozen "
@@ -428,6 +429,8 @@ class Plan:
         problems: list[str] = []
         outfits: dict[str, tuple[str, str]] = {}                  # who wears another look here -> (its name, its full-body picture)
         for cid, vname in (seg.get("wardrobe") or {}).items() if isinstance(seg.get("wardrobe"), dict) else []:
+            if not isinstance(vname, str):                                   # not a look's name: the validator says so
+                continue
             worn = (chars.get(cid) or {}).get("_looks", {}).get(vname)       # the person as dressed in this segment
             if worn is None:
                 continue
@@ -701,6 +704,13 @@ def main():
     for who in a.back + a.side:
         if who not in ids:
             sys.exit(f"{who} is not a character of {a.episode} (characters: {', '.join(sorted(ids))})")
+    # --fits names a segment's first frame as the storyboard writes it. A name that is none is refused here, before the
+    # plan is made: nothing of such a command is written or remembered (its --t2i, --canvas, --back ... neither)
+    first_frames = [str(seg.get("first_frame")) for seg in raw.get("segments", []) if isinstance(seg, dict) and seg.get("first_frame")]
+    for pic in a.fits:
+        if pic not in first_frames and Path(pic).as_posix() not in first_frames:
+            sys.exit(f"--fits {pic}: no segment's first_frame is written like this (first frames of {a.episode}: "
+                     f"{', '.join(first_frames) or 'none'}). Nothing was written")
     extra: dict[str, set] = {}
     for who in a.back:
         extra.setdefault(who, set()).add("back")
@@ -727,22 +737,25 @@ def main():
     looks = plan.record.setdefault("fits_look", {})           # first frames confirmed to show the look worn in their segment
     plan.record_file.parent.mkdir(parents=True, exist_ok=True)
     plan.record_file.write_text(json.dumps(plan.record, ensure_ascii=False, indent=1), encoding="utf-8")
-    undressed = {c["picture"]: c for c in take_records.outfit_first_frames(raw, Path(a.episode), plan.record_file).values()}
+    # what is asked about each first frame right now - one thing at a time, the ending before the outfit. A --fits
+    # answers the question that was shown, not one that has not been put yet
+    asked = {c["picture"]: c for c in take_records.stale_first_frames(raw, Path(a.episode), plan.record_file).values()}
     firsts = {str(seg.get("first_frame")) for seg in raw.get("segments", []) if seg.get("first_frame")}
     for pic in a.fits:
         key = pic if pic in firsts else Path(pic).as_posix()
         prev = by_picture.get(key)
         said = False
-        if prev is not None and str(prev.get("observed_end_state") or "").strip():
+        if (asked.get(key) or {}).get("kind") == "outfit":    # looked at: it does show the people in those looks
+            looks[key] = asked[key]["token"]
+            said = True
+        elif prev is not None and str(prev.get("observed_end_state") or "").strip():
             fits[key] = take_records.text_sha(prev["observed_end_state"].strip())
             said = True
-        if key in undressed:                                  # looked at: it does show the person in that look
-            looks[key] = undressed[key]["token"]
-            said = True
-        if not said:
-            sys.exit(f"--fits {pic}: no segment's first_frame is written like this, or there is nothing to confirm about it - the "
-                     f"segment before it has no accepted take yet, and nobody in its segment wears another look it was made "
-                     f"without (first frames that follow another segment: {', '.join(by_picture) or 'none'})")
+        if not said:                                          # a first frame, and no question about it is open
+            sys.exit(f"--fits {pic}: there is nothing to confirm about this first frame - the segment before it has no accepted "
+                     f"take yet, and nobody in its segment wears another look it was made without (first frames that follow "
+                     f"another segment: {', '.join(by_picture) or 'none'}). The prompt files and the options of this run were "
+                     f"written as usual; no confirmation was recorded")
     plan.record_file.parent.mkdir(parents=True, exist_ok=True)
     plan.record_file.write_text(json.dumps(plan.record, ensure_ascii=False, indent=1), encoding="utf-8")
     plan.checks = take_records.stale_first_frames(raw, Path(a.episode), plan.record_file)

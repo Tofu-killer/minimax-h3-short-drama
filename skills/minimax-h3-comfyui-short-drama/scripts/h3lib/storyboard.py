@@ -145,7 +145,8 @@ class Episode:
         c = next(c for c in self.characters if c.id == cid)
         worn = getattr(seg, "wardrobe", None) if seg is not None else None
         # a `wardrobe` or `variants` that is not an object is the validator's to report (wardrobe_problems), not a crash here
-        look = c.variants.get(str(worn.get(cid) or "")) if isinstance(worn, dict) and isinstance(c.variants, dict) else None
+        look = c.variants.get(worn.get(cid) or "") if isinstance(worn, dict) and isinstance(worn.get(cid), str) \
+            and isinstance(c.variants, dict) else None
         if not isinstance(look, dict):
             return c
         return replace(c, **{k: look[k] for k in ("identity_phrase", "short_phrase", "reference_images") if look.get(k)})
@@ -393,6 +394,10 @@ def wardrobe_problems(ep: "Episode") -> list[str]:
             out.append(f"segment {seg.id}: wardrobe must be an object {{\"<character id>\": \"<variant name>\"}}")
             continue
         for cid, name in worn.items():
+            if not isinstance(name, str):                # a list or an object where one name belongs
+                out.append(f"segment {seg.id}: wardrobe gives {cid} {json.dumps(name, ensure_ascii=False)[:60]} - the value is the "
+                           f"name of ONE of that character's variants, as text: {{\"{cid}\": \"<variant name>\"}}")
+                continue
             if cid not in by_id:
                 out.append(f"segment {seg.id}: wardrobe names {cid!r}, which is not a character")
             elif cid not in seg.character_ids:
@@ -401,7 +406,7 @@ def wardrobe_problems(ep: "Episode") -> list[str]:
                 have = ", ".join(sorted(by_id[cid].variants or {})) or "none - add it under the character's `variants`"
                 out.append(f"segment {seg.id}: wardrobe puts {cid} in {name!r}, which is not one of that character's variants ({have})")
         for cid in seg.character_ids:
-            now = str(worn.get(cid) or "")
+            now = worn.get(cid) if isinstance(worn.get(cid), str) else ""
             before = last.get(cid)
             if before is not None and before[0] != now and i > 0 and ep.segments[i - 1].id == before[1] \
                     and not seg.status.startswith("accepted"):

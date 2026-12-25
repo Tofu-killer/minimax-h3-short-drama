@@ -240,7 +240,15 @@ def main():
         """Volume keyframes on one segment: its own sound at `level`, down to nothing over each span (seconds from
         the segment's start), with the ramps of the mix. Keyframe values are volumes (1.0 = the file's own level)."""
         pts: dict[int, float] = {0: level, length_us: level}
+        silences: list[list[float]] = []
         for w0, w1 in sorted(spans):
+            # two lines so close that one's ramp up would cross the other's ramp down: one silence, as in the mix (there the
+            # two envelopes multiply). Written apart, the "back at level" point of the first falls inside the second.
+            if silences and w0 - MUTE_IN <= silences[-1][1] + MUTE_OUT:
+                silences[-1][1] = max(silences[-1][1], w1)
+            else:
+                silences.append([w0, w1])
+        for w0, w1 in silences:
             for sec, val in ((w0 - MUTE_IN, level), (w0, 0.0), (w1, 0.0), (w1 + MUTE_OUT, level)):
                 at = min(length_us, max(0, int(round(sec * SEC))))
                 pts[at] = min(pts.get(at, val), val)
