@@ -122,6 +122,7 @@ N/A
 - 跨切点台词两端加 `<scenetrans>` 并写 `continues seamlessly across the cut`；片尾被打断用 `<cutoff>`。
 - 音色参考 `<Audio 1>`：2–15 s 干净人声，必须伴随至少一张图/一段视频；只定音色，口音/情绪/语速仍要写字；不说话的人脸镜头给一段静音引导音轨（防乱念）。
 - 音色描述（低沉 / 沙哑 / 语速）写进角色的 `voice_phrase`（`a man in his fifties with a tired, gravelly voice and slow, measured delivery`），每段一字不改复用；三段式里它在 `(S1)` 前（官方：`the middle-aged baker with a calm, slightly raspy voice (S1) … says:`），六段式里 `(S1)` 紧跟标签、音色随后；说话人首现 ±120 字内要有音色词，`(Sx)` 按**在成片里开口的先后**从 S1 编（官方规则），不必与 `<Subject N>` 的编号相同；绑定了说话人的 `<Audio N>` 复用同一个 `(Sx)`。
+- **给一句台词补语气（`delivery`）之后重出的那条，不一定比原来的好。** `gomy888/local-h3-short-drama`（Intel 显卡上的本地流水线，10 秒一镜；它的记录，没有在这里重做）给 4 镜补了语气和语速的描述后重渲、逐项对照旧版：2 镜贴合；另 2 镜弃用——写了 `quick and clipped` 的那句从 3.30 字/秒掉到 1.96 字/秒，还更轻了。它的结论是「加了任何表演描述，表演都会更刻意、整体更慢」「描述不是控制，是抽样」，新旧两条对比之后更好才换。在这里对比用 `qc_dialogue.py` 报告里每句的 `chars_per_s` 和首末字时间，再加自己的耳朵；采纳过的那条不要因为补了描述就默认作废。
 
 ## 5. 镜头、运镜与表演
 
@@ -148,6 +149,7 @@ N/A
 - 漫剧（2D）：`2D anime, clean cel shading, bold ink outlines, flat colors with soft gradient shadows, limited animation timing, speed lines on fast motion.`
 - 空话：`4K, masterpiece, ultra-realistic, beautiful`，以及**只写一个** `cinematic` 而后面没有任何具体说明——这些词单独出现不带信息。上面例子里的 `Live-action, cinematic, shot on 35mm anamorphic, …` 没问题：`cinematic` 后面跟着镜头、景深、光源，是这些具体词在起作用。形容词 > 3 个开始失效。写光源、焦段、材质。
 - 画面文字：`a red neon sign reading "营业中"`；精确文字不可靠，字幕一律后期烧。画幅用参数，不写进文字。
+- **模型自己画字幕（有台词的段，反复出现）**：可以试的一招是在 `style` 的末尾加一句「干净底片」——`clean uncaptioned raw cinema footage, text-free visual frame, no subtitles, no on-screen text, no watermarks`。**只加在 Ref2VA（六段式）的有台词段**：给那一段写它自己的 `style`（整集的风格后面接这一句），它就落在 `[Shot 1]` 之前的那一句里。`lint_prompt.py` 只在这句风格句里放行这一句原文（顺序不变）：紧跟在后面的别的否定词照旧报，把它挪进某一镜照旧报，写进分镜的镜头字段 `validate_episode.py` 也照旧报。首帧模式（三段式）的风格词排在 `[Shot 1]` 开头、没有「镜头之前」的位置，这一句会落进镜头里并被点名——那几段不要加。出处是 forest-laoli-h3 v3.0.1 的 H41（MIT）：作者的说法是 9:16 中文对白「不声明无字幕就会自动烧字幕」，他把这句放进开场风格句后给了放行，并要求**绝不写进 `[Shot N]`**。**没有在这里测过，默认不加**：本 skill 早先那条「写『不要字幕』反而招来字幕」出自另一位作者把自由文本提示词直接喂给 H3 的盲测，两边都不是对照实验，也都不是 16:9 的本机结果。要知道它对你的片子有没有用：挑一个烧过字幕的有台词段，同样三个 seed 各出一条带这句的和不带的，`qc_probe.py` 的画面文字检查加上自己看一遍，数哪边带字的条数少；只差一条不算数。
 
 ## 7. 道具
 

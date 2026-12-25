@@ -237,4 +237,4 @@ ComfyUI 0.37.2 已内置 Qwen-Image 2.1（`TextEncodeQwenImage21`、`QwenImage21
 21. 要改姿势时挂 Consistency 类 LoRA → 它会压制动作变化（`ausboss/Qwen-Image-2.1-Consistency-LoRA` 作者 2026-09-28 更新）；这类 LoRA 只用于「不许动构图」的编辑。
 22. 商用项目用 InsightFace `buffalo_l` / `antelopev2` 权重做门禁或数据清洗 → 权重仅限非商用研究（InsightFace README）；真人轨用 YuNet + SFace。
 23. 用 CLIP 相似度判断动漫角色是否同一人 → 异角色常 > 0.8（Fizgig 测后弃用）；用 DINOv2 头部裁剪或 CCIP。
-24. 把成组生成或拼出来的设定板当身份参考（编辑模型与 H3 都一样）→ 人被画小（shuohao character-refs）；板只给人审，参考一律单人单视图。
+24. 把成组生成或拼出来的设定板当身份参考（编辑模型与 H3 都一样）→ 人被画小（shuohao character-refs）；另一条流水线拿多视图卡当 H3 的参考，出来的是复制的人和没有身体的头（`storyboard-and-assets.md` §5f）。板只给人审，参考一律单人单视图。

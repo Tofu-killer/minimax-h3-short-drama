@@ -96,6 +96,7 @@
 
 - 想要 2K 重绘质感且接受细节变化：Open-H3-Regenerate 3 步（σ `0.909375, 0.857, 0.667, 0`；首尾帧钉住的草稿改 `start_sigma 0.8` 保脸），需 FL2VA + 12.4 GB 合并 LoRA + 6.5 GB 快速 VAE；4090 预计慢数倍，先只做 1080P。Regenerate 类默认：denoise 0.30（0.15–0.35 = 起始 σ）、3 步、shift 6、×2。Open-H3-Regenerate-2K 重画时保护人脸：YuNet 脸区图 + `face_strength 0.55`（脸从 σ 0.50 起），只挂 refiner LoRA、不叠 Turbo / Sharp，音频用草稿原音（ArcFace 0.52→0.91）。
 - 只要更大尺寸：像素 SR（RelayVSR X4 / RealESRGAN_x2plus / SeedVR2）。超分逐镜做，不对成片做；像素超分优先级：RelayVSR ×2（25 s）> RealESRGAN ×2（68 s）> SeedVR2（要纹理时）；**真人近景优先 RTX VSR，不用 SeedVR2 / SoL-Refiner（改脸改嘴）**。FlashVSR 2× 用 `--tile_size 256 --tile_overlap 64 --frame_chunk_size 50 --keep_models_on_cpu`（128/24 出网格），完成后 `ffprobe nb_frames` 核帧数并用 `-map 0:v -map 1:a:0` 回灌原音轨。
+- 用核心自带的 SeedVR2 节点时两个要选的地方（一条 Mac 上的练习流水线 `ZXBBT/AI_short_drama` 的 ×2 对比，480×864 → 960×1728 和 864×480 → 1728×960，**只比了静帧**，没有在这里重做）：① 模型——3B 在树叶里加出闪点、鼻尖多一层油光，7B sharp 干净，多花的时间只有几十秒（时间大头是分块解码，两档一样）；② 颜色——官方模板里 `SeedVR2PostProcessing` 的 `color_correction_method` 存的是 `none`，画面变暖、反差变大，改成 `lab` 回到原片的反差和色相（0.37.2 的源码里这一项本来的默认值就是 `lab`，选项是 `lab` / `wavelet` / `adain` / `none`）。两档的相邻帧差异都比原片高约两成：静帧好看不等于动起来不闪，放大后要整条播一遍。
 
 ## 6. 可控性
 

@@ -110,6 +110,41 @@ def check_scripts() -> None:
         if r.returncode != 0 or "usage" not in (r.stdout + r.stderr).lower():
             bad.append(f"{f.name} --help: rc {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-160:]}")
     record(f"--help of {len(tops)} scripts", bad)
+    # The self-check is one long main(): a block that reuses the name of the parsed options ("for seg, (a, b) in ...")
+    # passes every check and then ends in a traceback at "if a.keep:". Found by the whole run; named here so the fast
+    # audit says it too.
+    bad = []
+    main_fn = next((n for n in ast.parse((SCRIPTS / "selfcheck.py").read_text(encoding="utf-8")).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "main"), None)
+    if main_fn is None:
+        bad.append("selfcheck.py has no main()")
+    else:
+        parsed = [tg.id for st in main_fn.body if isinstance(st, ast.Assign) and isinstance(st.value, ast.Call)
+                  and isinstance(st.value.func, ast.Attribute) and st.value.func.attr == "parse_args"
+                  for tg in st.targets if isinstance(tg, ast.Name)]
+        stores: dict[str, list[int]] = {}
+
+        class Own(ast.NodeVisitor):                 # names bound in main() itself, not in what it defines
+            def visit_FunctionDef(self, n): pass
+            def visit_Lambda(self, n): pass
+            def visit_ListComp(self, n): pass
+            visit_AsyncFunctionDef = visit_FunctionDef
+            visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
+
+            def visit_Name(self, n):
+                if isinstance(n.ctx, ast.Store):
+                    stores.setdefault(n.id, []).append(n.lineno)
+
+        for st in main_fn.body:
+            Own().visit(st)
+        if not parsed:
+            bad.append("selfcheck.py: main() does not parse its options into a name")
+        for name in parsed:
+            again = stores.get(name, [])[1:]
+            if again:
+                bad.append(f"selfcheck.py: main() binds the name of its parsed options ({name}) again at line "
+                           f"{', '.join(map(str, again[:5]))} - the run would end in a traceback after its last check")
+    record("the self-check's main body leaves its parsed options alone", bad)
 
 
 def check_named_files() -> None:

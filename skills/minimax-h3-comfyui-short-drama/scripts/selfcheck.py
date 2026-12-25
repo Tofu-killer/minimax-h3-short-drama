@@ -3499,10 +3499,10 @@ def main():
                 return dict({"index": i, "start": start, "framing": "a medium shot of the room", "camera": "The camera holds a static shot.",
                              "action": action}, **more)
 
-            def part(sid, people, shots):
-                return {"id": sid, "duration": 4 * len(shots), "scene_id": "room", "character_ids": people,
-                        "soundscape": "A steady hum fills the room.", "continuity": "Hero stands by the window.",
-                        "end_state": "Hero stands by the window, facing the door.", "shots": shots}
+            def part(sid, people, shots, **more):
+                return dict({"id": sid, "duration": 4 * len(shots), "scene_id": "room", "character_ids": people,
+                             "soundscape": "A steady hum fills the room.", "continuity": "Hero stands by the window.",
+                             "end_state": "Hero stands by the window, facing the door.", "shots": shots}, **more)
             worded = json.loads(json.dumps(ep))
             worded["characters"].append({"id": "anna", "name": "Anna", "identity_phrase": "a short woman in a red scarf",
                                          "reference_images": ["bible/face.png"]})
@@ -3519,7 +3519,42 @@ def main():
                                        said_of(3, 8.0, "Hero walks into the room, away from the camera, and stops at the table.")]),
                 part("n02", ["hero", "anna"], [said_of(1, 0, "Two figures stand at the window, Hero on the left and Anna on the right."),
                                                said_of(2, 4.0, "Anna trips on the step and falls to her knees beside the table."),
-                                               said_of(3, 8.0, "Anna's cheeks flush a faint warm pink as she looks down; the lamp behind her turns red.")])]
+                                               said_of(3, 8.0, "Anna's cheeks flush a faint warm pink as she looks down; the lamp behind her turns red.")]),
+                # nobody has a line in these two: a word of speaking is named where it stands, and a mouth, a loudspeaker,
+                # an answer on a wall, an old saying and a hand that calls a taxi are no speaking
+                part("w03", ["hero", "anna"], [said_of(1, 0, "Hero whispers something to himself at the window."),
+                                               said_of(2, 4.0, "Anna folds the letter.", performance="She is mouthing a name, her eyes on the page."),
+                                               said_of(3, 8.0, "Hero turns to Anna and tells her to leave.")]),
+                part("n03", ["hero", "anna"], [said_of(1, 0, "Hero presses his lips together and nods at the loudspeaker on the wall; the corners of his mouth lift."),
+                                               said_of(2, 4.0, "Anna reads the old saying carved over the door; the answer is written under it."),
+                                               said_of(3, 8.0, "Hero calls a taxi with one raised hand while Anna listens with her mouth closed.")]),
+                # a thing that changes hands is named; put down and picked up, a walk past a table, hands lifted to a face
+                # and a look that is given are not
+                part("w04", ["hero", "anna"], [said_of(1, 0, "Hero hands the letter to Anna."),
+                                               said_of(2, 4.0, "Anna reads it, then passes him the cup from the sill."),
+                                               said_of(3, 8.0, "Hero drinks and hands it over again.")]),
+                part("n04", ["hero", "anna"], [said_of(1, 0, "Hero sets the letter on the table; Anna picks it up."),
+                                               said_of(2, 4.0, "Anna passes the table to her left and lifts her hands to her face."),
+                                               # with a line of its own the shot is not this hint's business (every run
+                                               # names "says" there, section 5e of the storyboard reference)
+                                               said_of(3, 8.0, "Hero gives her a long look, says it under his breath and gives the door a push.",
+                                                       dialogue=[{"speaker": "hero", "language": "Chinese", "text": "走吧。"}])]),
+                # nobody has a line: a sound of the voice in the segment's sound and in a shot's own sound is named, and
+                # so is a mouth that opens. The wind that sighs, a fridge that hums, the murmur of traffic and a mouth
+                # that stays closed are left alone - and so is laughter beside a line, where a voice is at work anyway
+                part("w05", ["hero", "anna"], [said_of(1, 0, "Anna stares at the door, her mouth half open."),
+                                               said_of(2, 4.0, "Hero puts the cup down.", sound_cue="A muffled sob behind the wall."),
+                                               said_of(3, 8.0, "Anna turns to the window.")],
+                     soundscape="Heavy breathing and the hum of the refrigerator fill the kitchen."),
+                part("n05", ["hero", "anna"], [said_of(1, 0, "Anna stares at the door, her lips pressed together."),
+                                               said_of(2, 4.0, "Hero puts the cup down.", sound_cue="The radiator coughs twice."),
+                                               said_of(3, 8.0, "Anna turns to the window.")],
+                     soundscape="The wind sighs in the pines; a refrigerator hums in the corner and the murmur of traffic rises from the street."),
+                part("n06", ["hero", "anna"], [said_of(1, 0, "Anna stares at the door."),
+                                               said_of(2, 4.0, "Hero puts the cup down, his mouth half open.",
+                                                       dialogue=[{"speaker": "hero", "language": "Chinese", "text": "你听。"}]),
+                                               said_of(3, 8.0, "Anna turns to the window.")],
+                     soundscape="Quiet laughter from the next table.")]
             (work / "ep_wording.json").write_text(json.dumps(worded, ensure_ascii=False, indent=1), encoding="utf-8")
             r = run([sys.executable, str(HERE / "validate_episode.py"), "ep_wording.json", "--rhythm"], work)
             lines = [ln.split("wording - ", 1)[1] for ln in r.stdout.splitlines() if " ~ wording - " in ln]
@@ -3529,23 +3564,131 @@ def main():
                     'segment w01 shot 3: "walks into the room" - the shot does not say which way that is for the camera',
                     "segment w02 shot 1: 3 fast actions in one shot (fall, kick, slip)",
                     'segment w02 shot 2: "Anna goes pale" - a colour named on skin',
-                    'segment w02 shot 3: "colour drains from his face" - a colour named on skin')
+                    'segment w02 shot 3: "colour drains from his face" - a colour named on skin',
+                    'segment w03 shot 1: "whispers" - a word of speaking in a shot that has no line',
+                    'segment w03 shot 2: "mouthing" - a word of speaking in a shot that has no line',
+                    'segment w03 shot 3: "tells" - a word of speaking in a shot that has no line',
+                    'segment w04 shot 1: "hands the letter to Anna" - a thing that goes from one hand into another',
+                    'segment w04 shot 2: "passes him the cup" - a thing that goes from one hand into another',
+                    'segment w04 shot 3: "hands it over" - a thing that goes from one hand into another',
+                    'segment w05 shot 1: "mouth half open" - an open or moving mouth in a shot that has no line',
+                    'segment w05 soundscape: "Heavy breathing" - a sound of the voice in a segment in which nobody has a line',
+                    'segment w05 shot 2 sound_cue: "sob" - a sound of the voice in a segment in which nobody has a line')
             missed = [w for w in want if not any(ln.startswith(w) for ln in lines)]
             extra = [ln[:70] for ln in lines if not any(ln.startswith(w) for w in want)]
             unsourced = [ln[:50] for ln in lines if "not measured here" not in ln]
             plain = run([sys.executable, str(HERE / "validate_episode.py"), "ep_wording.json"], work)
-            calm = run([sys.executable, str(HERE / "validate_episode.py"), "ep.json", "--rhythm"], work)
+            # the small project's own storyboard asks for "a soft breath" in its last segment, where nobody has a line:
+            # that one line is what it gets, and nothing once the breath is out of the sound
+            base = run([sys.executable, str(HERE / "validate_episode.py"), "ep.json", "--rhythm"], work)
+            base_lines = [ln for ln in base.stdout.splitlines() if "wording - " in ln]
+            quiet = json.loads(json.dumps(ep))
+            quiet["segments"][2]["soundscape"] = "The hum fades."
+            (work / "ep_quiet.json").write_text(json.dumps(quiet, ensure_ascii=False, indent=1), encoding="utf-8")
+            calm = run([sys.executable, str(HERE / "validate_episode.py"), "ep_quiet.json", "--rhythm"], work)
             good = not missed and not extra and not unsourced and "wording" not in plain.stdout \
+                and len(base_lines) == 1 and 'segment s03 soundscape: "breath" - a sound of the voice' in base_lines[0] \
                 and "wording check: no findings" in calm.stdout and "wording check" not in r.stdout and r.returncode == plain.returncode
             record("validate_episode.py --rhythm (words that come out as something else: a colour named on skin, eyes that light up, "
-                   "people who are in no list, three fast actions in a shot, a way through a door without its direction - and "
-                   "coloured light on a face, eyes on a glowing screen, two listed people, a stated direction, two actions are left "
-                   "alone; every line names where the rule comes from)", "PASS" if good else "FAIL",
+                   "people who are in no list, three fast actions in a shot, a way through a door without its direction, a word of "
+                   "speaking or an open mouth in a shot without a line, a sound of the voice in a segment without lines, a thing "
+                   "handed from one person to another - and coloured light on a face, eyes on a glowing screen, two listed people, "
+                   "a stated direction, two actions, a mouth that only closes, the wind that sighs, laughter beside a line, a thing "
+                   "put down and picked up are left alone; every line names where the rule comes from)",
+                   "PASS" if good else "FAIL",
                    "" if good else f"not reported {missed}, reported without cause {extra}, without the source {unsourced}; without "
                                    f"--rhythm: {[ln[:60] for ln in plain.stdout.splitlines() if 'wording' in ln]}; the base storyboard: "
+                                   f"{[ln[:70] for ln in base_lines]}; without its breath: "
                                    f"{[ln[:60] for ln in calm.stdout.splitlines() if 'wording' in ln]}; exit {r.returncode} / {plain.returncode}")
         except Exception as e:  # noqa: BLE001
             record("validate_episode.py --rhythm (words that come out as something else)", "FAIL", f"{type(e).__name__}: {e}")
+
+        # what every run says about a spoken shot and about a state that is handed on: speaking named a second time beside a
+        # line, a spoken shot under three seconds, a place in one camera's picture inside a state - and none of them once the
+        # shot only describes the body, lasts three seconds and the state names a place in the room
+        try:
+            def said(board):
+                (work / "ep_spoken.json").write_text(json.dumps(board, ensure_ascii=False, indent=1), encoding="utf-8")
+                r = run([sys.executable, str(HERE / "validate_episode.py"), "ep_spoken.json"], work)
+                return r.returncode, [ln[3:] for ln in r.stdout.splitlines() if ln.startswith(" ~ ")]
+            spoken = json.loads(json.dumps(ep))
+            spoken["segments"][1]["shots"][1]["start"] = 4.0                     # the line's shot now runs from 4.0 s to the end of the 158 generated frames
+            spoken["segments"][1]["shots"][1]["dialogue"][0]["text"] = "开始吧，” "  # the sentence goes on in the next segment (a closing quote hides nothing)
+            code1, lines1 = said(spoken)
+            want = ('segment s02 shot 2 action: "speaks" - the line is written by the dialogue field',
+                    "segment s02 shot 2: a shot with a line lasts 2.6s - give a spoken shot at least 3 s",
+                    'segment s02: the last line of the segment ends on "，" ("…开始吧，") - a sentence that goes on in the next segment',
+                    'segment s01 end_state: "at frame centre" is a place in one camera\'s picture',
+                    'segment s02 continuity: "at frame centre" is a place in one camera\'s picture',
+                    'segment s03 end_state: "at frame left" is a place in one camera\'s picture')
+            missed = [w for w in want if not any(ln.startswith(w) for ln in lines1)]
+            clean = json.loads(json.dumps(ep))
+            clean["segments"][1]["shots"][1]["action"] = "Hero sits down and looks into the lens, his hands on his knees."
+            for seg, (handed_on, ends_as) in zip(clean["segments"], (("Opening segment: establish the room and the grey coat.", "Hero stands at the window, facing it, hands at his sides."),
+                                                       ("Hero stands at the window, facing it, hands at his sides.", "Hero sits on the chair by the door, facing the window."),
+                                                       ("Hero sits on the chair by the door, facing the window.", "Hero sits still on the chair by the door, eyes closed."))):
+                seg["continuity"], seg["end_state"] = handed_on, ends_as
+            code2, lines2 = said(clean)
+            left = [ln[:60] for ln in lines2 if "the line is written by the dialogue field" in ln or "a shot with a line lasts" in ln
+                    or "is a place in one camera" in ln or "the last line of the segment ends on" in ln]
+            code3 = 0
+            for text in ("开始吧。”", "开始吧——"):                                 # a quoted whole sentence; a speaker who is cut off
+                closed = json.loads(json.dumps(clean))
+                closed["segments"][1]["shots"][1]["dialogue"][0]["text"] = text
+                code, lines3 = said(closed)
+                code3 = code3 or code
+                left += [ln[:60] for ln in lines3 if "the last line of the segment ends on" in ln]
+            good = not missed and not left and code1 == code2 == code3 == 0
+            record("validate_episode.py (what every run says about a spoken shot and a state that is handed on: speaking named a "
+                   "second time beside a line, a spoken shot under three seconds, a segment whose last line stops on a comma, a "
+                   "place in one camera's picture inside a state - and none of it for a shot that describes the body, lasts three "
+                   "seconds, a line that ends as a sentence and a state that names a place in the room)", "PASS" if good else "FAIL",
+                   "" if good else f"not reported {missed}; still reported on the clean storyboard {left}; exit {code1} / {code2} / {code3}")
+        except Exception as e:  # noqa: BLE001
+            record("validate_episode.py (what every run says about a spoken shot and a state that is handed on)", "FAIL", f"{type(e).__name__}: {e}")
+
+        # the clean-plate sentence against subtitles the model draws: in the style line it reaches the prompt before
+        # [Shot 1] and the linter lets exactly that sentence pass there; a negation written right behind it is still named,
+        # the same sentence moved into a shot of a prompt is named, and inside a shot of the storyboard the validator
+        # still calls it a negation
+        try:
+            plate = "clean uncaptioned raw cinema footage, text-free visual frame, no subtitles, no on-screen text, no watermarks"
+
+            def linted(name, style=None, action=None, move=False):
+                board = json.loads(json.dumps(ep))
+                if style:
+                    board["style"] = board["style"] + ", " + style
+                if action:
+                    board["segments"][1]["shots"][0]["action"] += " " + action
+                (work / f"{name}.json").write_text(json.dumps(board, ensure_ascii=False, indent=1), encoding="utf-8")
+                v = run([sys.executable, str(HERE / "validate_episode.py"), f"{name}.json"], work)
+                b = run([sys.executable, str(HERE / "build_prompts.py"), f"{name}.json", "--out", f"prompts_{name}", "--allow-planned"], work)
+                target = work / f"prompts_{name}" / "s02.txt"
+                text = target.read_text(encoding="utf-8") if b.returncode == 0 else ""
+                if move and text:                           # a prompt edited by hand: the sentence now stands inside [Shot 2]
+                    target.write_text(text.replace(", " + plate, "").replace("\n[Shot 2] ", "\n[Shot 2] Clean" + plate[5:] + ". ", 1),
+                                      encoding="utf-8")
+                lint = run([sys.executable, str(HERE / "lint_prompt.py"), f"prompts_{name}/s02.txt"], work)
+                return v.stdout, text, [ln for ln in lint.stdout.splitlines() if ln.startswith("WARN  negation:")]
+            v1, text1, lint1 = linted("ep_plate", style=plate)
+            v2, text2, lint2 = linted("ep_plate_music", style=plate + ", no background music")
+            v3, text3, lint3 = linted("ep_plate_shot", action="There are no subtitles, no on-screen text, no watermarks.")
+            v4, text4, lint4 = linted("ep_plate_moved", style=plate, move=True)
+            lead = (text1.split("\n[Shot 1] ")[0].splitlines() or [""])[-1]       # the line right before the first shot
+            good = plate in lead and not lint1 and "negation" not in v1 \
+                and len(lint2) == 1 and "no background music" in lint2[0] \
+                and "segment s02 shot 1 action:" in v3 and "a negation tends to be drawn" in v3 \
+                and plate in text4 and len(lint4) >= 1 and "no subtitles" in lint4[0]
+            record("the clean-plate sentence against drawn subtitles (in the style it stands before [Shot 1] and the linter "
+                   "accepts that sentence there; a negation right behind it is named, the sentence moved into a shot is named, "
+                   "and inside a shot of the storyboard the validator still calls it a negation)", "PASS" if good else "FAIL",
+                   "" if good else f"before [Shot 1]: {plate in lead}; lint of the plate: {[ln[:80] for ln in lint1]}; of the plate and "
+                                   f"'no background music': {[ln[:110] for ln in lint2]}; of the sentence inside [Shot 2]: "
+                                   f"{[ln[:80] for ln in lint4]}; validator on the shot: "
+                                   f"{[ln[:90] for ln in v3.splitlines() if 'negation' in ln]}; on the style: "
+                                   f"{[ln[:90] for ln in v1.splitlines() if 'negation' in ln]}")
+        except Exception as e:  # noqa: BLE001
+            record("the clean-plate sentence against drawn subtitles", "FAIL", f"{type(e).__name__}: {e}")
 
         # the setup check reads a server's own answers: an old CUDA build, a loading flag, a node pack that is not installed,
         # a model file that is missing or sits one folder too deep must each be named

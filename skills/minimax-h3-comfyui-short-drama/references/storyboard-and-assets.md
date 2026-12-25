@@ -136,13 +136,59 @@ schema 必填：`id`, `duration`, `scene_id`, `character_ids`, `shots[]`（景�
 | `"Two hooded figures" - people who are in no list of this segment` | 这一段只绑了 0–1 个角色，镜头文字里却有 `two / three / four / several / multiple` + 人影类的词（`figures`、`silhouettes`、`strangers`、`intruders`、`guards`、`men`、`women`），或 `a stranger / an intruder / a hooded figure / a masked man` | 要出现在画面里的人就登记成角色、配图；不登记的留在画外（墙上的影子、门外的声音） |
 | `3 fast actions in one shot (fall, kick, slip)` | 一镜的 `action` 里有三个以上不同的快动作词（`slip`、`slide`、`trip`、`fall`、`lunge`、`stumble`、`fly`、`scatter`、`catch`、`spin`、`throw`、`kick`、`fling`） | 一镜一个动作，其余各开一镜 |
 | `"walks into the room" - the shot does not say which way that is for the camera` | 人走进 / 走出 / 穿过门、电梯、车、房间、走廊，而这一镜的景别、运镜、动作里都没有相对机位的方向 | 写 `away from the camera`、`toward the camera` 或 `seen from behind` |
+| `"hands the letter to Anna" - a thing that goes from one hand into another` | 一镜的 `action` 里有人把东西直接交到另一个人手上：`hands / passes / gives` + 物 + `to` + 人（`{占位符}`、角色表里的名字、`him / her / them`），`hands / passes` + 人 + 物，或 `hands it over`；`passes the table to her left`、`lifts her hands to her face`、`gives her a long look` 不算 | 改成「放下、再拿起」：`sets it on the table; she picks it up` |
+| `"whispers" - a word of speaking in a shot that has no line` | **这一镜没有台词**，`action` / `performance` 里却有说话类的词：`speaks`、`says`、`talks`、`tells`、`asks`、`replies`、`answers`、`whispers`、`murmurs`、`mutters`、`mouthing`、`mouths the words`、`recites`、`shouts`、`yells`、`calls out`、`sings`、`chats`、`argues`；名词 `mouth`、`loudspeaker`、`calls a taxi`、`the saying on the wall` 不算 | 要他说话就把那句话写成这一镜的台词；不要他说话就只写身体做了什么（`leans to his ear`、`presses her lips together`） |
+| `"mouth half open" - an open or moving mouth in a shot that has no line` | **这一镜没有台词**，却写了张着或在动的嘴：`mouth (half / wide) open`、`her mouth opens`、`opens his mouth`、`open-mouthed`、`mouth agape`、`his jaw drops`、`lips part`、`lips moving`；`the corners of his mouth lift`、`her mouth closed`、`presses his lips together` 不算 | 把嘴写成闭着的（`his lips pressed together`），或者给这一镜一句台词 |
+| `soundscape: "Heavy breathing" - a sound of the voice in a segment in which nobody has a line` | **整段没有一句台词**，这一段的 `soundscape` 或某一镜的 `sound_cue` 却点了人声类的声音：`breathing`、`a breath`、`panting`、`sigh`、`muttering`、`mumbling`、`laughter`、`giggle`、`chuckle`、`cough`、`gasp`、`sob`、`whisper`、`murmur`、`chatter`、`humming`、`scream`、`shout`、`yell`、`cheer`、`wail`、`groan`、`voices`；风声水声车流和机器不算（`the wind sighs`、`the murmur of traffic`、`a refrigerator hums`、`the radiator coughs`、`a steady hum`）；段里有台词时不查 | 把它从声音栏里拿掉，这个声音放到剪辑里铺（剪辑单里这一段的 `nondialogue` 文件，或者这个场景的环境声底——`qc-and-assembly.md` §3 的字段表、`audio-and-post.md` §2）；或者留着，但这一段的每条片段都要听一遍——`qc_dialogue.py` 的 `unexpected_speech` 会点出无台词段里听得出词的人声；含糊的咕哝识别器不一定给得出词，它就不一定报 |
 
 依据和边界：
 
-- **五条全部来自 `egguy886/h3-drama-kit`（MIT）给自己的分镜做编译前检查的规则**（`templates/project/plans/defect_rules.py`、`plans/pw.py`），是那位作者在云端竖屏短剧（一部现代都市、一部古装武打）上看片返工攒出来的。**本仓库没有在 H3 上验证过其中任何一条**，每一行提示里都写着 `not measured here`。
+- **前五条全部来自 `egguy886/h3-drama-kit`（MIT）给自己的分镜做编译前检查的规则**（`templates/project/plans/defect_rules.py`、`plans/pw.py`），是那位作者在云端竖屏短剧（一部现代都市、一部古装武打）上看片返工攒出来的。**本仓库没有在 H3 上验证过其中任何一条**，每一行提示里都写着 `not measured here`。
 - 他那边写了后果的只有两条：皮肤发红「会画成皮炎红斑」；没挂角色图却写了人影，「H3 会凭空造黑衣人」。另外三条在他的规则里只有改法，没有写不改会怎样。
+- **「手递手」来自 `forest-laoli-h3` v3.1.0 的机检 H42（MIT）**：作者的说法是手对手直接递接「易手部穿模」，处方是「落地放置式」。他的正则只认十几种道具名；这里不看是什么东西、只看句式。**「没有台词却写了说话」来自 `zmbeacon/minimax-h3-drama-studio`（MIT）**：它的流水线在渲染「纯音效镜头」前把 `mouthing / silently reciting / whispering / muttering / speaking softly / talking to herself` 从画面描述里删掉，理由是「否则 H3 音频分支会脑补怪异杂音」。这里不替你删，只提示。两条同样**没有在这里验证过**。
+- **「张嘴」和「声音栏里的人声」来自 `gomy888/local-h3-short-drama`（MIT）的 `scripts/nodlg-voice-scan.mjs` 和它的事故记录 2.16**：那条流水线（本地 Intel 显卡、10 秒一镜、三个交付过的项目）在没有台词的镜上写了 `heavy breathing`，出来的不是喘息而是一整段听不懂的话；脚本头上写着「实测 4 镜里 3 镜」。它在后期把这段人声压掉，结果是「嘴在动、没声音」被观众报了回来，于是定了三条：无台词镜不给发声线索、不写张嘴的动作、不写情绪词。前两条做成了这里的提示，词表比它的宽一些（它没有列 `scream`、`shout`、`cheer`、`whisper`、`murmur` 这几类，`voice` 只认 `a low / quiet / soft voice`；它还单列了开着的电视——`television muttering` 一类，这里靠 `muttering`、`murmuring`、`chatter`、`voices` 这些词带到），排除项也是这里自己写的。第三条（它的事故记录 2.20）没有做成机检——它的情绪词表（`beam`、`grin`、`laugh`、`wide-eyed`、`shock`、`astonished`、`in disbelief` 一类）在它那边会带出大张的嘴，但这些词在反应镜里太常见，和 §5b 的写法也冲突：**无台词的反应镜里用了这类词，就把那条片段的脸放大逐帧看一遍嘴**。同样**没有在这里验证过**：它的提示词格式和这里的六段式不同，模型是同一个。
 - 正则只认英文、只认上面列的那些词，漏报多于误报；读到一行觉得不适用（比如妆面本来就该苍白），不用改。
 - 上游还有十几条更窄的规则没有做成机检，列在 `pitfalls.md`「写法级的缺陷词」里；读的记录在 `docs/13-github-survey/19-h3-drama-kit-example-project-2026-12-25.md`。
+
+## 5e. 不加任何开关也会说的四条（` ~ ` 开头，不改变退出码）
+
+| 它说什么 | 什么时候出现 | 怎么改 |
+|----------|--------------|--------|
+| `"speaks" - the line is written by the dialogue field` | **有台词的镜**，`action` / `performance` 里又写了一遍说话（`speaks`、`says`、`talks`、`whispers`、`shouts` 这类） | 台词已经由 `dialogue` 写进提示词；这里只写身体做了什么（`leans forward`、`his jaw tightens`） |
+| `a shot with a line lasts 2.6s - give a spoken shot at least 3 s` | 有台词的镜在生成出来的片段里不足 3 秒（按实际帧数算：6 s 的段生成 158 帧 = 6.58 s，最后一镜算到片段结束） | 把这一镜的 `start` 往前挪，或把台词放进更长的镜 |
+| `the last line of the segment ends on "，"` | 一段的最后一句台词停在逗号、顿号、分号或冒号上——这句话要到下一段才说完（停在破折号上、被人打断的半句话不算，那是有意的） | 让每一段在整句上结束，或者把切点挪到句子说完的地方。出处是 `forest-laoli-h3` 的 C10 / H39（MIT）：每个生成单元各自出声，「逗号悬空跨镜」的那句话尾巴会被吞；它另给了一条估算——台词字数 ÷ 3.5 + 逗号数 × 0.25 s + 动作前摇 0.8 s + 闭口余量 0.6 s 不超过这一段的时长（本 skill 的时长检查用的是字数 ÷ 4.5 + 2 s）。**没有在这里验证过** |
+| `"at frame centre" is a place in one camera's picture` | `end_state` / `continuity` 里用了画面坐标（`at frame left`、`in the foreground` 这类） | 交接状态写房间里的位置（`by the window`、`on the chair by the door`）：下一段的机位不一样，画面左边就不是同一个地方 |
+
+## 5f. 多人同框、无台词的镜、带字的表面：一条本地流水线的事故记录
+
+来源是 `gomy888/local-h3-short-drama`（MIT）：一套本地 H3 的生产 skill，背后是三个交付过的项目（101 集 / 909 镜、17 集、9 集 / 81 镜），事故记录里每条都写着哪一镜、渲了几版、怎么定位的。**它的条件和这里不一样**：Intel 显卡、10 秒一镜的单镜提示词、自己的字段格式（`Cast:` / `Layout:` / `Camera:` 行），不是官方六段式；ComfyUI 是 0.34.0。下面每一条都是它的实测，**没有在这里重做过**——当成「出了这种毛病先查什么」来用，不是当成规则背。读的记录在 `docs/13-github-survey/21-local-h3-production-skill-and-four-more-2026-12-25.md`。
+
+**多人同框**
+
+- **画面里多出一个一模一样的人、或者一颗没有身体的头**：先看渲染用的参考图是不是多视图卡。它的角色卡上同一个人出现 4–5 次，「H3 照着参考图的数量把人放进画面」；`no duplicated face` 这类否定句挡不住，换成从同一张卡里裁出来的单张正面全身就好了。这里本来就要求单人单视图（§3），这是不能破例的又一个理由。
+- **两个人长成同一张脸，另一个人不见了**：先查顺序。在它的格式里，第 N 张角色图配给「动作段里第 N 个被写到的人」；它有一组干净的对照——同一集、同一场景、同样的镜头，只有「参考图顺序和文字里出场顺序是否一致」不同，一条对、一条错——加 `there is no second boy` 没有用。这里的六段式每个 `<Subject N>` 有自己的标签和图，这条不一定适用；但遇到同样的症状，把这一段 `character_ids` 的顺序改成和第一镜里先后写到的顺序一致，是不花 GPU 的第一步。
+- **每个人只「定位」一次**：位置和姿态写一遍，之后用代词，第二个动作用 `and he …` 接在同一句里。同一个人在一镜里被写了两处位置（先 `the … schoolboy … on the left of the pair`，后面又 `the boy leans forward on his toes to look at the banknotes …`），它那边渲成了两个男孩；只被写了一次的妈妈没有被复制。
+- **不拿集合词当方位参照**：`on the left of the pair`、`between the two of them`、`in front of them`——画面里还没有「这一对」，模型先造出一对。用具名互指（`the boy` ↔ `the woman`）。集合词只留在约束句里（`both of them are visible together in one frame`）。文字里出现的人数必须等于这一段在场的人数（它的两人镜里写了 `all four of them`）。
+- **「人多 + 同一个表情 + 脸占满画面」三样同时出现**（三人大特写，`identical astonished expressions`）渲出了第四个人，人数句和禁复制句都在也没用；只改一样（只换景别、只换焦点）还是复制。一起改才行：站位分开写、表情分开写、景别放到中景、焦点落在道具上而不是「三张脸」上。
+- **大块、轮廓独特的单品**（白围裙、红围巾、格子衫、校服）容易被单独复制成画面边缘的半个人：写明这件东西只有一件、穿在谁身上，写明画面左右边缘是空墙，把景别收紧。
+- **手势不要用道具名**：石头剪刀布写成 `scissors` / `paper`，出来的是一把真剪刀在剪一张纸。写指型（`a V shape made of two spread fingers`、`an open flat palm`），并写明手里没有东西。
+
+**无台词的镜**
+
+- 它的三条：不给发声线索、不写张嘴的动作、不写情绪词——前两条是 §5d 的两行提示，第三条见 §5d「依据和边界」。
+- **看得见的正脸在无台词镜里还是会「说话」**：同一镜它连换三套写法（集合闭口句；雕像式定格加逐人的唇线描述；再加整镜时间域的闭口句和锁死机位），脸部放大带 60 格里仍有约 40 格在张嘴。确定有效的只有让脸读不出来：背影，远到头只有几十个像素，或者把主体换成手和道具的特写。
+- 验这一条要把脸放大，每 4–8 帧一格看；整帧的联络表缩小之后判不了嘴型。
+
+**带字的表面**（书架、书脊、书封、黑板、公告栏、试卷、包装、标签、路牌、手机屏、钞票）
+
+- 写 `no writing` 对书没有用，管用的是构图：不进画；小到读不出；背对镜头（手机背面朝镜头，书封折在下面只露内页）。背景里的书架也算。它的记录前后不一样——早一条写着这类句子在一块黑板和一本书的封面上「已验证有效」，晚一条是书脊、书封、黑板三镜「3/3 全部失败」，结论改成「句子照写，但只当加分项，不能当保证」。这里的模型没有负向分支，`no X` 本来就不写（`prompt-format.md` §0），所以只剩构图这一条。
+- 没有参考图的道具会被配上自造的界面（手机屏上的数字和彩色按钮）。道具图上被抹平的那块字，到了正面大特写里模型会自己补上，补出来的是乱码——道具图干净不等于安全，要它小或者斜。
+- 判定办法：先量那行字在交付帧里的大小，高不到 10 px 或总长不到 80 px 的放过；够大的裁出来放大 4–8 倍——读得出字形（汉字、字母串、数字、实心方块）就是缺陷，只有灰糊的笔画可以接受。
+- 这类字机检抓不住：它做过一个通用的伪文字检测，暖气片、窗棂、远处楼房的窗比伪文字更像文字，放弃了。所以写分镜时就把含这些表面的镜头记下来，出片后逐镜看（它的 4 集 36 个这样的镜头里 3 个中招）。局部、成排、不动的字它用自己项目里的一个矩形修补脚本在后期抹掉（那个脚本不在它公开的仓库里，这里也没有对应的工具——要抹就在剪映里盖，没有试过）；满屏的换构图重拍。
+
+**镜头**
+
+- 它每一镜都写一句锁机位的话（`the camera is completely locked off and never moves or zooms at any time, the framing and the lighting stay identical in every single frame`）。起因是一个只写了景别和焦段的 10 秒镜，画面自己换了四次取景（过肩中景 → 窗边空镜 → 侧面近景 → 回到中景），人物的表演跟着变。这里一段有几镜、切点写着时间，模型多切或少切由 `qc_probe.py` 的「镜头数与分镜不符」报出来；固定镜头的 `camera` 照 `camera-and-performance.md` 写静止即可，不必照抄那一句。
 
 ## 6. 风格包
 

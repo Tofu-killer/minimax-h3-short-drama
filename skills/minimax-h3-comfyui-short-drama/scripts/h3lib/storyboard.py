@@ -1100,6 +1100,50 @@ _GOES_THROUGH = re.compile(r"\b(?:walk|step|stride|run|rush|hurr(?:y|ie)|go|come
                            r"[^.;]{0,40}?\b(?:elevator|lift|door|doorway|car|room|corridor|hallway|hall|gate)\b", re.I)
 _CAMERA_SIDE = re.compile(r"\btowards? the camera\b|\baway from the camera\b|\bfrom behind\b|\bback to the camera\b|\bfacing the camera\b"
                           r"|\bseen from\b|\bcamera (?:inside|behind|in front|outside)\b|\bover the shoulder\b", re.I)
+# a word of speaking in a shot that has no line ("mouth" the noun, "speaker" the box and "calls a taxi" are none)
+_UNWRITTEN_SPEECH = re.compile(
+    r"\b(?:speak(?:s|ing)?|sa(?:y|ys)|(?<!the )(?<!a )(?<!old )saying|talk(?:s|ing)?|tell(?:s|ing)?|ask(?:s|ing)?|repl(?:y|ies|ying)|"
+    r"answer(?:s|ing)|"
+    r"whisper(?:s|ing)?|murmur(?:s|ing)?|mutter(?:s|ing)?|mouthing|mouths (?:the|a|an|his|her|their|something|silent)\b[^.;,]{0,12}|"
+    r"recit(?:e|es|ing)|shout(?:s|ing)?|yell(?:s|ing)?|call(?:s|ing)? out|sing(?:s|ing)?|chat(?:s|ting)?|argu(?:e|es|ing))\b", re.I)
+
+
+SPEECH_SOURCE = ("another H3 pipeline, minimax-h3-drama-studio, strips such words from the shots it renders without speech "
+                 "and calls what they bring \"ghost speech\"; not measured here")
+# an open or a moving mouth in a shot that has no line ("the corners of his mouth lift" and "her mouth closed" are none)
+_OPEN_MOUTH = re.compile(
+    r"\b(?:mouths?\s+(?:(?:half|wide|slightly|still)\s+)?(?:open(?:s|ed|ing)?|agape|moving)\b|mouth\s+(?:falls|drops|hangs)\s+open\b|"
+    r"opens?\s+(?:his|her|their)\s+mouths?\b|open[- ]mouthed\b|jaw\s+(?:drops|falls|hangs)\b|lips\s+(?:part(?:s|ed|ing)?|(?:still\s+)?moving)\b)", re.I)
+MOUTH_SOURCE = ("another H3 pipeline, local-h3-short-drama, keeps open mouths out of its shots without a line: a voice the model "
+                "adds there is removed in the edit, and then a mouth moves and nothing is heard; not measured here")
+# a sound of the voice asked for in the sound of a segment in which nobody has a line; the wind that sighs, the murmur
+# of traffic and the fridge that hums are none
+_NOT_A_VOICE = re.compile(
+    r"\b(?:whisper|murmur|sigh|chatter|cough|breath|hiss|moan|groan)(?:s|ing)?\s+of\s+(?:the\s+|a\s+|an\s+)?(?:wind|breeze|water|stream|"
+    r"brook|river|sea|waves?|leaves|rain|traffic|engines?|motors?|radiator|pipes?|city|keys|keyboard|typewriter)\b"
+    r"|\b(?:wind|breeze|draught|draft|engine|motor|radiator|pipes?|kettle|fridge|refrigerator|compressor|fan|vent|air\s+conditioner|"
+    r"machine|computer|generator|door|floorboards?|stairs?|bed|chair)\b[^,;.]{0,24}?\b(?:sigh|whisper|murmur|humm?|cough|breath|pant|chatter|groan|moan)\w*"
+    r"|\bhumming\s+(?:of|from)\s+(?:the\s+|a\s+|an\s+)?\w+", re.I)
+_VOICE_SOUND = re.compile(
+    r"\b(?:(?:heavy|ragged|quick|sharp|shaky|laboured|labored)\s+)?(?:breathing|breaths?|panting|sigh(?:s|ing)?|mutter(?:s|ing|ed)?|"
+    r"mumbl(?:e|es|ing)|laugh(?:s|ter|ing)?|giggl(?:e|es|ing)|chuckl(?:e|es|ing)|cough(?:s|ing)?|gasp(?:s|ing)?|sob(?:s|bing)?|"
+    r"whisper(?:s|ing)?|murmur(?:s|ing)?|chatter(?:ing)?|humming|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|cheer(?:s|ing)?|"
+    r"wail(?:s|ing)?|groan(?:s|ing)?|voices?)\b", re.I)
+VOICE_SOURCE = ("another H3 pipeline, local-h3-short-drama, reports that such cues came out as speech without meaning in 3 of 4 "
+                "shots, not as the sound that was asked for; not measured here")
+# a thing that goes from one hand into another: "hands the letter to her", "passes him the cup", "hands it over" - and not
+# "passes the table to her left", "lifts her hands to her face", "gives her a look"
+_NOT_A_PLACE = r"(?!\w)(?!\s+(?:left|right|side|feet|own|face|ear|lips|mouth|eyes?|chest|shoulders?|hair|neck))"
+HANDOVER_SOURCE = ("a check of another H3 pipeline, forest-laoli-h3 (H42), which expects hands that pass through each other or "
+                   "through the thing; not measured here")
+
+
+def _handover(people: list[str]) -> "re.Pattern":
+    who = rf"(?:\{{\w+\}}|{'|'.join(people)})"
+    word2 = r"(?:\s+(?!(?:from|to|on|in|at|with|and|across|over|under|into|onto|by|for|of|then|while|as)\b)[\w-]+)?"
+    return re.compile(rf"\b(?:hands|passes)\s+{who}\s+(?:the|a|an|his|her|their)\s+[\w-]+{word2}"
+                      rf"|\b(?:hands|passes|gives)\s+(?:the|a|an|his|her|their|it)\b[^.;,]{{0,40}}?\s(?:to|over to|into the hands? of)\s+{who}{_NOT_A_PLACE}"
+                      rf"|\bhands\s+(?:it|them)\s+over\b", re.I)
 
 
 def wording_advice(ep: "Episode") -> list[str]:
@@ -1112,6 +1156,7 @@ def wording_advice(ep: "Episode") -> list[str]:
     # "the screen turns white" is no person: "goes pale" counts after he / she / they, a {placeholder} or a name of the cast
     people = sorted({re.escape(n) for c in ep.characters for n in (c.name, c.name_en) if n} | {"he", "she", "they"}, key=len, reverse=True)
     goes_pale = re.compile(rf"(?:\b(?:{'|'.join(people)})|\}}) {_GOES_PALE}", re.I)
+    handover = _handover([n for n in people if n not in ("he", "she", "they")] + ["him", "her", "them"])
     for seg in ep.segments:
         bound = len(seg.character_ids)
         for sh in seg.shots:
@@ -1143,6 +1188,28 @@ def wording_advice(ep: "Episode") -> list[str]:
             if m and not _CAMERA_SIDE.search(" ".join(x or "" for x in (sh.framing, sh.camera, sh.action))):
                 out.append(f"{where}: \"{m.group(0).strip()}\" - the shot does not say which way that is for the camera; write "
                            f"\"away from the camera\", \"toward the camera\" or \"seen from behind\" ({source})")
+            m = handover.search(sh.action or "")
+            if m:
+                out.append(f"{where}: \"{m.group(0).strip()}\" - a thing that goes from one hand into another "
+                           f"({HANDOVER_SOURCE}). Let it be put down and picked up: \"sets it on the table; she picks it up\"")
+            m = None if sh.dialogue else _UNWRITTEN_SPEECH.search(seen)      # with a line: speech_problems() says it, always
+            if m:
+                out.append(f"{where}: \"{m.group(0).strip()}\" - a word of speaking in a shot that has no line: the sound is "
+                           f"made together with the picture, and a mouth that is told to speak is given a voice with nothing "
+                           f"written for it ({SPEECH_SOURCE}). Write the words as a line of this shot, or write only what the "
+                           f"body does (\"leans to his ear\", \"presses her lips together\")")
+            m = None if sh.dialogue else _OPEN_MOUTH.search(seen)
+            if m:
+                out.append(f"{where}: \"{m.group(0).strip()}\" - an open or moving mouth in a shot that has no line "
+                           f"({MOUTH_SOURCE}). Write the mouth closed (\"his lips pressed together\"), or give the shot its line")
+        if not any(sh.dialogue for sh in seg.shots):
+            for where, text in [(f"segment {seg.id} soundscape", seg.soundscape)] + \
+                               [(f"segment {seg.id} shot {sh.index} sound_cue", sh.sound_cue) for sh in seg.shots]:
+                m = _VOICE_SOUND.search(_NOT_A_VOICE.sub(lambda x: " " * len(x.group(0)), text or ""))
+                if m:
+                    out.append(f"{where}: \"{m.group(0).strip()}\" - a sound of the voice in a segment in which nobody has a line "
+                               f"({VOICE_SOURCE}). Leave it out and lay that sound in the edit, or keep it and listen to every "
+                               f"take of this segment (qc_dialogue.py names speech in a segment without lines)")
     return out
 
 
@@ -1174,6 +1241,11 @@ def state_problems(ep: "Episode") -> list[str]:
     return out
 
 
+_OPEN_END = "，,、；;：:"        # a line that stops here is not finished ("——", a speaker who is cut off, is a choice)
+OPEN_END_SOURCE = ("rule C10 / H39 of another H3 pipeline, forest-laoli-h3: \"a comma left hanging across the cut\" and a tail "
+                   "that is swallowed; not measured here")
+
+
 def speech_problems(ep: "Episode") -> list[str]:
     out = []
     for seg in ep.segments:
@@ -1188,6 +1260,13 @@ def speech_problems(ep: "Episode") -> list[str]:
                 if m:
                     out.append(f"segment {seg.id} shot {sh.index} {name}: WARN \"{m.group(0)}\" - the line is written by the dialogue "
                                f"field; a second mention of speaking invites extra speech. Describe what the body does instead")
+        last = [d for sh in seg.shots for d in sh.dialogue]
+        tail = last[-1].text.rstrip().rstrip("\"'”’」』)） ") if last else ""
+        if tail and tail[-1] in _OPEN_END:
+            out.append(f"segment {seg.id}: WARN the last line of the segment ends on \"{tail[-1]}\" (\"…{tail[-8:]}\") - a sentence "
+                       f"that goes on in the next segment: each segment is made on its own, so the voice there starts a new "
+                       f"sentence and the end of this one is the first thing to be lost ({OPEN_END_SOURCE}). End the segment on "
+                       f"a whole sentence, or move the cut to where the sentence ends")
     return out
 
 

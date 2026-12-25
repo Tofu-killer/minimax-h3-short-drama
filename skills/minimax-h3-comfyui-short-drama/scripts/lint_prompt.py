@@ -45,6 +45,10 @@ NEG = re.compile(r"\b(no|not|never|without|don't|doesn't|do not|does not|avoid|n
 NEG_OK = re.compile(r"with no camera movement whatsoever|no other (item|garment|person|people)|is not transferred|never transfer facial traits"
                     r"|no black letterbox bars"
                     r"|without copying the original signal", re.I)
+# the one sentence against subtitles the model draws: let through in the style sentence only, whole and in this order
+# (references/prompt-format.md section 6). Anything else that is negated beside it is still named.
+PLATE = re.compile(r"(The target video[^\n]*?)clean uncaptioned raw cinema footage, text-free visual frame, no subtitles, "
+                   r"no on-screen text, no watermarks", re.I)
 STILL = re.compile(r"completely still|doing nothing|does not move at all|remains? (perfectly )?motionless", re.I)
 CUT = re.compile(r"\[Shot (\d+)\]\s*(?:At (\d{2}):(\d{2})\.(\d{3}),)?")
 LABEL = re.compile(r"<(Picture|Video|Audio|Subject) (\d+)>")
@@ -214,6 +218,7 @@ def main():
     for f in ("subject_definitions", "retention_analysis"):
         fm = re.search(f + r":(.*?)(?:\n\s*\n|\Z)", text, re.S)
         if fm: neg_scope += " " + fm.group(1)
+    neg_scope = PLATE.sub(r"\1", neg_scope)
     for nm in NEG.finditer(neg_scope):
         ctx = neg_scope[max(0, nm.start() - 40): nm.end() + 40]
         if not NEG_OK.search(ctx): warns.append(f"negation: …{ctx.strip()}…")

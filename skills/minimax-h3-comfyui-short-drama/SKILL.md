@@ -46,6 +46,7 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 | 睡前把整集排上，早上来看 | `local-stack-and-acceleration.md` §5c，`scripts/queue_episode.py` |
 | 某一句想换成自己录的声音 | `audio-and-post.md` §4b（声音能换，嘴形不跟着变） |
 | 角色中途换一身衣服、变老 | `storyboard-and-assets.md` §3「换装与年龄变体」 |
+| 画面里多出一个人、两个人长成一张脸、没台词的镜里嘴在动、书脊和招牌上冒出乱码 | `storyboard-and-assets.md` §5f（别人交付项目里的事故和各自先查什么） |
 | 同一个房间的两段接起来一亮一暗 | `qc-and-assembly.md` §3「同一场的两段接起来一亮一暗」 |
 | 想直接改某一段的提示词文件试一句措辞；或者重建时报 `EDITED BY HAND` | `prompt-format.md` §8b（能改，重建不会覆盖；要留下就写回分镜） |
 | 片头叠剧名和集数、片尾加一张卡、某一段开头打一行字 | `publishing.md` §3，`scripts/add_titles.py` |
@@ -69,7 +70,7 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 7. **CFG 固定 1.0**；Turbo LoRA 用与分辨率匹配的版本（1344×768 用 `_768p_` 版）；shift：默认的 12 / 3 就是模型自带的值，Ref2V 的 LoRA（8 步 v1.1）用它，不用接 shift 节点；FL2V 用 8 步 **v1.0 的 768p 版**，它要 6 / 3（调度器和引导器的 `model` 都要接 shift 节点的输出——附带的 `h3_fl2va*.api.json` 已经接好）。FL2V 8 步 v1.2 不要配 `pruned` 底模：它多改 51 个时间调制层，`pruned` 底模里这些层是另一种存法，挂不上（`comfyui-nodes.md` §1「LoRA 和底模对不对得上」）。各版本的值见 `references/comfyui-nodes.md` §1。
 8. **加速只叠「无损 + 一个蒸馏」**：SageAttention（或 Sol-Attn 稠密核）+ 一个 Turbo/PDD LoRA；不叠加两个蒸馏 LoRA，不把 SageAttention 与 `MiniMaxLowVRAMAttention` 同开（二选一：这台机器上实测同开第一步 693 s；新版 KJNodes 说两者可以配合，没有在这里重新测过之前仍按互斥处理），不在精修档开 Spectrum / BlockSparse 等有损方案。
 9. **先跑一次基线再加东西**：基线 = int8 底模 + Turbo 8 步 + Sage（就是附带的 `h3_ref2va_sage.api.json`）、别的加速全关，用一段固定的提示词记下耗时——固定的那一段取样片的第一段：把它的 `.txt` 和 `.media.json` 复制到 `logs/baseline/`，以后每次都提交这份副本（`comfy_submit.py <工作流> --media logs/baseline/s01.media.json --tag baseline --out takes/baseline --batch 2`，两个 seed，计时看第二条——第一条含冷启动；以后重测换一个 `--seed`，同样的输入会被当成已完成跳过）；之后逐个打开别的加速项，一次只改一个变量。`comfy_submit.py --log logs/takes.csv` 会记下每个 take 的耗时、seed、帧数和设置摘要（分辨率 / 步数 / 模型 / LoRA）；评分自己填在 `score` 列，显存峰值看 ComfyUI 控制台。
-10. **抽卡有上限**：一批 2–3 个 seed（建议值，不是硬上限——用户要 4 个就 4 个，再多时多出来的命中机会抵不上多花的时间）；同一个问题连续两批都在 = 改提示词或分镜，不是继续换 seed。偶发的技术故障（黑场、无声、任务报错）原样重试一次。
+10. **抽卡有上限**：一批 2–3 个 seed（建议值，不是硬上限——用户要 4 个就 4 个，再多时多出来的命中机会抵不上多花的时间）；同一个问题连续两批都在 = 改提示词或分镜，不是继续换 seed——先换构图（景别、角度、人物朝向），再换措辞；毛病只在头尾几帧就在剪辑单里剪掉（`qc-and-assembly.md` §2）。偶发的技术故障（黑场、无声、任务报错）原样重试一次。
 11. **每段写 `end_state` 与 `continuity`**，下一段从上一段终态开场——同场景接续的段从**已采纳片段的实拍末态**开场（`observe_take.py` 写回，`continuity` 写 `"@observed"`；实拍和计划一致时用 `--as-planned` 原样确认），不是从没核对过的计划 `end_state`；不写「continue the previous video」。段与段的三种接法按这个顺序选：① 硬切，状态靠文字 + 同一组参考图带过去（默认）；② 同一机位的连续动作，把上一段尾帧（`extract_tail_frame.py --size <生成画布>`）当下一段的 `first_frame`；③ 单个镜头超过 15 s 才用 latent 续接。
 12. **可复现**：任何一段都能从 `prompts/ + bible/ + project.yaml` 重生成（`project.yaml` 是给人看的项目记录，模板与目录布局见 `qc-and-assembly.md` §4）；参数写进 `logs/takes.csv`。
 13. **短剧默认硬切，不续接**：每段 5–13 s 独立 Ref2VA + 同一组参考图 + 音色锚；一条续接链 ≤ 4 段，链上关 Spectrum、不改分辨率 / LoRA / shift。
