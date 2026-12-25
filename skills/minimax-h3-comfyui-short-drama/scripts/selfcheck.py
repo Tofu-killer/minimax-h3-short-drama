@@ -1135,7 +1135,31 @@ def main():
                         "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
             drafts_line = next((ln for ln in st_f.stdout.splitlines() if "make drafts:" in ln), "")
             seen = seen and "h3_ref2va_sage.api.json" in drafts_line and "--set 136.width=864 --set 136.height=480" in drafts_line \
-                and "146.value" not in drafts_line and "--log logs/takes.csv" in drafts_line
+                and "146.value" not in drafts_line and "--log logs/takes.csv" in drafts_line and "--lora" not in drafts_line
+            # ... and the LoRA the episode's drafts were made with. The second pass of an accepted take repeats that take's own
+            # --lora (and --anchor, when its first pass is sampled again from the seed) and the file quality of the project's second passes
+            (earlier / "run.json").write_text(json.dumps({"status": "success", "seed": 7, "workflow": "x/h3_ref2va_sage.api.json",
+                                                          "overrides": ["136.width=864", "136.height=480", "--lora my style.safetensors:0.6", "--crf 16"]}),
+                                              encoding="utf-8")
+            polished = work / "takes/guard_nr" / s1["id"] / "polished_before"
+            polished.mkdir(parents=True, exist_ok=True)
+            (polished / "run.json").write_text(json.dumps({"status": "success", "seed": 7, "workflow": "x/h3_ref2va_sage_refine.api.json",
+                                                           "overrides": ["--crf 16"]}), encoding="utf-8")
+            acc_rec = json.loads((draft / "run.json").read_text(encoding="utf-8"))
+            (draft / "run.json").write_text(json.dumps(dict(
+                acc_rec, overrides=["--lora linlan_v3:0.8"],
+                first_pass=str(acc_rec.get("first_pass") or "") + "; MiniMaxH3AddGuide [1207]: pins a picture at frame 0")), encoding="utf-8")
+            st_l = run([sys.executable, str(HERE / "project_status.py"), "ep_guard.json", "--prompts", "prompts/guard", "--takes", "takes/guard_nr",
+                        "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
+            (draft / "run.json").write_text(json.dumps(acc_rec), encoding="utf-8")
+            shutil.rmtree(polished)
+            lora_line = next((ln for ln in st_l.stdout.splitlines() if "make drafts:" in ln), "")
+            refine_line = next((ln for ln in st_l.stdout.split("\n" + s2["id"] + "  ")[-1].splitlines()
+                                if "refine the accepted take:" in ln or "To refine it after all:" in ln), "")
+            seen = seen and '--set 136.height=480 --lora "my style.safetensors:0.6" --crf 16 --log' in lora_line \
+                and "size and --crf / --lora as in the drafts" in lora_line \
+                and "--lora linlan_v3:0.8 --crf 16" in refine_line and "my style" not in refine_line and "--seed None" not in st_l.stdout \
+                and ("--from-latent" in refine_line or f"--seed {acc_rec.get('seed')} --set 136.width=864 --set 136.height=480 --anchor --lora" in refine_line)
             # a first frame made before the segment it follows was accepted with another ending than planned: said until it
             # is made again or confirmed
             import takes as _tk

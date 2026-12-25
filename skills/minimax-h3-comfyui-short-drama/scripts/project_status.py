@@ -55,6 +55,12 @@ def cli(path) -> str:
     return f'"{text}"' if re.search(r"\s", text) else text
 
 
+def option(as_typed: str) -> str:
+    """An option as a take's record holds it (`--lora my style.safetensors:0.5`), written for a command line."""
+    name, _, value = str(as_typed).partition(" ")
+    return f" {name} {cli(value)}" if value else f" {name}"
+
+
 def py(script: str) -> str:
     return f"python {cli(HERE / script)}"
 
@@ -159,10 +165,15 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
     return rep
 
 
+CARRIED = ("--lora", "--crf")        # options of a take's command, other than --set, that the commands printed here repeat
+
+
 def ways_so_far(takes: Path) -> dict:
-    """What the finished takes tell about how this project is run - the workflow file and the size overrides of the most
-    recent draft and of the most recent second pass, per family: {'h3_ref2va': {'draft': (file name, [--set ...]), ...}}.
-    The commands printed here repeat them: a bare command would fall back to the workflow's own 1344x768."""
+    """What the finished takes tell about how this project is run - the workflow file, the size overrides and the
+    --lora / --crf of the most recent draft and of the most recent second pass, per family:
+    {'h3_ref2va': {'draft': (file name, [--set ...], time, ['--lora x:0.5', ...]), ...}}.
+    The commands printed here repeat them: a bare command would fall back to the workflow's own 1344x768, and to a
+    model without the LoRA the other takes of the episode were made with."""
     found: dict = {}
     for rj in takes.glob("*/*/run.json"):
         if rj.parent.name.startswith("_prev_"):
@@ -178,8 +189,9 @@ def ways_so_far(takes: Path) -> dict:
             continue
         kind = "refine" if rec.get("second_pass") or rec.get("from_latent") or "refine" in name else "draft"
         sizes = [o for o in rec.get("overrides") or [] if str(o).split("=", 1)[0].rsplit(".", 1)[-1] in ("width", "height")]
+        more = [str(o) for o in rec.get("overrides") or [] if str(o).split(" ", 1)[0] in CARRIED]
         if kind not in found.setdefault(family, {}) or when > found[family][kind][2]:
-            found[family][kind] = (name, sizes, when)
+            found[family][kind] = (name, sizes, when, more)
     return found
 
 
@@ -201,12 +213,15 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
     sid, media = rep["id"], prompts / f"{rep['id']}.media.json"
     family = "h3_ref2va" if rep["mode"] == "ref2va" else "h3_fl2va"
     way = (ways or {}).get(family, {})
-    draft_wf, draft_sets, as_before = FLOWS / f"{family}.api.json", "", ""
+    draft_wf, draft_sets, draft_more, as_before = FLOWS / f"{family}.api.json", "", "", ""
     if "draft" in way:                       # the workflow file (Sage or not) and the canvas of the drafts this project has
         if (FLOWS / way["draft"][0]).exists():
             draft_wf = FLOWS / way["draft"][0]
         draft_sets = "".join(f" --set {o}" for o in way["draft"][1])
-        as_before = " (workflow and size as in the drafts this project already has)"
+        draft_more = "".join(option(o) for o in way["draft"][3])          # the LoRA the episode's other drafts were made with
+        names = sorted({o.split(" ", 1)[0] for o in way["draft"][3]})
+        as_before = (" (workflow" + (f", size and {' / '.join(names)}" if names else " and size")
+                     + " as in the drafts this project already has)")
     refine_wf, refine_sets = FLOWS / (draft_wf.name.replace(".api.json", "_refine.api.json")), ""
     if not refine_wf.exists():
         refine_wf = FLOWS / f"{family}_refine.api.json"
@@ -245,7 +260,7 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
                     f"{py('plan_stills.py')} {cli(ep_path)} --fits {rep['first_check']['picture']}")
         if not good:
             return before + (f"make drafts: {py('comfy_submit.py')} {cli(draft_wf)} --media {cli(media)} --batch 3 --keep-latent"
-                             f"{draft_sets}{log} --dry-run"
+                             f"{draft_sets}{draft_more}{log} --dry-run"
                              + (as_before if as_before else " (with Sage installed: the _sage file)")
                              + ", then the same command with --confirm <batch id>")
         unanchored = (f" These drafts were made without a voice sample ({voice_first(voices)}): the voice in them is not anchored - "
@@ -272,20 +287,29 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
         has_latent = any(folder.glob("*video*.latent"))
         own = folder / "media.json"
         target = ""
+        try:
+            made_rec = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            made_rec = {}
+        # the second pass works on this take: the LoRAs it was sampled with (and, when its first pass is run again from
+        # the seed, the frames --anchor pinned); the file quality is the one the project's second passes are written at
+        same = "".join(option(o) for o in made_rec.get("overrides") or [] if str(o).startswith("--lora "))
+        pinned = any(x.startswith("MiniMaxH3AddGuide [--anchor]") for x in take_records.comparable_settings(str(made_rec.get("first_pass") or "")))
+        crf = "".join(option(o) for o in (way["refine"][3] if "refine" in way else []) if o.startswith("--crf "))
         if not refine_sets:                  # a draft that is not 1344x768: the workflow's own 1920x1088 target is not for it
-            try:
-                made = re.search(r"(\d+)x(\d+), \d+ frames", str(json.loads((folder / "run.json").read_text(encoding="utf-8")).get("first_pass")))
-            except (OSError, json.JSONDecodeError):
-                made = None
+            made = re.search(r"(\d+)x(\d+), \d+ frames", str(made_rec.get("first_pass")))
             if made and (int(made.group(1)), int(made.group(2))) not in ((1344, 768), (768, 1344)):
                 dw, dh = int(made.group(1)), int(made.group(2))
                 tw = max(32, round(dw * 10 / 7 / 32) * 32)
                 th = max(32, round(tw * dh / dw / 32) * 32)
                 target = (f" - this draft is {dw}x{dh}: the workflow's own second-pass target (1920x1088) belongs to 1344x768 drafts. "
                           f"Give yours, about 1.4 times the draft in multiples of 32: --set 300.width={tw} --set 300.height={th}")
+        seed_of = rep["accepted"]["seed"] if rep["accepted"].get("seed") is not None \
+            else "<the seed this clip was made with - nothing on disk records it>"
         refine = (f"{py('comfy_submit.py')} {cli(refine_wf)} --media {cli(own if own.exists() else media)} "
-                  + (f"--from-latent {cli(folder)}" if has_latent else f"--seed {rep['accepted']['seed']}{draft_sets}")
-                  + f"{refine_sets}{log} --dry-run"
+                  + (f"--from-latent {cli(folder)}" if has_latent
+                     else f"--seed {seed_of}{draft_sets}" + (" --anchor" if pinned else ""))
+                  + f"{same}{crf}{refine_sets}{log} --dry-run"
                   + (" (target size as in the second passes this project already has)" if refine_sets else target))
         if rep["edit"] and rep["edit"]["level"] != "WARN":      # the draft is in the edit: a decision, not an open step
             rep["optional"] = f"no second pass: the draft is in the edit as it is. To refine it after all: {refine}"
