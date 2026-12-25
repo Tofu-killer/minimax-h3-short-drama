@@ -1212,11 +1212,15 @@ def other_version(rec: dict, server_version: str | None, from_latent: bool = Fal
 
 def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str = "", refine: bool = True,
                    server_version: str | None = None) -> str:
-    """Another finished take of this seed in the segment's folder (the accepted draft, when this is its refine run):
+    """Other finished takes of this seed in the segment's folder (the accepted draft, when this is its refine run):
     say whether this job starts from the same prompt and references, and with the same first-pass settings.
-    `refine` = the workflow has a second pass, so the run is meant to repeat that take: a difference is a WARNING.
+    `refine` = the workflow has a second pass, so the run is meant to repeat a take: a difference is a WARNING.
     A draft workflow run again with the same seed and other settings (20 steps for a camera move, another sampler)
-    is meant to give another take: there the difference is only stated."""
+    is meant to give another take: there the difference is only stated.
+    A segment can hold several takes of one seed - the same seed with and without a LoRA, with another Turbo file -
+    so the run is compared with all of them: one made the same way is the take it repeats, whatever else is there."""
+    mine = take_records.comparable_settings({"first_pass": first_pass})
+    same, other_settings, other_inputs, old = [], [], [], []          # (folder name, record[, difference])
     for rj in sorted(out.glob(f"*_{seed}/run.json")):
         if rj.parent == dest:
             continue
@@ -1227,29 +1231,44 @@ def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str
         if r.get("status") != "success" or r.get("from_latent"):     # a take continued from a kept latent sampled no first pass
             continue
         if not r.get("inputs_sha"):
-            return f"; {rj.parent.name} has the same seed (made by an earlier version of this script: prompt and references cannot be compared)"
-        if r["inputs_sha"] == inputs_sha:
-            theirs = r.get("first_pass")
-            mine, other = take_records.comparable_settings({"first_pass": first_pass}), take_records.comparable_settings(r)
-            if theirs and first_pass and mine != other:
-                gone = [x for x in other if x not in mine]
-                added = [x for x in mine if x not in other]
-                diff = f"that take: {'; '.join(gone) or 'nothing more'} | this run: {'; '.join(added) or 'nothing more'}"
-                if not refine:
-                    return (f"; same prompt, references and seed as {rj.parent.name} with other settings ({diff}): this is another "
-                            f"take, not a repeat of that one - choose and observe it like a new draft")
-                return (f"; WARNING: same prompt and references as {rj.parent.name}, but the first pass is set up differently - "
-                        f"this run will NOT repeat that take ({diff}). Use the workflow of the same family (h3_..._sage_refine for a "
-                        f"h3_..._sage draft, the same Turbo switch, the same --anchor and --lora), or continue from its kept latent with --from-latent")
-            return (f"; same prompt and references as {rj.parent.name}"
-                    + (" and the same first-pass settings: this repeats that take" if theirs and first_pass
-                       else ": with the same first-pass settings this repeats that take")
-                    + other_version(r, server_version))
+            old.append((rj.parent, r))
+        elif r["inputs_sha"] != inputs_sha:
+            other_inputs.append((rj.parent, r))
+        else:
+            theirs = take_records.comparable_settings(r)
+            if r.get("first_pass") and first_pass and mine != theirs:
+                gone = [x for x in theirs if x not in mine]
+                added = [x for x in mine if x not in theirs]
+                other_settings.append((rj.parent, r, f"that take: {'; '.join(gone) or 'nothing more'} | this run: "
+                                                     f"{'; '.join(added) or 'nothing more'}"))
+            else:
+                same.append((rj.parent, r))
+    if same:
+        folder, r = same[0]
+        also = [f.name for f, *_ in other_settings]
+        return (f"; same prompt and references as {folder.name}"
+                + (" and the same first-pass settings: this repeats that take" if r.get("first_pass") and first_pass
+                   else ": with the same first-pass settings this repeats that take")
+                + (f" (not {', '.join(also)}, made with other settings from the same seed)" if also else "")
+                + other_version(r, server_version))
+    if other_settings:
+        folder, r, diff = other_settings[0]
+        more = "".join(f"; {f.name}: {d}" for f, _, d in other_settings[1:])
+        if not refine:
+            return (f"; same prompt, references and seed as {folder.name} with other settings ({diff}{more}): this is another "
+                    f"take, not a repeat of that one - choose and observe it like a new draft")
+        return (f"; WARNING: same prompt and references as {folder.name}, but the first pass is set up differently - "
+                f"this run will NOT repeat that take ({diff}{more}). Use the workflow of the same family (h3_..._sage_refine for a "
+                f"h3_..._sage draft, the same Turbo switch, the same --anchor and --lora), or continue from its kept latent with --from-latent")
+    if old:
+        return f"; {old[0][0].name} has the same seed (made by an earlier version of this script: prompt and references cannot be compared)"
+    if other_inputs:
+        folder = other_inputs[0][0]
         if not refine:                  # a draft made again after its prompt changed: nothing is meant to be repeated
-            return f"; {rj.parent.name} has this seed but another prompt or reference set: this is another take"
-        return (f"; WARNING: {rj.parent.name} has this seed but was made from a different prompt or reference set - this run will "
-                f"NOT repeat that take. If {rj.parent.name} is the accepted draft, submit with the prompt files it was made from "
-                f"(build_prompts.py leaves accepted segments alone unless --only names them)" + made_from_hint(rj.parent))
+            return f"; {folder.name} has this seed but another prompt or reference set: this is another take"
+        return (f"; WARNING: {folder.name} has this seed but was made from a different prompt or reference set - this run will "
+                f"NOT repeat that take. If {folder.name} is the accepted draft, submit with the prompt files it was made from "
+                f"(build_prompts.py leaves accepted segments alone unless --only names them)" + made_from_hint(folder))
     return ""
 
 
@@ -1800,6 +1819,34 @@ def earlier_attempt(dest: Path, fp: str) -> str:
     return f"the earlier attempt of this take failed ({why[:140]})"
 
 
+def accepted_in(dest: Path) -> str:
+    """'<segment> in <storyboard file>' when a storyboard of this project records a file in this take folder as the
+    accepted take, else ''. The storyboards are looked for where the project keeps them: episodes/*.json below the
+    folder the command runs in. Acceptance is written into the storyboard only, so the take folder itself cannot say."""
+    try:
+        here = dest.resolve()
+    except OSError:
+        return ""
+    for ep in sorted(Path("episodes").glob("*.json")):
+        try:
+            raw = json.loads(ep.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for seg in (raw.get("segments") or []) if isinstance(raw, dict) else []:
+            if not isinstance(seg, dict) or not str(seg.get("status") or "").startswith("accepted"):
+                continue
+            rel = Path(str((seg.get("accepted_take") or {}).get("path") or ""))
+            if not rel.name:
+                continue
+            for base in ([Path()] if rel.is_absolute() else [Path.cwd(), ep.resolve().parent.parent]):
+                try:
+                    if (base / rel).resolve().parent == here:
+                        return f"{seg.get('id', '?')} in {ep.as_posix()}"
+                except OSError:
+                    continue
+    return ""
+
+
 def holds_earlier_run(dest: Path) -> bool:
     """True when the take folder already has files that a new, different run would push aside."""
     try:
@@ -2188,9 +2235,16 @@ def main():
             if before:                                    # the same take, tried before
                 note += f"; {before} - it runs again, the old record moves into _prev_... inside the folder"
             else:
-                note += ("; this folder already holds an earlier run (another workflow or other inputs) - its files will be "
-                         "moved into _prev_... inside it. To keep both side by side, give this run its own --tag "
-                         f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
+                chosen = accepted_in(p["dest"])
+                if chosen:                                # the storyboard, the edit and the next segment rest on that file
+                    note += (f"; WARNING: this folder holds the ACCEPTED take of {chosen} (another workflow or other inputs than "
+                             f"this run) - its files would be moved into _prev_... inside the folder, and the storyboard would "
+                             f"record a clip that is no longer where it says. Give this run its own --tag "
+                             f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
+                else:
+                    note += ("; this folder already holds an earlier run (another workflow or other inputs) - its files will be "
+                             "moved into _prev_... inside it. To keep both side by side, give this run its own --tag "
+                             f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
         if p["state"] == "pending":
             pass
         elif p["state"] != "done" and a.from_latent:

@@ -40,6 +40,10 @@
     3. 是不是同一个画面：同一个 latent、同一个 seed、同样的设置，按理出来的是同一条；没有在真模型上比过，重跑后和旧的那条并排看一眼，再决定用哪条。
     4. 换进成片：`make_edl.py <分镜> --selects <selects 目录> --out <剪辑单> --pick <段>=<新片段>`（如果是把 `selects/` 里同名文件直接换掉，`make_edl.py` 会说这个条目的内容变了，照它给的 `--pick` 重建）。新旧片段帧数相同，切点不用动；然后按 `qc-and-assembly.md` §3「改完之后重跑什么」第一行重跑字幕对时、混音和导出。
     5. 在剪映里已经调过色、加过字的草稿怎么办，见 `qc-and-assembly.md` §3「出口怎么选」下面的「片段换了之后」。
+    6. 换进去之后再跑一次 `project_status.py`：剪辑单用的还是旧的那条时，这一段会有一行 `optional   the edit list uses …, saved without --crf; … is a later second pass of the same take, saved with --crf 16`，后面就是第 4 步的 `--pick` 命令——这一行没了，才是换好了。
+  - **没精修、草稿直接进了成片的段**（总览里这一段写着 `the draft is in the edit as it is (it was saved without --crf …)`）——没有只重存不重算的办法，两条路选一条：
+    - **补做精修**（推荐，留了 latent 的话）：就是那一行后面给的命令，从草稿的 latent 起步、带着 `--crf 16`。成片里别的段是精修过的话，这一段本来也该精修——没精修的段是被放大进成片的，比 CRF 的损失更显眼（总览最后 `sizes` 一行会点名）。
+    - **把这条草稿原样再出一遍**：命令在草稿文件夹的 `handle.json` 里（`command` 一项，`python <skill>/scripts/comfy_submit.py` 后面接它）；把 `--batch N` 去掉，`--seed` 换成（没有就加上）这条草稿自己的 seed（文件夹名末尾的数，也在 `run.json` 的 `seed` 里），再加 `--crf 16 --tag <段>_crf16`。预览那一行写着 `same prompt and references as … and the same first-pass settings: this repeats that take` 才对；一采要重跑一遍（一条草稿的时间）。出来是不是同一个画面：同一台机器、同一个版本、同样的设置按理是，没有在真模型上比过——和原来那条并排看过再用。然后 `make_edl.py … --pick <段>=<新片段>` 换进剪辑单（`make_edl.py` 认得它和采纳的那条是同一种做法出的，不会 WARN），重跑字幕对时、混音和导出。分镜里记的采纳片段还是原来那条，不用改。
 - 电影质感且时间允许：中选镜头改用 **1 MP 原生 20 步 beta57** 重跑一采（或 Fast Tail：前 12 步 euler + 4 步 dpmpp_2m，−20%）；ResCascade 实测 Turbo 一采会丢细节 / 换 take，而精修阶段用 Turbo 无损。重跑出来的是另一条片段，要重新选片和观测。
 - 音频差但画面好：`H3 Audio Refine Sampler` 冻结视频、6 步 `audio_denoise 0.5`，精修分支从 Turbo LoRA **之前**的 MODEL 分出。TTS 对白的锁音频接法以 `audio-and-post.md` 链路 B 为准（逐句用 `MiniMaxH3DialogueAudioLock`，整条歌 / 口播用 `MiniMaxH3ExactAudioLock`）：`MiniMax H3 Timed Audio(start_frame)` → 锁音频节点，同一 `start_frame` 接 `MiniMaxH3AddGuide.frame_idx`，成片混 `exact_audio`。
 

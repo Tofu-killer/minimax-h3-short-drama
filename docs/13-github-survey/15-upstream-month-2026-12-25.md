@@ -146,7 +146,7 @@
 
 ### 顺手验证的几条命令
 
-- 手机视频截段并转 24 fps：`-frames:v 124 -shortest` 出来正好 124 帧、音频同长；`-t 5.167` 出来是 125 帧。
+- 手机视频截段并转 24 fps：`-frames:v 124 -shortest` 出来正好 124 帧、音频同长；`-t 5.167` 写在 `-i` 前面出来是 125 帧，写在后面是 124 帧（复测时发现上一版只写了前一种）。源从开始秒往后不够长时不报错、只给得少：只剩 7.9 s 的源要 192 帧，出来 189 帧，退出码 0。
 - 竖屏裁成 1344×768：`crop=iw:trunc(iw*768/1344/2)*2:0:<y>,scale=1344:768`，1080×1920 的画面留下 616 像素高。
 - `export_capcut_draft.py --name <另一个名字>` 导出第二份草稿，第一份逐字节不变；`edit/<集>.exports.json` 每种出口只记最后一次。
 
@@ -154,11 +154,30 @@
 
 见 `evals/results/iteration-17-mid-production-questions.md`。和上游有关的两条：预览认得「FL2V 的 Turbo 挂在 Ref2VA 上」是换人 LoRA 作者的配对，不再建议把 shift 改成 6 / 3；片段记录的 ComfyUI 版本和服务器不同时预览会说明。
 
+### 复测补查（第 18 轮，同一天）
+
+复测的人指出「照视频换人」最要紧的一步没有可用的文件。回头把模型卡仓库的 `examples/` 目录整个列了一遍（HF 的文件列表接口，仓库提交 `2bc2ba34`，2026-12-17）：六个文件，上一轮只读了其中 Relay V2 的那一份。
+
+- **`examples/H3 Character Swap v1 Ref2VA.json`**（53,801 字节；模型卡里叫「V1 native workflow」）：界面格式，32 个节点——4 个 `MarkdownNote` 加 24 种后端节点共 28 个，**全部是 ComfyUI 自带的**。它是官方 Ref2VA 模板（文件里记着上游模板的提交 `fc427f00`，节点编号也和官方模板一样：`127` 底模、`123` 采样器、`124` 调度、`136` 参考节点、`145` / `146` Turbo 及其开关、`92` 存盘）加三样：`139 LoadVideo` → `148 GetVideoComponents` → `136` 的 `ref_videos.ref_video_0`；`147 LoraLoaderModelOnly` 挂 V1 的 `h3_character_swap_pro4500_1000.safetensors` 1.0；`138` 里的换人提示词。存的设置：20 步、`res_multistep` / `simple`、Turbo 关（`145` 旁路）、`Resolution Selector` 16:9 0.4 MP 倍数 32（= 864×480）、时长 5 s（算式节点进到 124 帧）、`ref_image_size` `match`、seed 904234 固定、`SaveVideo` 前缀 `video/H3_Character_Swap_v1`、format / codec 都是 `auto`。源视频的声音没有接（`148` 的 audio 输出空着）。
+- 文件里作者的说明（节点 `149`）：「执行用的节点都是 ComfyUI 自带的，不需要节点包，在 ComfyUI 0.37.0 上验证过」；加载节点不转帧率；0.98 MP 是 1344×768；「不保证 24 GB 都放得下」；V1 在时序、表情和硬切上会漂；H3 照样生成声音，要保住原声得事后混回去。
+- **按 0.37.2 的源码核对**（没有运行）：24 种节点的类都在；每个节点接线和控件用到的输入名都在对应的类定义里（`MiniMaxH3ReferenceToVideo` 的 `ref_images` / `ref_videos` / `ref_video_audios` / `ref_audios` 四组、`ComfyMathExpression` 的 `values.a`、`ComfySwitchNode` 的 `switch` / `on_false` / `on_true`、`CreateVideo` 的位深和色彩空间、`GetVideoComponents` 的五个输出）；算式里用的 `max` / `round` / `%` 在 0.37.2 的函数表里；`Resolution Selector` 的算法是 `round(比例 × sqrt(MP × 1024² / (宽比 × 高比)) / 倍数) × 倍数`——0.4 给 864×480，0.98 给 1344×768（竖屏 768×1344），1.0 给 1376×768。
+- **`examples/akatz-labs-character-swap-turbo8-adaptive-window.json`**（V1 的另一份）：20 个节点，用到 `H3RelayWindowedEdit`、`LabsH3PrepareVideo`——要作者的节点包，不是自带节点的那一类。
+- `versions.json`：V1.5 是推荐版本；V1 的文件 155,110,320 字节、sha256 `4b2a3f42…`。模型卡写明示例和展示都是 **V1 的结果和工作流**，「保留作参考，不代表 V1.5」；V1.5 的用法只写了「挂在只加载模型的 LoRA 节点上、强度 1.0」。
+- 结论写进了 `beyond-h3.md` §0b：0.37.2 上先走这份 V1 工作流（多下的只有 155 MB 的 LoRA），不用手工搭图。
+
+另外三条源码事实：
+
+- **0.37.2 默认不写日志文件**。`main.py` 把 `--verbose` 给的 `(级别, 文件)` 传给 `setup_logger`，没给文件时列表是空的，一个文件处理器都不建；进度条是直接写到标准错误的，只进内存里最近 300 条的缓冲（`/internal/logs/raw`），不进 `--verbose <级别> <文件>` 建的日志。所以「昨晚哪一步停了多久」事后只能从片段的 `run.json`（总用时）推，或者当时另开窗口用 `nvidia-smi … -l 5 > 文件` 记。
+- **0.50.0 的便携包文件名**：`.github/workflows/stable-release.yml` 打出来的是 `ComfyUI_windows_portable_<rel_name><rel_extra_name>.7z`，默认的 NVIDIA 包（cu130、Python 3.13）就是 `ComfyUI_windows_portable_nvidia.7z`，传到对应 tag 的 release 上；另有 `_cu126`（Python 3.12）和 `_arm64`。Release 页面本身没有打开过。
+- **0.37.2 的 `SaveVideo` 在界面上怎么选到 CRF**：`format`（auto / mp4 / mkv / webm）→ `codec`（auto / h264 / av1）→ 选 h264 才有 `encoding`（界面名 encoding mode：auto / re-encode）→ 选 re-encode 才有 `crf`（默认 23）。`comfy_submit.py --crf` 写的就是这三层。
+
+这一轮脚本的改动见 `evals/results/iteration-18-retest-seven-questions.md`。
+
 ## 等测试环境的事项
 
 下面四件都要一台真实的 ComfyUI 0.37.2 才能做完；在那之前 skill 的默认行为没有变（新加的选项不写就不生效）。
 
 1. **`/api` 前缀的真实复验**。现在的依据是 0.37.2 源码里的路由注册，加上自检里的替身服务器；没有再对着真实的 0.37.2 跑一遍连通测试。
 2. **`--crf` 在真实服务器上写一次文件**，然后决定精修工作流要不要默认就按 CRF 16 保存（和装配时 `mix_episode.py` 用的一致）。现在它是可选项：键名和取值用 0.37.2 自己的代码展开过、编码器选项用 PyAV 试过，缺的只是真实服务器上从提交到出文件的这一遍。
-3. **视频换人的附带工作流**（Ref2VA + 参考视频 + 换人 LoRA V1.5，只用核心节点）。
+3. **视频换人的附带工作流**（Ref2VA + 参考视频 + 换人 LoRA，只用核心节点）。底子就是作者那份 V1 工作流——节点编号和附带的草稿工作流是同一套；要做的是导出成 API 格式、让 `comfy_submit.py --media` 接受一条参考视频，并在真实服务器上跑通。在那之前，文档让用户在界面里直接用作者的文件。
 4. **第八次独立测试**（中断后续做的场景），以及这一轮所有脚本改动在真实服务器上的回归。

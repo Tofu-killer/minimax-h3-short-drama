@@ -120,6 +120,14 @@ def main_clip(folder: Path, rec: dict) -> Path | None:
     return hits[0] if hits else None
 
 
+def saved_crf(rec: dict):
+    """The file quality a take was written at, as its command gave it: '16' for --crf 16, '' when the command had no
+    --crf (the server's own default), None when the record kept no command (made by an earlier version of the script)."""
+    if "overrides" not in rec:
+        return None
+    return next((str(o).split(" ", 1)[1] for o in rec.get("overrides") or [] if str(o).startswith("--crf ")), "")
+
+
 def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: Path, entry: dict | None) -> dict:
     rep: dict = {"id": seg.id, "seconds": seg.duration, "mode": seg.mode, "status": seg.status}
     rep["missing_files"] = missing_files(ep, seg, ep_path.resolve().parent)
@@ -151,36 +159,52 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
                            "changed": bool(p.exists() and acc.get("sha256") and take_records.sha256_file(p) != acc["sha256"])}
     rep["second_passes"] = []
     base = (take_records.accepted_record(acc, ep_path) or {}) if accepted else {}
+    if accepted:
+        rep["accepted"]["crf"] = saved_crf(base) if base else None
     for name, rec in passes:
         of_accepted = bool(accepted and acc.get("inputs_sha") and rec.get("inputs_sha") == acc["inputs_sha"]
                            and (acc.get("seed") is None or rec.get("seed") == acc.get("seed")))
         clip = main_clip(folder / name, rec)
+        try:
+            when = (folder / name / "run.json").stat().st_mtime
+        except OSError:
+            when = 0.0
         rep["second_passes"].append({"take": name, "of_accepted": of_accepted, "size": clip_size(clip) if clip else "",
-                                     "file": str(clip) if clip else "", "warnings": rec.get("warnings") or [],
+                                     "file": str(clip) if clip else "", "warnings": rec.get("warnings") or [], "when": when,
                                      # the file quality it was written at, as its command gave it ('' = the server's default)
-                                     "crf": next((str(o).split(" ", 1)[1] for o in rec.get("overrides") or []
-                                                  if str(o).startswith("--crf ")), "") if "overrides" in rec else None,
+                                     "crf": saved_crf(rec),
                                      # same prompt, references and seed - and the model the take was made with?
                                      "mismatch": take_records.second_pass_mismatch(rec, base) if of_accepted else []})
     rep["edit"] = None
     if entry:
         clip = Path(str(entry.get("video") or ""))
         level, why = take_records.provenance(raw_seg, clip, ep_path) if clip.is_file() else ("WARN", "the clip is not on disk")
-        rep["edit"] = {"clip": str(clip), "size": entry.get("src_size") or "", "level": level, "note": why}
+        # the file quality of the clip that is in the edit - not of the accepted take, which may have been made again
+        # with --crf under another tag and that copy picked (None = no record beside the clip)
+        in_edit = take_records.take_record(clip) if clip.is_file() else None
+        rep["edit"] = {"clip": str(clip), "size": entry.get("src_size") or "", "level": level, "note": why,
+                       "crf": saved_crf(in_edit) if in_edit else None}
     rep["script_drift"] = take_records.script_drift(raw_seg, ep_path) if accepted else ""
     return rep
 
 
 CARRIED = ("--lora", "--crf")        # options of a take's command, other than --set, that the commands printed here repeat
+CHAIN_INPUTS = ("unet_name", "lora_name", "strength_model")      # --set that choose the files the model chain loads
+REFINE_CRF = "16"                    # the file quality second passes are saved at (SKILL.md step 6), unless the project has its own
 
 
-def ways_so_far(takes: Path) -> dict:
-    """What the finished takes tell about how this project is run - the workflow file, the size overrides and the
-    --lora / --crf of the most recent draft and of the most recent second pass, per family:
-    {'h3_ref2va': {'draft': (file name, [--set ...], time, ['--lora x:0.5', ...]), ...}}.
+def ways_so_far(takes: Path, accepted: set | None = None) -> dict:
+    """What the finished takes tell about how this project is run - the workflow file, the size overrides, the
+    --lora / --crf and the files of the model chain (another speed-up LoRA, another base model) - per family:
+    {'h3_ref2va': {'draft': (file name, [--set ...], time, ['--lora x:0.5', ...], [--set of the chain], take, accepted?,
+    [the other --set of that take, which are named and not repeated]), ...}}.
     The commands printed here repeat them: a bare command would fall back to the workflow's own 1344x768, and to a
-    model without the LoRA the other takes of the episode were made with."""
+    model without the LoRA the other takes of the episode were made with.
+    For drafts the ACCEPTED takes decide (the most recent of them): they are what the film is made of. A draft made
+    another way and not accepted - one arm of a comparison - does not change the commands; it is kept as
+    'latest_draft' so that the overview can say so. Before anything is accepted the most recent draft decides."""
     found: dict = {}
+    accepted = accepted or set()
     for rj in takes.glob("*/*/run.json"):
         if rj.parent.name.startswith("_prev_"):
             continue
@@ -194,11 +218,28 @@ def ways_so_far(takes: Path) -> dict:
         if rec.get("status") != "success" or not family:
             continue
         kind = "refine" if rec.get("second_pass") or rec.get("from_latent") or "refine" in name else "draft"
-        sizes = [o for o in rec.get("overrides") or [] if str(o).split("=", 1)[0].rsplit(".", 1)[-1] in ("width", "height")]
+        typed = [str(o) for o in rec.get("overrides") or [] if not str(o).startswith("--") and "=@" not in str(o)]
+        sizes = [o for o in typed if o.split("=", 1)[0].rsplit(".", 1)[-1] in ("width", "height")]
+        chain = [o for o in typed if o.split("=", 1)[0].rsplit(".", 1)[-1] in CHAIN_INPUTS]
+        # the other --set of that command (a sampler, the Turbo switch, the reference size): the project's way or one
+        # segment's exception - the record cannot tell, so they are named beside the command and not repeated in it
+        rest = [o for o in typed if o not in sizes and o not in chain and o.split("=", 1)[0].rsplit(".", 1)[-1] != "length"]
         more = [str(o) for o in rec.get("overrides") or [] if str(o).split(" ", 1)[0] in CARRIED]
-        if kind not in found.setdefault(family, {}) or when > found[family][kind][2]:
-            found[family][kind] = (name, sizes, when, more)
+        chosen = kind == "draft" and rj.parent.resolve() in accepted
+        entry = (name, sizes, when, more, chain, rj.parent.name, chosen, rest)
+        have = found.setdefault(family, {}).get(kind)
+        if have is None or (chosen, when) > (have[6], have[2]):
+            found[family][kind] = entry
+        if kind == "draft" and ("latest_draft" not in found[family] or when > found[family]["latest_draft"][2]):
+            found[family]["latest_draft"] = entry
+        if chosen:                           # every accepted draft: were they all made one way?
+            found[family].setdefault("accepted_drafts", []).append(entry)
     return found
+
+
+def way_of(entry: tuple) -> list:
+    """What a draft's record says about the way it was made, as the commands printed here would repeat it."""
+    return [entry[0]] + sorted(entry[1]) + sorted(entry[4]) + sorted(o for o in entry[3] if o.startswith("--lora "))
 
 
 def voice_first(voices: list[dict]) -> str:
@@ -223,11 +264,15 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
     if "draft" in way:                       # the workflow file (Sage or not) and the canvas of the drafts this project has
         if (FLOWS / way["draft"][0]).exists():
             draft_wf = FLOWS / way["draft"][0]
-        draft_sets = "".join(f" --set {o}" for o in way["draft"][1])
+        draft_sets = "".join(f" --set {cli(o)}" for o in list(way["draft"][1]) + list(way["draft"][4]))
         draft_more = "".join(option(o) for o in way["draft"][3])          # the LoRA the episode's other drafts were made with
-        names = sorted({o.split(" ", 1)[0] for o in way["draft"][3]})
+        names = sorted({o.split(" ", 1)[0] for o in way["draft"][3]}) + (["the model files"] if way["draft"][4] else [])
+        left = (f"; {way['draft'][5]} was also made with " + " ".join(f"--set {cli(o)}" for o in way["draft"][7])
+                + ", not repeated here - add it when it is how the whole episode is made, leave it when it was for that one segment") \
+            if way["draft"][7] else ""
         as_before = (" (workflow" + (f", size and {' / '.join(names)}" if names else " and size")
-                     + " as in the drafts this project already has)")
+                     + (f" as in the accepted take {way['draft'][5]}" if way["draft"][6]
+                        else " as in the drafts this project already has") + left + ")")
     refine_wf, refine_sets = FLOWS / (draft_wf.name.replace(".api.json", "_refine.api.json")), ""
     if not refine_wf.exists():
         refine_wf = FLOWS / f"{family}_refine.api.json"
@@ -287,7 +332,7 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
                 f"again - {py('observe_take.py')} {cli(Path(rep['accepted']['file']))} --episode {cli(ep_path)} --segment {sid}")
     if rep.get("join"):
         return (f"look at the cut from the segment before: {rep['join']}")
-    mine = [p for p in rep["second_passes"] if p["of_accepted"]]
+    mine = sorted((p for p in rep["second_passes"] if p["of_accepted"]), key=lambda p: p.get("when") or 0)     # the latest last
     odd = [p for p in mine if p.get("mismatch")]
     mine = [p for p in mine if not p.get("mismatch")]
     again = (f"the second pass there is ({odd[-1]['take']}) did not run the way the accepted take was made "
@@ -305,7 +350,10 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
         # the seed, the frames --anchor pinned); the file quality is the one the project's second passes are written at
         same = "".join(option(o) for o in made_rec.get("overrides") or [] if str(o).startswith("--lora "))
         pinned = any(x.startswith("MiniMaxH3AddGuide [--anchor]") for x in take_records.comparable_settings(made_rec))
-        crf = "".join(option(o) for o in (way["refine"][3] if "refine" in way else []) if o.startswith("--crf "))
+        # (--crf 16 unless the second passes this project already has were given another value: without it ComfyUI 0.37.2
+        # writes the clip at CRF 23, and that file is the one that goes into the film)
+        crf = "".join(option(o) for o in (way["refine"][3] if "refine" in way else []) if o.startswith("--crf ")) \
+            or f" --crf {REFINE_CRF}"
         # ... and the --set its own command carried (the Turbo switch, a sampler, the reference size). Run again from the seed,
         # all of them make the first pass; continued from the latent, canvas and length come from the take's record and the
         # rest decides which model the second pass runs. Without the speed-up LoRA the second pass takes steps_override 0
@@ -332,12 +380,32 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
                      else f"--seed {seed_of}" + (" --anchor" if pinned else ""))
                   + f"{own_sets}{same}{crf}{refine_sets}{log} --dry-run"
                   + (" (target size as in the second passes this project already has)" if refine_sets else target))
+        if not made_rec and not has_latent and rep["accepted"].get("seed") is None:
+            # no record beside the clip: a copy of a take, or a clip made outside comfy_submit.py (by hand in the ComfyUI
+            # window, another workflow or model). A second pass repeats or continues a first pass of these workflows -
+            # for the hand-made clip there is none, and the command above would make another clip from the segment's prompt
+            unrecorded = ("this clip has no take record (no run.json beside it). Made outside comfy_submit.py - by hand in the "
+                          "ComfyUI window, with another workflow or model - it has no second pass in this skill: the refine "
+                          "workflow would make another clip from this segment's prompt. It goes into the film as it is (the mix "
+                          "scales it to the film's size) or through a pixel upscaler first (references/quality-pipeline.md "
+                          "section 5). If it is a copy of a take made here, refine that take from its own folder instead: "
+                          f"{py('comfy_submit.py')} {cli(refine_wf)} --media <that take's folder>/media.json --from-latent "
+                          f"<that take's folder>{crf}{refine_sets}{log} --dry-run")
+            edl_cmd = f"{py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} --out {cli(edl_path)} --pick {sid}="
+            if rep["edit"] and rep["edit"]["level"] != "WARN":
+                rep["optional"] = "no second pass: " + unrecorded
+                return ""
+            return (f"put it into the edit: {edl_cmd}{cli(rep['accepted']['file'])}"
+                    + (" - the edit list holds another clip for this segment (the edit line above)" if rep["edit"] else "")
+                    + f". No second pass first: {unrecorded}")
         if again:                           # --tag: beside the one there is, so that the two can be compared
             return (again + refine.replace(" --dry-run", f" --tag {sid}_refine_b --dry-run", 1)
                     + f" - or, if {odd[-1]['take']} is the clip you want, accept it as it is: {py('observe_take.py')} "
                       f"{cli(odd[-1]['file'])} --episode {cli(ep_path)} --segment {sid}")
         if rep["edit"] and rep["edit"]["level"] != "WARN":      # the draft is in the edit: a decision, not an open step
-            rep["optional"] = f"no second pass: the draft is in the edit as it is. To refine it after all: {refine}"
+            plain = (" (it was saved without --crf, at ComfyUI's own file quality: references/quality-pipeline.md section 2 tells "
+                     "how to save the same take again with --crf 16)") if rep["edit"].get("crf") == "" else ""
+            rep["optional"] = f"no second pass: the draft is in the edit as it is{plain}. To refine it after all: {refine}"
             return ""
         edl_cmd = f"{py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} --out {cli(edl_path)} --pick {sid}="
         if rep["edit"]:                                         # the edit list has this segment, with a clip that is not this take
@@ -351,6 +419,15 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
     if rep["edit"]["level"] == "WARN" or (mine and Path(rep["edit"]["clip"]).resolve() == Path(rep["accepted"]["file"]).resolve()):
         return (f"the edit list does not use the second pass yet: {py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} "
                 f"--out {cli(edl_path)} --pick {sid}={cli(mine[-1]['file'])}")
+    # the edit holds a second pass of this take and a later one is on disk (run again with --crf, or to compare): a choice
+    used = next((p for p in mine if p["file"] and Path(p["file"]).resolve() == Path(rep["edit"]["clip"]).resolve()), None)
+    if used and mine[-1] is not used and mine[-1]["file"]:
+        def how(p):
+            return "" if p.get("crf") is None else f", saved with --crf {p['crf']}" if p["crf"] else ", saved without --crf"
+        rep["optional"] = (f"the edit list uses {used['take']}{how(used)}; {mine[-1]['take']} is a later second pass of the same take"
+                           f"{how(mine[-1])}. To put that one into the edit: {py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} "
+                           f"--out {cli(edl_path)} --pick {sid}={cli(mine[-1]['file'])} (cut points and sound settings stay; "
+                           f"subtitles, mix and exports are then made again)")
     return ""
 
 
@@ -414,7 +491,32 @@ def main():
                       f"{v['first']}, cut the sample from that take, write voice_reference (references/audio-and-post.md §2), and only "
                       f"then draft {later}")
     reports, prev = [], None
-    ways = ways_so_far(takes)
+    chosen = {Path(f).parent.resolve() for f in accepted_file.values() if f}
+    ways = ways_so_far(takes, chosen)
+    for family, way in sorted(ways.items()):         # a draft made another way than the accepted ones: say which the commands follow
+        d, latest = way.get("draft"), way.get("latest_draft")
+        if d and latest and d[6] and latest[5] != d[5] and way_of(latest) != way_of(d):
+            there = [x for x in way_of(latest) if x not in way_of(d)]
+            here = [x for x in way_of(d) if x not in way_of(latest)]
+            print(f"\nnote: the latest draft ({latest[5]}) was made another way than the accepted takes "
+                  f"({'; '.join(there) or 'without ' + '; '.join(here)}"
+                  + (f" instead of {'; '.join(here)}" if there and here else "")
+                  + f"). The draft commands below follow the accepted take {d[5]}: an episode is made one way. To change the way "
+                    f"for the segments still to come, give the options yourself - and read references/lora-and-style.md section 3 "
+                    f"on what a change in the middle of an episode does")
+        # ... and accepted takes that differ among themselves (a LoRA for one character, a trial on one segment): the
+        # commands follow the most recent one, so what belonged to that segment alone is named for taking out
+        groups: dict = {}
+        for e in sorted(way.get("accepted_drafts") or [], key=lambda e: e[5]):
+            groups.setdefault(tuple(way_of(e)), []).append(e[5])
+        if d and d[6] and len(groups) > 1:
+            shared = set.intersection(*(set(k) for k in groups))
+            told = "; ".join(f"{', '.join(names[:4])}{' ...' if len(names) > 4 else ''} - "
+                             f"{' '.join(x for x in k if x not in shared) or 'none of these'}"
+                             for k, names in sorted(groups.items(), key=lambda kv: kv[1]))
+            print(f"\nnote: the accepted takes were not all made one way ({told}). The draft commands below repeat the most recent "
+                  f"one, {d[5]}: take out of them what belonged to that segment alone (a LoRA for one character goes on the segments "
+                  f"this character is in - references/lora-and-style.md section 3)")
     first_checks = take_records.stale_first_frames(raw, ep_path)
     unread = take_records.unread_first_shots(raw)
     joins = {}                               # an accepted take that opens from a state the segment before it no longer ends in

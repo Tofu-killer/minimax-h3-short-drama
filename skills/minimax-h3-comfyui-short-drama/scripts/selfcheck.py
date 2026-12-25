@@ -540,6 +540,17 @@ def main():
                 r3 = run([x.replace("h3_ref2va.api.json", "h3_ref2va_refine.api.json") for x in swap[:-1]] + tagged, work)
                 if not all("give this run its own --tag (e.g. --tag s03_b)" in x.stdout for x in (r, r2)) or "--tag s03_refine)" not in r3.stdout:
                     notes.append(f"the tag proposed for a run beside an earlier one: {r.stdout.strip()[-200:]} | {r3.stdout.strip()[-200:]}")
+                # ... and when the take in that folder is the one a storyboard records as accepted, pushing it aside is a
+                # WARNING, not a remark (the comparison with and without a LoRA, typed without a tag of its own)
+                (work / "episodes").mkdir(exist_ok=True)
+                (work / "episodes/tagged.json").write_text(json.dumps({"segments": [
+                    {"id": "s03", "status": "accepted", "accepted_take": {"path": "takes/tagged/s03/s03_7/clip.mp4"}}]}), encoding="utf-8")
+                r4 = run(swap[:-1] + tagged, work)
+                (work / "episodes/tagged.json").unlink()
+                if "WARNING: this folder holds the ACCEPTED take of s03 in episodes/tagged.json" not in r4.stdout \
+                        or "Give this run its own --tag (e.g. --tag s03_b)" not in r4.stdout or "1 take(s) above carry a WARNING" not in r4.stdout \
+                        or "WARNING" in r.stdout:
+                    notes.append(f"a run that would push the accepted take aside: {r4.stdout.strip()[-300:]}")
                 # what --media and --set cannot wire is refused, not dropped: a reference video listed in the media file, a value
                 # written into a reference slot
                 with_video = json.loads((work / "prompts/s03.media.json").read_text(encoding="utf-8"))
@@ -646,6 +657,22 @@ def main():
                         and "(--lora h3-realism-people-t2v-i2v-r2v.safetensors:0.5)" in r_kept_less.stdout):
                     notes.append(f"a draft and its second pass, --anchor and --lora on both: {r_same.stdout.strip()[-200:]} | "
                                  f"{r_less.stdout.strip()[-160:]} | {r_kept_less.stdout.strip()[-160:]}")
+                # the same seed with and without a LoRA in one segment (the comparison lora-and-style.md asks for): a second pass
+                # by --seed repeats the take that was made its way, whichever of them the folder lists first
+                run(sig_draft + ["--write-workflow", "qc/sig_plain.api.json"], work)
+                plain_wf = json.loads((work / "qc/sig_plain.api.json").read_text(encoding="utf-8"))
+                plain = submit_mod.first_pass_signature({k: v for k, v in plain_wf.items() if isinstance(v, dict) and "class_type" in v})
+                (seg / "a_plain_7").mkdir(exist_ok=True)
+                (seg / "a_plain_7/run.json").write_text(json.dumps(dict(rec, first_pass=plain)), encoding="utf-8")
+                r_two_lora, r_two_plain = run(sig_refine + lora, work), run(sig_refine, work)
+                shutil.rmtree(seg / "a_plain_7")
+                if not (plain != made_with
+                        and "same prompt and references as s03_7 and the same first-pass settings: this repeats that take" in r_two_lora.stdout
+                        and "(not a_plain_7, made with other settings from the same seed)" in r_two_lora.stdout
+                        and "same prompt and references as a_plain_7 and the same first-pass settings: this repeats that take" in r_two_plain.stdout
+                        and "(not s03_7, made with other settings from the same seed)" in r_two_plain.stdout
+                        and "WARNING" not in r_two_lora.stdout + r_two_plain.stdout):
+                    notes.append(f"two takes of one seed, with and without a LoRA: {r_two_lora.stdout.strip()[-220:]} | {r_two_plain.stdout.strip()[-220:]}")
                 # ... and by what the model ran with: a take sampled without the speed-up LoRA and with ref_image_size max. The
                 # reference size follows the take's record like canvas and length; another speed-up setup in the second pass is said
                 slow = submit_mod.first_pass_signature(submit_mod.effective(
@@ -1257,7 +1284,8 @@ def main():
                         "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
             drafts_line = next((ln for ln in st_f.stdout.splitlines() if "make drafts:" in ln), "")
             seen = seen and "h3_ref2va_sage.api.json" in drafts_line and "--set 136.width=864 --set 136.height=480" in drafts_line \
-                and "146.value" not in drafts_line and "--log logs/takes.csv" in drafts_line and "--lora" not in drafts_line
+                and "146.value" not in drafts_line.split(" (workflow")[0] and "--log logs/takes.csv" in drafts_line and "--lora" not in drafts_line \
+                and "made_before was also made with --set 146.value=false, not repeated here" in drafts_line
             # ... and the LoRA the episode's drafts were made with. The second pass of an accepted take repeats that take's own
             # --lora (and --anchor, when its first pass is sampled again from the seed) and the file quality of the project's second passes
             (earlier / "run.json").write_text(json.dumps({"status": "success", "seed": 7, "workflow": "x/h3_ref2va_sage.api.json",
@@ -1266,7 +1294,7 @@ def main():
             polished = work / "takes/guard_nr" / s1["id"] / "polished_before"
             polished.mkdir(parents=True, exist_ok=True)
             (polished / "run.json").write_text(json.dumps({"status": "success", "seed": 7, "workflow": "x/h3_ref2va_sage_refine.api.json",
-                                                           "overrides": ["--crf 16"]}), encoding="utf-8")
+                                                           "overrides": ["--crf 14"]}), encoding="utf-8")
             acc_rec = json.loads((draft / "run.json").read_text(encoding="utf-8"))
             (draft / "run.json").write_text(json.dumps(dict(
                 acc_rec, overrides=["--lora linlan_v3:0.8"],
@@ -1280,7 +1308,7 @@ def main():
                                 if "refine the accepted take:" in ln or "To refine it after all:" in ln), "")
             seen = seen and '--set 136.height=480 --lora "my style.safetensors:0.6" --crf 16 --log' in lora_line \
                 and "size and --crf / --lora as in the drafts" in lora_line \
-                and "--lora linlan_v3:0.8 --crf 16" in refine_line and "my style" not in refine_line and "--seed None" not in st_l.stdout \
+                and "--lora linlan_v3:0.8 --crf 14" in refine_line and "my style" not in refine_line and "--seed None" not in st_l.stdout \
                 and ("--from-latent" in refine_line or f"--seed {acc_rec.get('seed')} --anchor --lora" in refine_line)
             # ... and that take's own --set (the Turbo switch, a sampler, the reference size - not the canvas of another draft):
             # a 20-step take is refined without the speed-up LoRA and with steps_override 0
@@ -1290,8 +1318,9 @@ def main():
                         "--selects", "selects", "--edl", "edit/guard_a.edl.json"], work)
             slow_line = next((ln for ln in st_s.stdout.split("\n" + s2["id"] + "  ")[-1].splitlines()
                               if "refine the accepted take:" in ln or "To refine it after all:" in ln), "")
+            # (no second pass in the project yet: the command saves at --crf 16, the quality SKILL.md step 6 gives)
             seen = seen and ("--set 146.value=false --set 123.sampler_name=res_multistep --set 136.ref_image_size=max "
-                             "--set 300.steps_override=0 --lora linlan_v3:0.8") in slow_line and "136.width=864" not in slow_line
+                             "--set 300.steps_override=0 --lora linlan_v3:0.8 --crf 16") in slow_line and "136.width=864" not in slow_line
             # a second pass that did not run the model the take was made with (here: the take has --lora, the second pass that
             # continued its latent has none) is named on the takes line, and the next step is to run it again - beside it
             fp = "UNETLoader [127]: base.safetensors; MiniMaxH3ReferenceToVideo [136]: 1344x768, 148 frames, ref_image_size match"
@@ -1319,6 +1348,123 @@ def main():
                 and "--lora linlan_v3:0.8" in mine_m.split("run it again with the take's own settings:")[-1] \
                 and "not run the way the take was made" not in mine_m2 and "run it again with" not in mine_m2 \
                 and "saved without --crf" in mine_m2 and "saved with" not in st_a.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0]
+            # the draft commands follow the ACCEPTED takes - the files of their model chain included (another speed-up LoRA) -
+            # and a later draft made another way, one arm of a comparison, changes nothing but is named at the top
+            shutil.copytree(work / "takes/guard_nr", work / "takes/guard_way")
+            way_ep = json.loads((work / "ep_guard.json").read_text(encoding="utf-8"))
+            way_seg = next(g for g in way_ep["segments"] if g["id"] == s2["id"])
+            way_seg["accepted_take"]["path"] = str(way_seg["accepted_take"]["path"]).replace("takes/guard/", "takes/guard_way/")
+            (work / "ep_guard_way.json").write_text(json.dumps(way_ep, ensure_ascii=False, indent=1), encoding="utf-8")
+            way_take = work / "takes/guard_way" / s2["id"] / f"{s2['id']}_1001"
+            way_rec = dict(acc_rec, workflow="x/h3_ref2va_sage.api.json", first_pass=fp,
+                           overrides=["145.lora_name=fusion_lite.safetensors", "136.width=864", "136.height=480", "123.sampler_name=res_multistep"])
+            (way_take / "run.json").write_text(json.dumps(way_rec), encoding="utf-8")
+            trial = work / "takes/guard_way" / s1["id"] / "made_before"
+            trial.mkdir(parents=True, exist_ok=True)
+            (trial / "run.json").write_text(json.dumps({"status": "success", "seed": 7, "workflow": "x/h3_ref2va_sage.api.json",
+                                                        "overrides": ["--lora trial.safetensors:0.4"]}), encoding="utf-8")
+            later = (trial / "run.json").stat().st_mtime + 50
+            os.utime(trial / "run.json", (later, later))
+            way_edl = json.loads((work / "edit/guard_a.edl.json").read_text(encoding="utf-8"))
+            way_entry = next(e for e in way_edl["segments"] if e["id"] == s2["id"])
+            way_entry["video"] = way_seg["accepted_take"]["path"]
+            (work / "edit/guard_way.edl.json").write_text(json.dumps(way_edl, ensure_ascii=False), encoding="utf-8")
+            way_cmd = [sys.executable, str(HERE / "project_status.py"), "ep_guard_way.json", "--prompts", "prompts/guard", "--takes", "takes/guard_way",
+                       "--selects", "selects"]
+            st_w = run(way_cmd + ["--edl", "edit/guard_way.edl.json"], work)
+            way_line = next((ln for ln in st_w.stdout.splitlines() if "make drafts:" in ln), "")
+            way_note = next((ln for ln in st_w.stdout.splitlines() if ln.startswith("note: the latest draft")), "")
+            way_block = st_w.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0]
+            seen = seen and "--set 136.width=864 --set 136.height=480 --set 145.lora_name=fusion_lite.safetensors" in way_line \
+                and "trial" not in way_line and f"as in the accepted take {s2['id']}_1001; " in way_line \
+                and "123.sampler_name" not in way_line.split(" (workflow")[0] \
+                and f"{s2['id']}_1001 was also made with --set 123.sampler_name=res_multistep, not repeated here" in way_line \
+                and "(made_before) was made another way than the accepted takes (--lora trial.safetensors:0.4 instead of" in way_note \
+                and f"follow the accepted take {s2['id']}_1001" in way_note \
+                and "the draft is in the edit as it is (it was saved without --crf" in way_block \
+                and "--set 145.lora_name=fusion_lite.safetensors" in way_block.split("To refine it after all:")[-1] \
+                and "--crf 16 --log" in way_block.split("To refine it after all:")[-1]
+            # ... a draft saved with --crf is not called plain; and of two second passes of the take the later one is offered
+            # when the edit holds the earlier (the clip made again with --crf 16 has to be picked - nothing else says so)
+            (way_take / "run.json").write_text(json.dumps(dict(way_rec, overrides=way_rec["overrides"] + ["--crf 16"])), encoding="utf-8")
+            st_w2 = run(way_cmd + ["--edl", "edit/guard_way.edl.json"], work)
+            (way_take / "run.json").write_text(json.dumps(way_rec), encoding="utf-8")
+            resaved = work / "takes/guard_way" / s2["id"] / f"{s2['id']}_crf16_{acc_rec.get('seed')}"
+            resaved.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(way_take / "clip.mp4", resaved / "clip.mp4")
+            (resaved / "run.json").write_text(json.dumps(dict(way_rec, overrides=way_rec["overrides"] + ["--crf 16"],
+                                                              files=[str(resaved / "clip.mp4")])), encoding="utf-8")
+            way_entry["video"] = os.path.relpath(resaved / "clip.mp4", work).replace(os.sep, "/")
+            (work / "edit/guard_way1.edl.json").write_text(json.dumps(way_edl, ensure_ascii=False), encoding="utf-8")
+            st_w1 = run(way_cmd + ["--edl", "edit/guard_way1.edl.json"], work)
+            shutil.rmtree(resaved)
+            block1 = st_w1.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0]
+            seen = seen and "the accepted take or a second pass of it" in block1 and "the draft is in the edit as it is. To refine" in block1 \
+                and "saved without --crf" not in block1
+            passes = []
+            for i, (tag, more) in enumerate((("refine", []), ("crf16", ["--crf 16"]))):
+                d = work / "takes/guard_way" / s2["id"] / f"{s2['id']}_{tag}_{acc_rec.get('seed')}"
+                d.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(way_take / "clip.mp4", d / "clip.mp4")
+                (d / "run.json").write_text(json.dumps({"status": "success", "seed": acc_rec.get("seed"), "segment": s2["id"],
+                                                        "inputs_sha": acc_rec.get("inputs_sha"), "second_pass": True, "from_latent": str(way_take),
+                                                        "first_pass": fp, "overrides": more, "workflow": "x/h3_ref2va_sage_refine.api.json",
+                                                        "files": [str(d / "clip.mp4")]}), encoding="utf-8")
+                os.utime(d / "run.json", (later + 100 * (i + 1), later + 100 * (i + 1)))
+                passes.append(d)
+            way_entry["video"] = os.path.relpath(passes[0] / "clip.mp4", work).replace(os.sep, "/")
+            (work / "edit/guard_way2.edl.json").write_text(json.dumps(way_edl, ensure_ascii=False), encoding="utf-8")
+            st_w3 = run(way_cmd + ["--edl", "edit/guard_way2.edl.json"], work)
+            way_entry["video"] = os.path.relpath(passes[1] / "clip.mp4", work).replace(os.sep, "/")
+            (work / "edit/guard_way3.edl.json").write_text(json.dumps(way_edl, ensure_ascii=False), encoding="utf-8")
+            st_w4 = run(way_cmd + ["--edl", "edit/guard_way3.edl.json"], work)
+            block3, block4 = (x.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0] for x in (st_w3, st_w4))
+            seen = seen and "saved without --crf" not in st_w2.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0] \
+                and (f"optional   the edit list uses {passes[0].name}, saved without --crf; {passes[1].name} is a later second pass of the "
+                     f"same take, saved with --crf 16. To put that one into the edit:") in block3 \
+                and f"--pick {s2['id']}=" in block3.split("To put that one into the edit:")[-1] and passes[1].name in block3.split("--pick")[-1] \
+                and "is a later second pass" not in block4
+            if not seen:
+                print("    overview, the way of the accepted takes:", way_line[-300:], "|", way_note[:300], "|", way_block[-500:], "|", block3[-500:])
+            # accepted takes that were not all made one way (a LoRA for one character, a trial on one segment): named at the
+            # top, so that what belonged to one segment is taken out of the commands that repeat the most recent one
+            plain = work / "takes/guard_way" / s1["id"] / f"{s1['id']}_plain"
+            plain.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(way_take / "clip.mp4", plain / "clip.mp4")
+            (plain / "run.json").write_text(json.dumps({"status": "success", "seed": 3, "segment": s1["id"], "workflow": "x/h3_ref2va_sage.api.json",
+                                                        "overrides": ["136.width=864", "136.height=480"],
+                                                        "files": [str(plain / "clip.mp4")]}), encoding="utf-8")
+            os.utime(plain / "run.json", (later - 5000, later - 5000))
+            mixed_ep = json.loads((work / "ep_guard_way.json").read_text(encoding="utf-8"))
+            mixed_s1 = next(g for g in mixed_ep["segments"] if g["id"] == s1["id"])
+            mixed_s1["status"] = "accepted"
+            mixed_s1["accepted_take"] = {"path": os.path.relpath(plain / "clip.mp4", work).replace(os.sep, "/")}
+            (work / "ep_guard_mixed.json").write_text(json.dumps(mixed_ep, ensure_ascii=False, indent=1), encoding="utf-8")
+            st_x = run([way_cmd[0], way_cmd[1], "ep_guard_mixed.json"] + way_cmd[3:] + ["--edl", "edit/guard_way.edl.json"], work)
+            mixed_note = next((ln for ln in st_x.stdout.splitlines() if ln.startswith("note: the accepted takes were not all made one way")), "")
+            # ... and a clip without a take record (made by hand in the ComfyUI window, another model) is not offered a
+            # second pass from "its seed": the refine workflow would make another clip from the segment's prompt
+            hand = work / "handmade" / "swap.mp4"
+            hand.parent.mkdir(exist_ok=True)
+            shutil.copyfile(way_take / "clip.mp4", hand)
+            hand_ep = json.loads((work / "ep_guard_way.json").read_text(encoding="utf-8"))
+            hand_seg = next(g for g in hand_ep["segments"] if g["id"] == s2["id"])
+            hand_seg["accepted_take"] = {"path": "handmade/swap.mp4"}
+            (work / "ep_guard_hand.json").write_text(json.dumps(hand_ep, ensure_ascii=False, indent=1), encoding="utf-8")
+            hand_edl = json.loads((work / "edit/guard_way.edl.json").read_text(encoding="utf-8"))
+            next(e for e in hand_edl["segments"] if e["id"] == s2["id"])["video"] = "handmade/swap.mp4"
+            (work / "edit/guard_hand.edl.json").write_text(json.dumps(hand_edl, ensure_ascii=False), encoding="utf-8")
+            st_h = run([way_cmd[0], way_cmd[1], "ep_guard_hand.json"] + way_cmd[3:] + ["--edl", "edit/guard_hand.edl.json"], work)
+            st_h2 = run([way_cmd[0], way_cmd[1], "ep_guard_hand.json"] + way_cmd[3:] + ["--edl", "edit/none.edl.json"], work)
+            hand_block, hand_block2 = (x.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0] for x in (st_h, st_h2))
+            seen = seen and f"{s1['id']}_plain - none of these; {s2['id']}_1001 - 145.lora_name=fusion_lite.safetensors" in mixed_note \
+                and f"repeat the most recent one, {s2['id']}_1001" in mixed_note \
+                and "the accepted takes were not all made one way" not in st_w.stdout \
+                and "optional   no second pass: this clip has no take record" in hand_block and "--seed" not in hand_block \
+                and "nothing on disk records it" not in hand_block \
+                and f"next       put it into the edit:" in hand_block2 and f"--pick {s2['id']}=handmade/swap.mp4. No second pass first" in hand_block2
+            if not seen:
+                print("    overview, mixed ways / a clip without a record:", mixed_note[:400], "|", hand_block[-600:], "|", hand_block2[-600:])
             # a first frame made before the segment it follows was accepted with another ending than planned: said until it
             # is made again or confirmed
             import takes as _tk
