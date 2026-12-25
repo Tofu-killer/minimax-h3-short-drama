@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check this machine can run the skill's QC and post-production scripts - no GPU, no models, about a minute.
+"""Check this machine can run the skill's QC and post-production scripts - no GPU, no models, a minute or two.
 
     python selfcheck.py                # everything that needs only ffmpeg
     python selfcheck.py --keep work    # keep the generated files to look at
@@ -1700,6 +1700,91 @@ def main():
                 record("make_edl.py keeps what was set by hand when an entry is rebuilt (sound file, J-cut; the cut with --pick on a clip "
                        "of the same length)", "PASS" if stays else "FAIL",
                        "" if stays else f"{repick.stdout.strip()[-400:]} | {redo.stdout.strip()[-300:]} | {e_pick} | {e_over}")
+        # ---- neighbouring segments of one scene: measured, shown side by side, evened out on request -----------------
+        try:
+            sys.path.insert(0, str(HERE / "h3lib"))
+            import look
+            lk = work / "look"
+            lk.mkdir(exist_ok=True)
+            base = ["ffmpeg", "-v", "error", "-y"]
+            enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "14", "-pix_fmt", "yuv420p"]
+            made = run(base + ["-f", "lavfi", "-i", "testsrc2=s=1344x768:r=24:d=3", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=3",
+                               "-vf", "eq=saturation=0.35:contrast=0.6,format=yuv420p", *enc, "-c:a", "aac", "-shortest", "look/k1.mp4"], work).returncode == 0
+            # k2: the same picture a little darker and cooler (a drift between two takes); k3: far darker (another light)
+            for name, lut in (("k2", "y='clip(round((val-16)*0.93+16-8),0,255)':u='clip(val+3,0,255)':v='clip(val-4,0,255)'"),
+                              ("k3", "y='clip(round((val-16)*0.55+16-20),0,255)'")):
+                made = made and run(base + ["-i", "look/k1.mp4", "-vf", f"format=yuv420p,lutyuv={lut}", *enc, "-c:a", "copy",
+                                            f"look/{name}.mp4"], work).returncode == 0
+            (work / "look_ep.json").write_text(json.dumps({"title": "look", "characters": [], "segments": [
+                {"id": k, "scene_id": "room", "shots": [{"index": 1, "dialogue": []}]} for k in ("k1", "k2", "k3")]}), encoding="utf-8")
+            edl_cmd = [sys.executable, str(HERE / "make_edl.py"), "look_ep.json", "--selects", "look", "--out", "edit/look.edl.json"]
+            built = run(edl_cmd, work)
+            told = ("look: neighbouring segments of one scene that differ" in built.stdout and "k1 -> k2 (scene room): k2 is darker by" in built.stdout
+                    and "cooler" in built.stdout and "k3: evening it out would take brightness" in built.stdout
+                    and "contact_sheet.py --edl" in built.stdout)
+            sheet = run([sys.executable, str(HERE / "contact_sheet.py"), "--edl", "edit/look.edl.json"], work)
+            shown = (work / "edit/look_cuts.png").is_file() and "row 1: k1 -> k2  same scene (room): k2 is darker by" in sheet.stdout \
+                and "2 cut(s), one row each" in sheet.stdout
+            mix_cmd = [sys.executable, str(HERE / "mix_episode.py"), "edit/look.edl.json", "--rough-cut", "--preset", "ultrafast"]
+            plain = run(mix_cmd + ["--out", "final/look_plain.mp4"], work)
+            even = run(mix_cmd + ["--out", "final/look_even.mp4", "--match-scenes"], work)
+            rep = json.loads((work / "final/look_even.mix.report.json").read_text(encoding="utf-8")) if even.returncode == 0 else {}
+            edl_now = json.loads((work / "edit/look.edl.json").read_text(encoding="utf-8"))
+            spans, at = {}, 0.0
+            for e in edl_now["segments"]:
+                n = (e["out_frame"] - e["in_frame"]) / 24
+                spans[e["id"]] = (at + 0.1, n - 0.2)
+                at += n
+            was = {k: look.measure(work / "final/look_plain.mp4", *spans[k]) for k in spans} if plain.returncode == 0 else {}
+            now = {k: look.measure(work / "final/look_even.mp4", *spans[k]) for k in spans} if even.returncode == 0 else {}
+            gap_was = abs(was["k1"]["y"] - was["k2"]["y"]) if was else 0
+            gap_now = abs(now["k1"]["y"] - now["k2"]["y"]) if now else 1
+            evened = (made and gap_was > 0.05 and 0.15 * gap_was < gap_now < 0.45 * gap_was           # 0.7 of the way: 30 % left
+                      and abs(now["k3"]["y"] - was["k3"]["y"]) < 0.004 and abs(now["k3"]["v"] - was["k3"]["v"]) < 0.004
+                      and set((rep.get("match_scenes") or {}).get("fixes") or {}) == {"k1", "k2"}
+                      and "k3" in ((rep.get("match_scenes") or {}).get("left_alone") or {})
+                      and "2 clip(s) moved towards the middle of their scene group" in even.stdout and "k3" in even.stdout
+                      and "left as it is" in even.stdout and "--match-scenes" not in plain.stdout
+                      # an exported timeline plays the clips themselves: the exporters say what is not in it
+                      and "k1 darker by" in look.not_in_export(rep, "the draft") and "The draft plays the clips themselves" in look.not_in_export(rep, "the draft")
+                      and look.not_in_export(json.loads((work / "final/look_plain.mix.report.json").read_text(encoding="utf-8")), "the draft") == "")
+            # "match": false set by hand: the segment is left out, the mark survives a rebuilt entry
+            next(e for e in edl_now["segments"] if e["id"] == "k2")["match"] = False
+            (work / "edit/look.edl.json").write_text(json.dumps(edl_now, ensure_ascii=False, indent=1), encoding="utf-8")
+            off = run(mix_cmd + ["--out", "final/look_off.mp4", "--match-scenes", "--dry-run"], work)
+            again = run(edl_cmd + ["--pick", "k2=look/k2.mp4"], work)
+            kept_mark = next(e for e in json.loads((work / "edit/look.edl.json").read_text(encoding="utf-8"))["segments"] if e["id"] == "k2").get("match") is False
+            by_hand = "nothing to even out" in off.stdout and '"match": false of the earlier entry stays' in again.stdout and kept_mark \
+                and "k1 -> k2" not in again.stdout
+            # a rough cut from the accepted takes themselves, before any second pass - and never over an edit that holds other clips
+            acc = json.loads((work / "look_ep.json").read_text(encoding="utf-8"))
+            for seg in acc["segments"]:
+                seg["accepted_take"] = {"path": f"look/{seg['id']}.mp4"}
+            (work / "look_acc.json").write_text(json.dumps(acc), encoding="utf-8")
+            (work / "look2").mkdir(exist_ok=True)
+            for k in ("k1", "k2", "k3"):
+                shutil.copyfile(work / "look/k1.mp4", work / "look2" / f"{k}.mp4")
+            rough_cmd = [sys.executable, str(HERE / "make_edl.py"), "look_acc.json", "--accepted", "--out"]
+            rough = run(rough_cmd + ["edit/look_rough.edl.json"], work)
+            run([sys.executable, str(HERE / "make_edl.py"), "look_acc.json", "--selects", "look2", "--out", "edit/look2.edl.json"], work)
+            refused = run(rough_cmd + ["edit/look2.edl.json"], work)
+            neither = run([sys.executable, str(HERE / "make_edl.py"), "look_acc.json", "--out", "edit/look3.edl.json"], work)
+            rough_clips = [e["video"] for e in json.loads((work / "edit/look_rough.edl.json").read_text(encoding="utf-8"))["segments"]] \
+                if (work / "edit/look_rough.edl.json").is_file() else []
+            kept2 = [e["video"] for e in json.loads((work / "edit/look2.edl.json").read_text(encoding="utf-8"))["segments"]]
+            from_accepted = rough.returncode == 0 and [Path(c).as_posix() for c in rough_clips] == ["look/k1.mp4", "look/k2.mp4", "look/k3.mp4"] \
+                and refused.returncode != 0 and "already holds other clips than the accepted takes" in (refused.stderr + refused.stdout) \
+                and all("look2" in c for c in kept2) and neither.returncode != 0 and "--accepted" in (neither.stderr + neither.stdout)
+            good = told and shown and evened and by_hand and from_accepted
+            record("neighbouring segments of one scene (difference told by make_edl.py, both sides of each cut on one sheet, "
+                   "evened out by mix_episode.py --match-scenes, left alone when too far apart or marked by hand; "
+                   "a rough cut from the accepted takes with --accepted)", "PASS" if good else "FAIL",
+                   "" if good else f"told={told} shown={shown} evened={evened} by_hand={by_hand} from_accepted={from_accepted} gaps={gap_was:.4f}->{gap_now:.4f} | "
+                                   f"{rough.stdout.strip()[-200:]} {rough.stderr.strip()[-200:]} | {refused.stderr.strip()[-200:]} | "
+                                   f"{built.stdout.strip()[-300:]} | {sheet.stdout.strip()[-200:]} {sheet.stderr.strip()[-200:]} | "
+                                   f"{even.stdout.strip()[-300:]} {even.stderr.strip()[-200:]} | {off.stdout.strip()[-160:]} | {again.stdout.strip()[-200:]}")
+        except Exception as e:  # noqa: BLE001
+            record("neighbouring segments of one scene", "FAIL", f"{type(e).__name__}: {e}")
         if a.keep:
             print(f"files kept in {work}")
 

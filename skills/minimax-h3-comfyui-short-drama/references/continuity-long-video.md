@@ -91,4 +91,4 @@
 
 - 钉头是否被渲染成定格：Motion-Context `tests/freeze_detect.py`，或本 skill 的 `scripts/qc_probe.py`（freezedetect）。
 - 接缝音频：MC `tests/seam_probe.py A.flac B_untrimmed.flac`。
-- 亮度/纹理漂移：联络表对比第 1 段与第 N 段的同构图帧。
+- 亮度/纹理漂移：联络表对比第 1 段与第 N 段的同构图帧。相邻段之间的亮度 / 色偏差别不用自己找：`contact_sheet.py --edl <剪辑单>` 把每个切点的两侧并排，同场的切点带数字（`qc-and-assembly.md` §3「同一场的两段接起来一亮一暗」）。

@@ -13,6 +13,10 @@ Stages (each writes a file; --keep-temp DIR keeps them, so a failure is easy to 
                delivery size (lanczos; --fit cover crops, contain pads), subtitles burned in the same pass when
                --ass is given, encoded ONCE, then concatenated without re-encoding. Positions come from summed
                frame counts (h3lib/edl.py), never from summed seconds.
+               --match-scenes: neighbouring segments of one scene are brought closer in brightness and tint in
+               that same encode (h3lib/look.py: each clip is moved 70 % of the way to the middle of its group;
+               a clip that differs by more than a drift between two takes is left alone, and so is every segment
+               whose entry has "match": false). Off unless asked for; --dry-run prints what it would do.
   2. dialogue  each segment's sound (the take's own audio = "native", or a dialogue stem named in the EDL) is
                trimmed, level-matched, given 10 ms / 120 ms fades and placed at its timecode; an L-cut lets it
                outlast its picture. Level matching uses the loudness of the SPOKEN parts (line times written by
@@ -28,7 +32,7 @@ Stages (each writes a file; --keep-temp DIR keeps them, so a failure is easy to 
                target, true peak <= -1.0 dBTP. A JSON report is written next to the output.
 
 EDL fields used: fps, width, height, segments[{id, video, src_fps, in_frame, out_frame, audio ("native" | path |
-null), nondialogue, l_cut, j_cut, scene, lines[{start, end, gain_db}]}], ambience{scene: {file, gain_db}},
+null), nondialogue, l_cut, j_cut, scene, match, lines[{start, end, gain_db}]}], ambience{scene: {file, gain_db}},
 music{file, gain_db, fade_in, fade_out, loop, duck{depth_db, pre, post, attack, release, mode ("lines" |
 "sidechain"), threshold, ratio}},
 loudness{dialogue_lufs, program_lufs, true_peak}.
@@ -58,6 +62,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
+import look  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -204,6 +209,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--ass", help="burn this ASS/SRT subtitle file into the picture (same encode, no extra generation loss)")
     ap.add_argument("--fit", choices=["cover", "contain"], default="cover", help="how clips of another aspect meet the delivery size")
+    ap.add_argument("--match-scenes", action="store_true",
+                    help="bring neighbouring segments of one scene closer in brightness and tint (see stage 1 above)")
+    ap.add_argument("--match-strength", type=float, default=look.STRENGTH,
+                    help="with --match-scenes: how far each clip moves towards the middle of its group, 0..1 (default %(default)s)")
     ap.add_argument("--crf", type=int, default=16)
     ap.add_argument("--preset", default="medium")
     ap.add_argument("--no-music", action="store_true")
@@ -297,6 +306,23 @@ def main():
     not_chosen = [f"{w} (checked against the storyboard as it is now: accept a take with observe_take.py, or put the accepted one "
                   f"in with make_edl.py --pick <segment>=<clip>)"
                   for w in take_records.edit_against_storyboard(edl, edl_path)]
+    matched = None
+    if a.match_scenes:
+        if not 0 < a.match_strength <= 1:
+            sys.exit("--match-strength takes a value above 0 and up to 1")
+        matched = look.plan(edl, resolve, a.match_strength)
+        if matched["fixes"]:
+            print(f"--match-scenes (strength {a.match_strength:g}): {len(matched['fixes'])} clip(s) moved towards the middle of their scene group")
+            for sid, f in matched["fixes"].items():
+                print(f"  {sid:>6}  {look.fix_said(f)}  (luma x{f['gain']:.3f} {f['lift'] * 219:+.1f}, chroma "
+                      f"{f['du'] * 224:+.1f} / {f['dv'] * 224:+.1f} in 8-bit steps; group {', '.join(f['group'])})")
+        else:
+            print("--match-scenes: nothing to even out - no two neighbouring segments of one scene differ enough"
+                  + ("" if look.groups(edl["segments"]) else " (no two neighbouring segments share a scene)"))
+        for line in look.lines(matched, fixing=True):
+            print(f"  {line}")
+        if matched["unread"]:
+            print(f"  not measured (ffmpeg gave no frame): {', '.join(matched['unread'])}")
     if a.dry_run:
         if edl_lib.subtitles_stale(edl, edl_path):
             print("WARN  the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py before mixing with --ass")
@@ -336,6 +362,8 @@ def main():
             name = f"v_{i:03d}.mp4"
             vf = (f"trim=start_frame={s['in_frame']}:end_frame={s['out_frame']},setpts=PTS-STARTPTS,fps={fps:g},"
                   f"tpad=stop_mode=clone:stop_duration=1,{geo},setsar=1")
+            if matched and p["id"] in matched["fixes"]:      # before the subtitles: the text keeps its own white
+                vf += ",format=yuv420p," + look.lut(matched["fixes"][p["id"]])
             if subs_name:
                 # after the fps filter one PTS tick is one frame: shift by whole frames, so a cue that starts on
                 # frame k is drawn from frame k (a seconds-based offset lands a hair early and loses a frame)
@@ -636,6 +664,8 @@ def main():
                                "true_peak_dbfs": peak, "pre_master_lufs": pre_meas[0] if pre_meas else None,
                                "normalization": norm},
                   "music_duck_db": duck_db, "music_duck_method": duck_how, "subtitles_burned": bool(a.ass),
+                  "match_scenes": ({"strength": a.match_strength, "fixes": matched["fixes"], "left_alone": matched["apart"]}
+                                   if matched else None),
                   "cut_signature": edl_lib.cut_signature(edl), "clips_signature": edl_lib.clips_signature(edl, edl_path),
                   "sound_signature": edl_lib.sound_signature(edl, edl_path), "music_used": bool(music),
                   "output_sha": edl_lib.clip_sha(out),

@@ -436,6 +436,17 @@ def script_drift(seg: dict, episode: Path) -> str:
               "(build_prompts.py --only) and make its take again")
 
 
+def accepted_clip(acc: dict, episode: Path) -> Path | None:
+    """The file a segment records as its accepted take, None when the record names none or the file is gone."""
+    rel = Path(str((acc or {}).get("path") or ""))
+    if not rel.name:
+        return None
+    for base in ([Path()] if rel.is_absolute() else [Path.cwd(), Path(episode).resolve().parent.parent]):
+        if (base / rel).is_file():
+            return base / rel if rel.is_absolute() or base != Path.cwd() else rel
+    return None
+
+
 def accepted_record(acc: dict, episode: Path) -> dict | None:
     """run.json of the take a segment records as accepted, None when it cannot be found."""
     rel = Path(str(acc.get("path") or ""))

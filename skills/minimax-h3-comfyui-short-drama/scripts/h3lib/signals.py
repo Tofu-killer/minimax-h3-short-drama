@@ -390,14 +390,24 @@ def stamped_sheet(path: Path, samples: list[tuple[float, str]], sheet: Path, wid
                   font: Path | None = None) -> None:
     """Tile the frames at the given (seconds, tag) into one image, each stamped "<seconds>s <tag>".
     Tags must be plain words (letters, digits, spaces). Raises RuntimeError when ffmpeg fails."""
+    mixed_sheet([(path, t, tag) for t, tag in samples], sheet, width, cols, font)
+
+
+def mixed_sheet(samples: list[tuple[Path, float, str]], sheet: Path, width: int = 480, cols: int = 4,
+                font: Path | None = None, height: int | None = None) -> None:
+    """The same for frames of several clips: (clip, seconds, tag) each. Clips of different sizes need `height`: every
+    frame is then fitted into width x height (bars where the shape differs), so that the tiles line up.
+    Raises RuntimeError when ffmpeg fails."""
     import tempfile
     font = font if font is not None else find_font()
-    path, sheet = Path(path).resolve(), Path(sheet).resolve()
+    sheet = Path(sheet).resolve()
     sheet.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        for i, (t, tag) in enumerate(samples):
-            vf = f"scale={width}:-2"
+        for i, (path, t, tag) in enumerate(samples):
+            path = Path(path).resolve()
+            vf = f"scale={width}:-2" if not height else \
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
             if font:                                 # run inside the font folder so the filter needs no path escaping
                 vf += (f",drawtext=fontfile={font.name}:text='{t:.2f}s {tag}':x=8:y=h-th-10:fontsize={max(14, width // 22)}"
                        f":fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=6")

@@ -2,6 +2,7 @@
 """Build the edit decision list (EDL) for an episode from the storyboard and the selected takes.
 
     python3 make_edl.py episodes/ep01.json --selects selects/ep01 --out edit/ep01.edl.json
+    python3 make_edl.py episodes/ep01.json --accepted --out edit/ep01_rough.edl.json      (rough cut from the accepted drafts)
 
 "Selecting" a take means copying (or moving) the chosen, refined clip into the selects folder under a name that
 starts with its segment id - one clip per segment. For every storyboard segment the script takes the first match of
@@ -35,6 +36,12 @@ Each clip is compared with the take the storyboard records as accepted (observe_
 a second pass of it (same prompt, references and seed) pass in silence; anything else - another seed, a draft made from
 an earlier prompt, a segment without an accepted take - gets a WARN line. The edit list is written either way.
 
+After the edit list is written, neighbouring segments that play in the same scene are compared in overall
+brightness and tint (h3lib/look.py; needs ffmpeg, skipped without it). Where two sides of a cut differ, a "look:" line
+says so and names the two ways on: see both sides (contact_sheet.py --edl) and choose another draft, or let the mix
+even them out (mix_episode.py --match-scenes). An entry with "match": false set by hand is left out of that comparison
+(the light changes there on purpose) and keeps the mark when the entry is built again.
+
 Needs ffprobe on PATH. Standard library only.
 """
 from __future__ import annotations
@@ -49,6 +56,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
+import look  # noqa: E402
 import takes as take_records  # noqa: E402
 
 
@@ -149,6 +157,9 @@ def keep_hand_edits(new: dict, before: dict | None, picked: bool, rule) -> list[
     if float(before.get("j_cut") or 0):
         new["j_cut"] = before["j_cut"]
         said.append(f"the J-cut of the earlier entry stays ({before['j_cut']} s)")
+    if before.get("match") is False:
+        new["match"] = False
+        said.append('"match": false of the earlier entry stays (this segment is not evened out with its neighbours)')
     was = {k: before.get(k) for k in ("in_frame", "out_frame", "l_cut")}
     now = {k: new.get(k) for k in was}
     if None in (was["in_frame"], was["out_frame"]):
@@ -185,7 +196,10 @@ source_take, lines_of_take, script_drift, provenance = (take_records.source_take
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("episode")
-    ap.add_argument("--selects", required=True, help="folder holding one chosen (refined) clip per segment")
+    ap.add_argument("--selects", help="folder holding one chosen (refined) clip per segment (not needed with --accepted)")
+    ap.add_argument("--accepted", action="store_true",
+                    help="a rough cut before the second pass: every segment uses the take the storyboard records as accepted "
+                         "(the draft itself) instead of a clip from --selects. Give it its own file: --out edit/<episode>_rough.edl.json")
     ap.add_argument("--out", required=True)
     ap.add_argument("--fps", type=float, default=24.0)
     ap.add_argument("--size", default="1920x1080", help="delivery size WxH")
@@ -209,13 +223,33 @@ def main():
     before = {s["id"]: s for s in prev.get("segments", [])}
     old = {} if a.overwrite else before
 
-    selects = Path(a.selects)
+    if not a.selects and not a.accepted:
+        sys.exit("give --selects <folder with one chosen clip per segment>, or --accepted for a rough cut from the accepted takes")
+    selects = Path(a.selects) if a.selects else Path("(no --selects folder)")
     picks = {}
     for item in a.pick:
         k, _, v = item.partition("=")
         if not Path(v).exists():
             sys.exit(f"--pick {k}: clip not found: {v}")
         picks[k.strip()] = Path(v)
+    if a.accepted:
+        # the accepted takes themselves, as they lie in takes/: what the film is before any second pass
+        mine = {seg["id"]: take_records.accepted_clip(seg.get("accepted_take") or {}, ep_path) for seg in ep["segments"]}
+        if not any(mine.values()) and not picks:
+            sys.exit("--accepted: the storyboard records no accepted take that is on disk. A take is accepted with "
+                     "observe_take.py <clip> --episode <storyboard> --segment <id> --write \"<what its last frames show>\" "
+                     "(or --as-planned); until then --pick <segment>=<clip> names the clips one by one")
+        other = [f"{sid}: {before[sid].get('video')}" for sid, clip in mine.items()
+                 if clip and sid in before and sid not in picks and before[sid].get("video")
+                 and Path(str(before[sid]["video"])).resolve() != clip.resolve()]
+        if other and not a.overwrite:
+            sys.exit(f"{out_path} already holds other clips than the accepted takes ({'; '.join(other[:3])}{' ...' if len(other) > 3 else ''}): "
+                     f"--accepted would put the drafts in their place. A rough cut gets its own file "
+                     f"(--out {out_path.with_name(out_path.name.split('.')[0] + '_rough.edl.json')}); "
+                     f"to replace these entries on purpose add --overwrite")
+        for sid, clip in mine.items():
+            if clip and sid not in picks:
+                picks[sid] = clip
     segments, missing, doubts, untraced, replaced, ambiguous, drifted = [], [], [], [], [], [], []
     any_accepted = any(seg.get("accepted_take") for seg in ep["segments"])
 
@@ -354,12 +388,28 @@ def main():
               f"not picked, the film will be soft there")
     for line in shapes:
         print(f"WARN {line}")
+    try:
+        found = look.plan(edl, lambda q: edl_lib.resolve(out_path, q))
+    except OSError:                                          # no ffmpeg on PATH: the edit list itself needs only ffprobe
+        found = None
+    differ = look.lines(found) if found else []
+    if differ:
+        print("look: neighbouring segments of one scene that differ in overall brightness, tint or contrast -")
+        for line in differ:
+            print(f"  {line}")
+        print(f"  These numbers describe the whole frame (a close-up and a wide shot differ in them with the light unchanged). "
+              f"See both sides of each cut: python {Path(__file__).resolve().parent / 'contact_sheet.py'} --edl {out_path}. "
+              f"A real jump: another draft of that segment before the second pass, or mix_episode.py --match-scenes on the "
+              f"finished clips (references/qc-and-assembly.md section 3)")
     if doubts:
         print(f"CHECK: {', '.join(doubts)} - the clip in the edit is not a clean second pass of the take that was accepted "
               f"(WARN lines above say what it is). To use another clip: --pick <segment>=<clip> (rebuilds that segment's entry only)")
     if not any_accepted:
         print("note: the storyboard records no accepted takes (observe_take.py was not used), so the clips are taken as given")
-    if missing:
+    if missing and not a.selects:
+        print(f"MISSING: {', '.join(missing)} - no accepted take on disk for these (observe_take.py records one; "
+              f"--pick <segment>=<clip> names a clip directly)")
+    elif missing:
         print(f"MISSING selected clips for: {', '.join(missing)} (looked under {selects})")
     if ambiguous:
         print(f"NOT DECIDED: {', '.join(ambiguous)} - more than one clip each (AMBIGUOUS lines above); the edit list "

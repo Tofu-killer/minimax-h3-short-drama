@@ -82,7 +82,7 @@ def main():
     if not drafts.is_dir():
         sys.exit(f"drafts folder not found: {drafts}\n(in 剪映: 全局设置 -> 草稿位置)")
     name = a.name or edl.get("name") or edl_path.stem
-    gains = {}
+    gains, rep = {}, None
     if a.report:
         rep = json.loads(Path(a.report).read_text(encoding="utf-8"))
         gains = {s["id"]: float(s.get("gain_db") or 0.0) for s in rep.get("segments", [])}
@@ -241,6 +241,9 @@ def main():
         print("  master_mix is muted: un-mute it and mute the rest only if no cut was moved")
     for n_ in notes:
         print("  NOTE " + n_)
+    import look
+    if look.not_in_export(rep, "the draft"):
+        print("  NOTE " + look.not_in_export(rep, "the draft") + " (in 剪映: 调节)")
     edl_lib.note_export(edl, edl_path, "capcut", str(drafts / name))
     if edl_lib.subtitles_stale(edl, edl_path):
         print("  WARN the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py again, then export once more")

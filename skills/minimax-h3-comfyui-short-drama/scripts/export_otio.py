@@ -142,6 +142,14 @@ def main():
     stale = edl_lib.mix_is_stale(edl, report_path=report, mix_path=a.mix, edl_path=edl_path) if a.mix else None
     if stale:
         print("WARN " + stale)
+    if report and Path(report).is_file():
+        import look
+        try:
+            evened = look.not_in_export(json.loads(Path(report).read_text(encoding="utf-8")), "the exported timeline")
+        except (OSError, ValueError):
+            evened = ""
+        if evened:
+            print("NOTE " + evened)
     print("media paths in the exported files are absolute: export on the machine that holds the clips")
 
 

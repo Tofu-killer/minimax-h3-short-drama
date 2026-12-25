@@ -591,6 +591,12 @@ def main():
     todo = ""
     if not edl:
         print("     edit       no edit list yet")
+        rough = edl_path.with_name(f"{name}_rough.edl.json")
+        if len(reports) > 1 and all(r["accepted"] for r in reports) and not rough.exists():
+            # the cheapest moment to see that two takes of one room do not sit together: before the second pass
+            print(f"     rough cut  optional, before the second pass - the accepted drafts as one film, and both sides of every cut "
+                  f"on one sheet (brightness and tint between segments of one scene are compared): "
+                  f"{py('make_edl.py')} {cli(ep_path)} --accepted --out {cli(rough)}, then {py('contact_sheet.py')} --edl {cli(rough)}")
         if all(r["accepted"] for r in reports):
             todo = f"{py('make_edl.py')} {cli(ep_path)} --selects {cli(selects)} --out {cli(edl_path)}"
     else:
