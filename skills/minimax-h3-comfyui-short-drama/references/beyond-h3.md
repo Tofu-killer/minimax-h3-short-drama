@@ -33,7 +33,7 @@
 | 怎么工作 | `akatz-ai/MiniMax-H3-Character-Swap-LoRA` V1.5 挂在 Ref2VA 上：参考视频（`<Video 1>`）管动作和时序，一张人像（`<Picture 1>`）管换成谁 | 驱动视频决定动作，一张角色图决定外观（本页 §1 的表） |
 | 许可 | MiniMax H3 社区许可，和底模是同一份（条款摘录在 `model-and-modes.md`） | Apache-2.0 |
 | 要下的文件 | LoRA 155 MB，加 FL2V 8 步 v1.0 768p 的 Turbo（`fetch_models.py --sets fl2va` 里有）；`local-stack-and-acceleration.md` §7 | HF `Comfy-Org/Wan-Animate-2`，官方模板 `video_wan_animate2` 加载五个：`diffusion_models/wan_animate_2_int8_convrot.safetensors`（16.7 GB）、`loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors`（0.7 GB）、`text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors`（6.7 GB）、`clip_vision/clip_vision_h.safetensors`（1.3 GB）、`vae/Wan2_1_VAE_bf16.safetensors`（0.25 GB），合计约 25.6 GB，各放进 `models/` 下同名的文件夹。`fetch_models.py` 不认识它们，下法见 `local-stack-and-acceleration.md` §7 开头 |
-| 现成的工作流在 0.37.2 上能不能开 | 有两份，都不能直接用。官方模板 `video_minimax_h3_character_swap` 要 ComfyUI ≥ 0.48。LoRA 作者自己的那份在他的节点包 `akatz-ai/h3-relay` 2.0 里（`example_workflows/toolkit/H3-Character-Swap.json`）：标的最低版本是 0.37.0，用 SAM 3.1 圈出要换的人（另要 `Comfy-Org/sam3.1` 的权重）、按窗口接力、成片直接用源视频的原声——但作者写明的验证环境是 Linux + 4090，包的元数据里平台也只列了 Linux；他的验证记录里 Windows 只在 Wine 下试过安装和源视频预处理，没有在 Windows 上跑过模型 | GitHub 上这份模板用到的 33 种后端节点（`WanAnimate2ToVideo`、`WanAnimate2Cache` 和其余 31 种）0.37.2 的源码里都有；模板本身没有在这套流程里打开过 |
+| 现成的工作流在 0.37.2 上能不能开 | 有两份，都不能直接用。官方模板 `video_minimax_h3_character_swap` 要 ComfyUI ≥ 0.48。LoRA 作者自己的那份在他的节点包 `akatz-ai/h3-relay` 2.0 里（`example_workflows/toolkit/H3-Character-Swap.json`）：标的最低版本是 0.37.0，用 SAM 3.1 圈出要换的人（另要 `Comfy-Org/sam3.1` 的权重）、按窗口接力、成片直接用源视频的原声——但作者写明的验证环境是 Linux + 4090，包的元数据里平台也只列了 Linux；他的验证记录里 Windows 只在 Wine 下试过安装和源视频预处理，没有在 Windows 上跑过模型。另外按源码看（没有运行）：这份工作流默认每个窗口 124 帧、窗口之间带 18 帧历史，带历史的那一步要用 ComfyUI 的 `comfy.audio` 模块——它 2026-09-21 才加进主线，0.37.2 这条发布线里没有（作者验证用的那个提交和 0.38.0 起都有）。所以在 0.37.2 上，源视频超过一个窗口（124 帧 ≈ 5.2 s）会在第二个窗口报 `No module named 'comfy.audio'`；一个窗口以内的不走这一步 | GitHub 上这份模板用到的 33 种后端节点（`WanAnimate2ToVideo`、`WanAnimate2Cache` 和其余 31 种）0.37.2 的源码里都有；模板本身没有在这套流程里打开过 |
 | 声音 | **重新生成的**，不是原声 | 没有声音 |
 | 和其它段接不接得上 | 同一个模型，质感一致 | 480p–720p，要超分；质感和 H3 的段不同，按本页 §2 的硬规则处理 |
 
@@ -56,7 +56,7 @@
 
 **把原声贴回去**（舞蹈必须贴——生成的声音不是原来那段音乐）：片段照常选片、进剪辑单，然后把剪辑单里这一段的 `"audio"` 从 `"native"` 改成第 3 步存的那个文件（`"audio": "audio/src_audio.wav"`），重跑 `mix_episode.py`。混音时这一段的声音从这个文件里取，取的入点和出点跟画面一样，所以原声文件要和片段从同一帧开始（第 2、3 步出来的两个文件就是对齐的）。以后用 `make_edl.py --pick` 换这一段的片段，这个设置会留着，并打印一行 `the sound of this segment stays …`。口型：作者自己写明原声贴回去只是工具的功能，「不代表口型是准的」——有人开口唱或说话的段要逐条看。
 
-**先小后大**：第一次只做 5 s（124 帧）、一个人、不遮挡的一段，过了身份门禁和人眼再做长的。作者自述「身份、源时序、表情、遮挡和切镜仍会漂」；出来的片段照样要采纳（`observe_take.py`）才进成片。
+**先小后大**：第一次只做 5 s（124 帧）、一个人、不遮挡的一段，过了身份门禁和人眼再做长的。用作者那份工作流、又留在 0.37.2 上的话，124 帧也是上限（上表）：更长的源——比如 8 s 的舞蹈是 192 帧——有三个办法，都没有试过：把工作流里的 `window_frames` 调到不小于源的帧数，让整段只有一个窗口（要填 17n+5 的数，最大 362；192 正好是一个，24 GB 放不放得下没有数据）；切成每段不超过 124 帧分别换，段与段之间按硬切处理；或者放到并排装的新版本上做（`local-stack-and-acceleration.md` §6）。作者自述「身份、源时序、表情、遮挡和切镜仍会漂」；出来的片段照样要采纳（`observe_take.py`）才进成片。
 
 
 ## 1. 本地替补表（ComfyUI 0.37.2 核心已内置这些节点；RelayVSR 需 ≥ 0.45）
