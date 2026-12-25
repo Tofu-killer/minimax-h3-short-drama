@@ -651,6 +651,9 @@ def render(plan: Plan, episode: str) -> tuple[str, int, int]:
             state = "have it" if i["have"] else f"{i['n']} candidates"
             lines.append(f"- **{i['what']}** -> `{i['dest']}`  ({state})")
             if i["have"]:
+                due = next((c for c in getattr(plan, "checks", {}).values() if c.get("kind") == "outfit" and c["picture"] == i["dest"]), None)
+                if due:                                       # on disk, and made without a picture of the look worn there
+                    lines.append(f"  - CHECK: {due['why']}. {due['fix']}")
                 lines += ["  - on disk. For other candidates of the same prompt, run it with another --seed:", "", f"      {i['cmd']}", ""]
                 continue
             if i.get("stale"):
@@ -721,13 +724,25 @@ def main():
     by_picture = {str(seg.get("first_frame")): prev for prev, seg in zip(raw.get("segments", []), raw.get("segments", [])[1:])
                   if seg.get("first_frame")}
     fits = plan.record.setdefault("fits", {})
+    looks = plan.record.setdefault("fits_look", {})           # first frames confirmed to show the look worn in their segment
+    plan.record_file.parent.mkdir(parents=True, exist_ok=True)
+    plan.record_file.write_text(json.dumps(plan.record, ensure_ascii=False, indent=1), encoding="utf-8")
+    undressed = {c["picture"]: c for c in take_records.outfit_first_frames(raw, Path(a.episode), plan.record_file).values()}
+    firsts = {str(seg.get("first_frame")) for seg in raw.get("segments", []) if seg.get("first_frame")}
     for pic in a.fits:
-        key = pic if pic in by_picture else Path(pic).as_posix()
+        key = pic if pic in firsts else Path(pic).as_posix()
         prev = by_picture.get(key)
-        if prev is None or not str(prev.get("observed_end_state") or "").strip():
-            sys.exit(f"--fits {pic}: no segment's first_frame is written like this, or the segment before it has no accepted take yet "
-                     f"(first frames that follow another segment: {', '.join(by_picture) or 'none'})")
-        fits[key] = take_records.text_sha(prev["observed_end_state"].strip())
+        said = False
+        if prev is not None and str(prev.get("observed_end_state") or "").strip():
+            fits[key] = take_records.text_sha(prev["observed_end_state"].strip())
+            said = True
+        if key in undressed:                                  # looked at: it does show the person in that look
+            looks[key] = undressed[key]["token"]
+            said = True
+        if not said:
+            sys.exit(f"--fits {pic}: no segment's first_frame is written like this, or there is nothing to confirm about it - the "
+                     f"segment before it has no accepted take yet, and nobody in its segment wears another look it was made "
+                     f"without (first frames that follow another segment: {', '.join(by_picture) or 'none'})")
     plan.record_file.parent.mkdir(parents=True, exist_ok=True)
     plan.record_file.write_text(json.dumps(plan.record, ensure_ascii=False, indent=1), encoding="utf-8")
     plan.checks = take_records.stale_first_frames(raw, Path(a.episode), plan.record_file)
@@ -747,6 +762,9 @@ def main():
               f"{plan.canvas[0]}x{plan.canvas[1]}. If the takes are made at {m_cv.group(1)}x{m_cv.group(2)}, say so once: "
               f"--canvas {m_cv.group(1)}x{m_cv.group(2)}")
     for sid, c in plan.checks.items():
+        if c.get("fix"):                                      # made without a picture of the look worn in its segment
+            print(f"CHECK {sid}: {c['why']}. {c['fix']}")
+            continue
         print(f"CHECK {sid}: {c['why']}. Look at the picture against that ending. If the pose or the positions differ: change {sid}'s "
               f"first_frame_prompt (and its first shot) to the observed ending and run this again - it is then listed to make again. "
               f"If it still fits: add --fits {c['picture']}")

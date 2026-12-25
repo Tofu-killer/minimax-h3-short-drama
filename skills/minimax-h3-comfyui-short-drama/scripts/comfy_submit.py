@@ -380,9 +380,14 @@ def apply_media(wf: dict, media_json: Path, server: str, media: dict, do_upload:
     prompt_file = media_json.parent / spec.get("prompt_file", f"{spec['segment']}.txt")
     if not prompt_file.exists():
         die(f"--media: prompt file not found: {prompt_file}")
-    inputs["prompt"] = prompt_file.read_text(encoding="utf-8")
+    inputs["prompt"] = take_records.read_prompt(prompt_file)
     frames = spec.get("frames")
     lines = [f"segment {spec['segment']} ({mode}) -> node {nid} ({want}); prompt {prompt_file.name}, {len(inputs['prompt'].split())} words"]
+    touched = take_records.hand_edited(media_json)
+    if touched:                             # the take is made from these files as they are - say that they are not what the storyboard gives
+        lines.append(f"note: {' and '.join(touched)} {'was' if len(touched) == 1 else 'were'} edited by hand after build_prompts.py "
+                     f"wrote {'it' if len(touched) == 1 else 'them'}: this take is made from the edited "
+                     f"file{'s' if len(touched) > 1 else ''}, which the storyboard does not contain (build_prompts.py shows the difference)")
     if frames:
         inputs["length"] = int(frames)
         for k, v in wf.items():
@@ -1424,9 +1429,12 @@ def keep_inputs(dest: Path, wf: dict, spec: dict | None, media_json: str | None,
             with open(dest / ("prompt.txt" if i == 0 else f"prompt_{i + 1}.txt"), "w", encoding="utf-8", newline="") as fh:
                 fh.write(t)                                          # byte for byte: no CRLF translation
         if spec and texts:
-            kept = dict(spec)
+            kept = {k: v for k, v in spec.items() if k not in take_records.FINGERPRINTS}      # a record, not a build to be guarded
             kept.setdefault("copied_from", str(media_json))          # the file the stale checks keep comparing with
             kept["prompt_file"] = "prompt.txt"
+            touched = take_records.hand_edited(media_json) if media_json else []
+            if touched:
+                kept["edited_by_hand"] = touched                     # this take was not made from what the storyboard gave
             (dest / "media.json").write_text(json.dumps(kept, ensure_ascii=False, indent=1), encoding="utf-8")
     except OSError as e:
         print(f"  note: could not keep a copy of the prompt in {dest}: {e}")
@@ -1916,6 +1924,32 @@ def accepted_in(dest: Path, found: list | None = None) -> str:
     return ""
 
 
+def used_in_edit(dest: Path) -> str:
+    """'<segment> in <edit list>' when an edit list of this project (edit/*.edl.json below the folder the command runs
+    in) uses a clip that lies in this take folder, else ''. A second pass is in the film without being the accepted
+    take: the storyboard does not name it, the edit list does."""
+    try:
+        here = dest.resolve()
+    except OSError:
+        return ""
+    for edl in sorted(Path("edit").glob("*.edl.json")):
+        try:
+            raw = json.loads(edl.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for seg in (raw.get("segments") or []) if isinstance(raw, dict) else []:
+            rel = Path(str(seg.get("video") or "")) if isinstance(seg, dict) else Path("")
+            if not rel.name:
+                continue
+            for base in ([Path()] if rel.is_absolute() else [Path.cwd(), edl.resolve().parent]):
+                try:
+                    if (base / rel).resolve().parent == here and (base / rel).is_file():
+                        return f"{seg.get('id', '?')} in {edl.as_posix()}"
+                except OSError:
+                    continue
+    return ""
+
+
 def holds_earlier_run(dest: Path) -> bool:
     """True when the take folder already has files that a new, different run would push aside."""
     try:
@@ -2338,15 +2372,28 @@ def main():
             elif before:                                  # the same take, tried before
                 note += f"; {before} - it runs again, the old record moves into _prev_... inside the folder"
             else:
+                in_film = "" if chosen else used_in_edit(p["dest"])
                 if chosen:                                # the storyboard, the edit and the next segment rest on that file
                     note += (f"; WARNING: this folder holds the ACCEPTED take of {chosen} (another workflow or other inputs than "
                              f"this run) - its files would be moved into _prev_... inside the folder, and the storyboard would "
                              f"record a clip that is no longer where it says. Give this run its own --tag "
                              f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
+                elif in_film:                             # a second pass the film is cut from: the edit list names this file
+                    note += (f"; WARNING: this folder holds the clip the film uses for {in_film} (another workflow or other inputs "
+                             f"than this run) - its files would be moved into _prev_... inside the folder, and the edit list "
+                             f"would name a clip that is no longer there. Give this run its own --tag "
+                             f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)}), compare the two, then --pick the one "
+                             f"you keep")
                 else:
                     note += ("; this folder already holds an earlier run (another workflow or other inputs) - its files will be "
                              "moved into _prev_... inside it. To keep both side by side, give this run its own --tag "
                              f"(e.g. --tag {free_tag(out, a.tag, p['seed'], two_pass)})")
+        if p["state"] == "new" and not holds_earlier_run(p["dest"]):
+            was = accepted_in(p["dest"])                  # the folder itself is gone (deleted to free the disk?)
+            if was:
+                note += (f"; this folder was the ACCEPTED take of {was} and is no longer on disk: the run brings back a clip from "
+                         f"the same seed, but another file than the one the storyboard records - look at it and accept it again "
+                         f"(observe_take.py) before anything is built on it")
         if p["state"] == "pending":
             pass
         elif p["state"] != "done" and a.from_latent:

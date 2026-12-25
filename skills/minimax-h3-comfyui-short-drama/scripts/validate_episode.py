@@ -8,7 +8,9 @@ per shot, unknown asset ids, props without reference images, empty
 end_state/continuity, action sentences shorter than 8 words, consecutive static
 dialogue segments, hand-off state ("@observed" continuity, accepted takes that were never observed),
 and (with --catalog) items mentioned in text but not bound. --rhythm adds a pacing audit done by
-arithmetic. Warnings are printed with "~" and do not fail the run; exit code 1 only on errors.
+arithmetic and an audit of how the camera is written (two moves in one shot, a move in a shot too short for it, slow
+motion with a line, wording a camera cannot film, two segments of one scene that meet at the same shot size).
+Warnings are printed with "~" and do not fail the run; exit code 1 only on errors.
 
 Pictures and sounds the storyboard names but that are not on disk yet are listed with "+" - they are work still to
 do (plan_stills.py lists the commands), not errors of the storyboard, and do not change the exit code. Prompts for
@@ -18,7 +20,7 @@ import argparse, sys
 from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
-from storyboard import load_episode, validate_episode, rhythm_warnings, frames_for_seconds  # noqa: E402
+from storyboard import load_episode, validate_episode, rhythm_warnings, camera_advice, frames_for_seconds  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -40,7 +42,10 @@ def main():
     ap.add_argument("--catalog", help="prop catalog JSON from catalog.py build")
     ap.add_argument("--rhythm", action="store_true",
                     help="also audit pacing by arithmetic (overloaded segments, even shot lengths, three shots of one size "
-                         "in a row, lines too long for their shot, a slow opening) - advice, never an error")
+                         "in a row, lines too long for their shot, a slow opening) and how the camera is written (two moves in "
+                         "one shot, a move in a shot too short for it, a push in from an extreme close-up, slow motion with a "
+                         "line, wording a camera cannot film, two segments of one scene meeting at the same shot size) - "
+                         "advice, never an error")
     a = ap.parse_args()
     ep = load_episode(a.episode)
     problems = validate_episode(ep)
@@ -98,8 +103,10 @@ def main():
         rel = _P(str(acc["path"]))
         found = next((c for c in ([rel] if rel.is_absolute() else [_P.cwd() / rel, base.parent / rel]) if c.is_file()), None)
         if found is None:
-            problems.append(f"segment {seg.id}: WARN its accepted take {acc['path']} is not on disk (moved, or its folder was run again and "
-                            f"the old files went into _prev_...?) - accept the take that is there now with observe_take.py, or put the file back")
+            problems.append(f"segment {seg.id}: WARN its accepted take {acc['path']} is not on disk (moved, its folder run again so that "
+                            f"the old files went into _prev_..., or deleted to free the disk?) - put the file back, or accept the take "
+                            f"that is there now with observe_take.py. Deleted on purpose while the film already uses a second pass of "
+                            f"it: nothing is lost for the film, and project_status.py says so for that segment")
             continue
         if acc.get("sha256"):
             h = hashlib.sha256()
@@ -113,8 +120,9 @@ def main():
         import json as _json
         import takes as _takes
         for sid, c in _takes.stale_first_frames(_json.loads(_P(a.episode).read_text(encoding="utf-8")), _P(a.episode)).items():
-            problems.append(f"segment {sid}: WARN {c['why']} - look at it before drafting {sid}: make it again, or confirm that it "
-                            f"fits with plan_stills.py {a.episode} --fits {c['picture']}")
+            problems.append(f"segment {sid}: WARN {c['why']} - " + (c["fix"] if c.get("fix") else
+                            f"look at it before drafting {sid}: make it again, or confirm that it "
+                            f"fits with plan_stills.py {a.episode} --fits {c['picture']}"))
         for sid, why in _takes.unread_first_shots(_json.loads(_P(a.episode).read_text(encoding="utf-8"))).items():
             problems.append(f"segment {sid}: WARN {why}")
     except (OSError, ValueError):
@@ -122,13 +130,16 @@ def main():
     warnings = [p.replace(": WARN ", ": ", 1) for p in problems if ": WARN " in p]
     errors = [p for p in problems if ": WARN " not in p]
     rhythm = rhythm_warnings(ep) if a.rhythm else []
-    warnings += ["rhythm - " + w for w in rhythm]
+    camera = camera_advice(ep) if a.rhythm else []
+    warnings += ["rhythm - " + w for w in rhythm] + ["camera - " + w for w in camera]
     if warnings:
         print(f"{len(warnings)} warning(s):")
         for w in warnings:
             print(" ~", w)
     if a.rhythm and not rhythm:
         print("rhythm check: no findings")
+    if a.rhythm and not camera:
+        print("camera check: no findings")
     gen = sum(frames_for_seconds(s.duration) for s in ep.segments) / 24.0
     holds = sum(1 for s in ep.segments if s.shots and s.shots[-1].end_hold)
     cut = gen - holds * 1.0 - len(ep.segments) * 2 / 24.0

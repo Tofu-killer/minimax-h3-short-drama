@@ -1,7 +1,8 @@
 """Shared speech helpers: get word/char timings for a clip and map them onto the locked dialogue text.
 
-Rule used everywhere in this skill: subtitle and QC text ALWAYS comes from the storyboard (locked lines);
-ASR / forced alignment is only trusted for timing and for "was this line actually spoken".
+Rule used everywhere in this skill: subtitle and QC text ALWAYS comes from the locked lines, never from a recogniser -
+QC reads them in the storyboard, subtitles in the edit list's copy of them (lines[].text, taken from the storyboard
+when the entry is built); ASR / forced alignment is only trusted for timing and for "was this line actually spoken".
 
 Timing back-ends (all return units = [{"text", "start", "end"}], seconds relative to the given wav):
   * faster-whisper word timestamps (default; `pip install faster-whisper`), biased with the locked text

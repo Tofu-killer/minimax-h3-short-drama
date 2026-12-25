@@ -208,7 +208,14 @@ def build_plan(a, extra: list[str]) -> dict:
                 if named:
                     left.append({"segment": sid, "why": "is accepted - no drafts are made for it"})
             elif a.drafts:
-                left.append({"segment": sid, "why": "first: " + first_sentence(seg.get("next") or "see the overview")})
+                nxt = " ".join(str(seg.get("next") or "see the overview").split())
+                item = {"segment": sid, "why": "first: " + first_sentence(nxt)}
+                if "build_prompts.py" in nxt and ": python " in nxt:      # the step is one command: keep it, with its options
+                    item["command"] = nxt[nxt.find(": python ") + 2:]
+                    if "--allow-planned" in item["command"]:
+                        item["why"] += (" with --allow-planned - it opens from the end of the segment before it, which has no "
+                                        "accepted take yet, so it is built from the planned ending")
+                left.append(item)
             elif a.refine:
                 left.append({"segment": sid, "why": "is not accepted yet - a second pass works on the accepted take"})
             continue
@@ -294,9 +301,12 @@ def show(plan: dict, a, until: float | None) -> None:
                 print(f"        seed {t['seed']} is NOT queued - its folder holds a job that was never collected: "
                       f"python {HERE / 'comfy_submit.py'} --collect {t['folder']}  - then preview again")
     if plan["left_out"]:
-        print("  not queued:")
+        asked = len(plan["jobs"]) + len(plan["left_out"])
+        print(f"  not queued ({len(plan['left_out'])} of the {asked} segment(s) looked at - the headline above counts only what is queued):")
         for item in plan["left_out"]:
             print(f"  {item['segment']:<6}{item['why']}")
+        for cmd in dict.fromkeys(i["command"] for i in plan["left_out"] if i.get("command")):
+            print(f"        the command for that: {cmd}  - then preview again")
     if not todo:
         print("nothing to run.")
         return

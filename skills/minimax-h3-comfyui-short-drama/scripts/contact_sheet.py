@@ -206,7 +206,7 @@ def main():
         hold = a.freeze_tail > 0 and (not segs or bool(shots and shots[-1].get("end_hold")))
         usable = max(0.2, dur - a.freeze_tail) if hold else dur
         det = signals.detect_cuts(p, info["fps"], usable if hold else None)
-        bf = signals.black_and_freeze(p, usable if hold else None)
+        bf = signals.black_and_freeze(p, usable if hold else None, level=det["level"])
         samples = plan_samples(dur, usable, info["fps"], [c["t"] for c in det["cuts"]], bf["black"], bf["freeze"], a.max,
                                [e["frame"] for e in det["edge_jumps"]], det["frames"])
         dest_dir = Path(a.out_dir) if a.out_dir else p.parent
@@ -225,8 +225,10 @@ def main():
             sys.exit(str(e))
         print(f"{sheet}")
         planned = f" (the storyboard has {len(shots)})" if shots and len(shots) != len(det["cuts"]) + 1 else ""
+        murky = (f"; very dark picture (level {det['level']:.2f}): a cut between two similar shots can be missing from this count"
+                 if planned and det["level"] is not None and det["level"] < signals.LEVEL_MIN else "")
         print(f"  {dur:.2f}s, {len(det['cuts']) + 1} shot(s) found{planned}, cuts at {[c['t'] for c in det['cuts']] or 'none'}"
-              + (f", black {bf['black']}" if bf["black"] else "") + (f", frozen {bf['freeze']}" if bf["freeze"] else ""))
+              + (f", black {bf['black']}" if bf["black"] else "") + (f", frozen {bf['freeze']}" if bf["freeze"] else "") + murky)
         print("  " + " | ".join(f"{i + 1}: {t:.2f}s {tag}" for i, (t, tag) in enumerate(samples)))
 
 

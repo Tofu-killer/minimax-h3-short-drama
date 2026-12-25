@@ -66,8 +66,8 @@ schema 必填：`id`, `duration`, `scene_id`, `character_ids`, `shots[]`（景�
 
 - **进提示词的是哪一身**：写了 `wardrobe` 的段里，这个人的称呼、第一次出场的描述、挂的参考图都换成变体的；没写的段——包括后来换回原来那身的段——用角色条目自己的。状态和动作里照常写 `{lin_lan}`，每一段按自己的行头替换，不用手改。
 - **变体的图**：`reference_images` = 冻结的头肩图放第一 + 这身行头的正面全身。`plan_stills.py` 把那张全身图排成「对冻结的正面全身做一次编辑」（`assets/image-prompts.md` §7 的句子，`outfit` 填进去；变老、换发型这类不是换衣服的变体，用 `edit` 写一句自己的），3 个候选，挑一张存成列在那里的文件名。它不会为变体再出一张定妆照，冻结的那张脸也不会被列进 `MAKE AGAIN`。
-- **换装段的首帧**：首帧提示词里这个人用两张图——脸照旧，衣服指向变体的全身图：`Keep exactly the same person as Picture 1: same face and hairstyle (变体的 sheet_phrase), wearing the outfit shown in Picture 2: same cut, color and fabric.`（`image-prompts.md` §6）。不给衣服那张图，每一段首帧里的礼服都是照文字重新画的，段与段对不上——`plan_stills.py` 会在这张首帧下面标 `CHECK`。脸 + 衣服 + 场景裁切正好占满 3 个输入位：换了装的人和另一个人同框的首帧分两步出（同节「两个人 + 道具同框」的做法）。
-- **校验器拦的**：变体没写称呼（提示词会继续叫她「穿黑西装的女人」）；`wardrobe` 点了不存在的变体、不是角色的 id、或不在这一段里的人。**提醒的**：变体没有自己的图（挂的还是旧衣服的全身图，图会压过文字）；换装的那一段从上一段的尾帧开场（尾帧上还是旧衣服）；换装的那一段写着 `"@observed"`、在同一个地方接着上一段演（画面上衣服在一帧之间变了——换衣服对应的是换了时间或地点，这一段的开场状态手写）；上一段的末态里用文字写死了旧衣服。
+- **换装段的首帧**：首帧提示词里这个人用两张图——脸照旧，衣服指向变体的全身图：`Keep exactly the same person as Picture 1: same face and hairstyle (变体的 sheet_phrase), wearing the outfit shown in Picture 2: same cut, color and fabric.`（`image-prompts.md` §6）。不给衣服那张图，每一段首帧里的礼服都是照文字重新画的，段与段对不上——`plan_stills.py` 会在这张首帧下面标 `CHECK`。**换装之前就做好的首帧**（先出了图、后来才加的 `wardrobe`）同样会被点名，图在盘上也一样：`plan_stills.py`（终端里一行 `CHECK <段>`，清单里那张图下面一行）、`validate_episode.py`（`~`）、`build_prompts.py`（`FIRST FRAME - <段>`）、`project_status.py`（`first !!`，下一步先处理这张首帧）。依据是出图记录：这张首帧的输入里没有变体的全身图；没有记录的图看首帧提示词里有没有 `wearing the outfit shown in Picture N` 这一句。只看开场画面里有这个人的段（首帧提示词里写着她，或第一个镜头只有她）。两条出路：照 `image-prompts.md` §6 重出这张首帧；或者看过、图上确实已经是新行头——`plan_stills.py <ep.json> --fits <那张首帧>`，之后不再提。脸 + 衣服 + 场景裁切正好占满 3 个输入位：换了装的人和另一个人同框的首帧分两步出（同节「两个人 + 道具同框」的做法）。
+- **校验器拦的**：变体没写 `short_phrase`（只写了 `identity_phrase` 也拦——第一次出场之后提示词每次用的都是 `short_phrase`，不写就继续叫她「穿黑西装的女人」）；`wardrobe` / `variants` 不是对象（比如把 `"wardrobe": "gown"` 写成了字符串——要写 `{"lin_lan": "gown"}`）；`wardrobe` 点了不存在的变体、不是角色的 id、或不在这一段里的人。**提醒的**：变体没有自己的图、或者 `reference_images` 里列的全是角色原来的图（挂的还是旧衣服的全身图，图会压过文字）；变体只有头肩图、没有这身行头的全身图（衣服每一段都照文字重画，段与段对不上）；变体没写 `identity_phrase`（第一次出场的那句描述还是旧行头）；换装的那一段从上一段的尾帧开场（尾帧上还是旧衣服）；换装的那一段写着 `"@observed"`、在同一个地方接着上一段演（画面上衣服在一帧之间变了——换衣服对应的是换了时间或地点，这一段的开场状态手写）；上一段的末态里用文字写死了旧衣服。
 - **一段之内不换装**：一段是一次连续的采样。换衣服的过程要演，就拆成两段，中间切。
 - **核对过的和没核对过的**：提示词（换装段只出现新行头、挂的是新全身图，别的段一个字不变）、出图清单、校验，用示例分镜核对过。**换装之后脸稳不稳、同一件礼服跨段像不像同一件，没有在真模型上看过**——先做换装后的第一段样片。冻结的头肩图上还带着旧衣领：草稿里领口总带出旧衣服时，给变体加一张自己的头肩图（如 `lin_lan_gown_face.png`，列进变体的 `reference_images` 并放第一；清单会把它排成对冻结头肩图的编辑）。真人项目里 `identity_gate.py` 把变体的图和角色自己的图当同一个人比，变体的脸跑偏了会报 `bible_inconsistent`（这一处是照代码写的，没有带模型跑过）。
 
@@ -101,6 +101,29 @@ schema 必填：`id`, `duration`, `scene_id`, `character_ids`, `shots[]`（景�
 - **位置变化必须对应剧本里的移动事件**：谁从哪走到哪要有一句动作交代；相邻两段先判断是「连续」（用 `"@observed"`）、「只继承持续状态」（服装、光线、持物）还是「重新锚定」（换场景，从角色参考与场景母版重来）。
 - 首帧模式的对白段常有一段起音延迟：用 `qc_dialogue.py` 报告里的首字时间看自己机器上的分布，再决定给台词留多少预卷、剪辑时裁多少片头（别的团队在云端 H3 上量到 1.3–2.4 s，本地权重未验证）。
 - 默认首帧、参考图、音色一起挂（总数按上面「数量」一行减到 ≤ 6）。如果出来的片段开场和首帧对不上，再去掉音色参考重出一次对比：有团队报告 H3 一挂音频或多图参考就不再硬锁首帧（云端 API 经验，本地权重未验证）；确实如此的段就不挂音色，音色一致交给后期。
+
+## 5c. 镜头写法的机检建议（`validate_episode.py --rhythm` 里 `camera -` 开头的行）
+
+都是建议，不改变退出码；不加 `--rhythm` 不出现。读的只是分镜的文字。
+
+| 它说什么 | 什么时候出现 | 怎么改 |
+|----------|--------------|--------|
+| `the camera line names two moves (push in + pan)` | 一镜的 `camera` 里有两种运镜（推 / 拉 / 变焦 / 摇 / 俯仰 / 横移 / 升降 / 环绕 / 跟拍 / 翻滚）。`pans left, following her` 算一种；`handheld` / `shake slightly` 是修饰，不算 | 第二个运镜另起一镜（`camera-and-performance.md` §2「单镜只一次运镜」） |
+| `says static and names a move` | 同一句里既写了 `static` / `locked-off` 又写了运镜（「先定住再推」） | 这是两镜，拆开 |
+| `a pan in a 1.6s shot` | 推 / 拉 / 变焦 / 摇 / 俯仰 / 横移 / 升降的镜头不到 2 s；环绕不到 3 s。跟拍和翻滚不查 | 加长这一镜，或者改成固定机位 |
+| `a push in that starts on an extreme close-up` | 景别是极特写，运镜是推或变焦推 | 从更宽的景别起推，或者不推 |
+| `slow motion in a shot with a spoken line` | 写了 `slow motion` 的镜头里有台词 | 台词放到正常速度的镜头里 |
+| `4.0s of slow motion` | 没有台词的慢动作镜头超过 2.6 s；写成 `the moment … plays in slow motion`（只慢一刻）的不算 | 只让关键一刻慢，或者缩短这一镜 |
+| `"as if" - a camera films what is there` | `action` / `performance` 里有 `seems to`、`appears to`、`as if`、`as though`、`realizes`、`suddenly understands` | 写成看得见的动作或表情 |
+| `segment s03 opens at the shot size segment s02 ends at` | 同一个 `scene_id` 的相邻两段，上一段末镜和下一段首镜景别相同，而且拍的是同一个主体：都是全景 / 中全景（主体是房间），或者景别句里先点名的是同一个人。正反打（`a close-up of {A} over the shoulder of {B}` 接 `a close-up of {B} …`）不算；下一段自带 `first_frame` 的不查——开场由那张图决定 | 下一段换一档景别开场，或者开在另一个人身上（`continuity-long-video.md` §1「硬切 + 换景别」） |
+
+依据和边界：
+
+- 这些规则本来就以文字形式写在 `camera-and-performance.md` 和 `continuity-long-video.md` 里（各有来源），这里只是让机器先查一遍。
+- 三个数字——2 s、3 s、2.6 s——取自 `egguy886/h3-drama-kit`（MIT）的 `shot_lint.py`，是那位作者在云端竖屏短剧上的经验值（他的原表是推 2.2、拉 2.4、摇 2.0、移 2.2、环绕 3.0）。**本仓库没有在 H3 上量过**，打印出来的句子里也这样写着。
+- 没有出片验证过「不这么写就会坏」。逐条读完觉得某一条不适用于这一镜（比如有意的跳切），可以不改。
+- 它查不了的：切镜有没有带来新信息、运镜有没有动机、视线接不接得上——这些留给 `assets/agent-prompts/03-rhythm-audit.md` 的审计提示词和人。
+- 上游还有哪些检查没搬过来、为什么：`docs/13-github-survey/17-h3-drama-kit-rest-2026-12-25.md`。
 
 ## 6. 风格包
 

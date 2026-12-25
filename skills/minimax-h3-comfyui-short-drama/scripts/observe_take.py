@@ -174,6 +174,11 @@ def main():
                          "at it and it joins the previous segment's accepted take")
     ap.add_argument("--small-ok", action="store_true",
                     help="accept a take smaller than a draft canvas (a quick look at reduced size): this size is the one you work at")
+    ap.add_argument("--lines-ok", action="store_true",
+                    help="you listened: the clip speaks its lines as the storyboard has them NOW, although its prompt had other "
+                         "words (H3 said a word differently and the storyboard was changed to match; a line reworded on "
+                         "purpose). Recorded with the accepted take: subtitles, the mix and the overview then stop asking. "
+                         "On its own - without --write / --as-planned - it is added to the take that is already accepted")
     ap.add_argument("--force", action="store_true", help="record a clip that was made for another segment or has another length")
     a = ap.parse_args()
 
@@ -197,6 +202,19 @@ def main():
             seg.pop(k, None)
         ep_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"{a.segment}: marked rejected in {ep_path}")
+        return
+
+    if a.lines_ok and not (a.write or a.as_planned):
+        # nothing else about the acceptance changes: the end state, the cut to the next segment and the record stay
+        acc = seg.get("accepted_take") or {}
+        if not str(seg.get("status") or "").startswith("accepted") or not acc.get("sha256") or sha256_file(take) != acc["sha256"]:
+            sys.exit(f"--lines-ok on its own says something about the take that is ALREADY accepted for {a.segment}"
+                     + (f" ({acc['path']})" if acc.get("path") else " - there is none yet") + f"; {take} is not that file. Nothing "
+                     f"was written. To accept this clip and record it in one go, add --as-planned or --write ...")
+        acc["lines"] = take_records.storyboard_lines(seg)
+        ep_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"{a.segment}: recorded in {ep_path} that {take.name} speaks its lines as the storyboard has them now: "
+              + (" / ".join(acc["lines"]) or "(no line)"))
         return
 
     wrong, stale, rec = check_take(take, raw, i)
@@ -242,8 +260,13 @@ def main():
                      f"  if this size is the one you work at on purpose, add --small-ok.")
         before = (seg.get("observed_end_state") or "").strip()
         clip_before = (seg.get("accepted_take") or {}).get("sha256")
+        heard_before = (seg.get("accepted_take") or {}).get("lines")
         seg["status"] = "accepted_with_deviation" if a.deviation else "accepted"
         seg["accepted_take"] = {"path": str(take), "sha256": sha256_file(take), "accepted_at": round(time.time(), 1)}
+        if a.lines_ok:                           # listened to: the clip speaks the storyboard's lines as they are now
+            seg["accepted_take"]["lines"] = take_records.storyboard_lines(seg)
+        elif isinstance(heard_before, list) and clip_before == seg["accepted_take"]["sha256"]:
+            seg["accepted_take"]["lines"] = heard_before         # the same clip accepted again: what was heard still holds
         for key in ("seed", "inputs_sha", "opens_from"):
             if rec.get(key) is not None and not wrong:
                 seg["accepted_take"][key] = rec[key]
@@ -280,6 +303,9 @@ def main():
               + (" - accepted although it was made from an earlier prompt (--stale-ok)" if stale else ""))
         if stale:
             print("  " + refine_hint(take))
+        drift = take_records.script_drift(seg, ep_path)
+        if drift:                                # accepted, and the words it was made to speak are not the storyboard's
+            print(f"note: {drift}")
         if nxt:
             cont = (nxt.get("continuity") or "").strip()
             nxt_done = str(nxt.get("status") or "").startswith("accepted")
@@ -289,10 +315,11 @@ def main():
                 now_sha = take_records.text_sha(text)
                 if (made or checked) and now_sha not in (made, checked) or (not made and not checked and before and before != text):
                     print(f"CHECK THE CUT: {nxt['id']} is already accepted, and its take was made to open from the state {a.segment} "
-                          f"had before. It is kept as it is. Look at {a.segment} -> {nxt['id']}: if they still join, confirm it "
-                          f"(observe_take.py <the {nxt['id']} take> --episode {ep_path} --segment {nxt['id']} --as-planned or --write ... "
-                          f"--stale-ok); if not, rebuild {nxt['id']} (build_prompts.py ... --only {nxt['id']}) and make its take again. "
-                          f"validate_episode.py warns about it until then.")
+                          f"had before. It is kept as it is. Look at {a.segment} -> {nxt['id']}: if they still join, confirm it - "
+                          f"observe_take.py <the {nxt['id']} take> --episode {ep_path} --segment {nxt['id']} --stale-ok together with "
+                          f"--as-planned (or --write ...); without --stale-ok it is refused, because that take opens from the "
+                          f"earlier state. If they do not join, rebuild {nxt['id']} (build_prompts.py ... --only {nxt['id']}) and "
+                          f"make its take again. validate_episode.py warns about it until then.")
                 elif clip_before and clip_before != seg["accepted_take"]["sha256"]:
                     print(f"CHECK THE CUT: {nxt['id']} is already accepted, and it was accepted beside another clip of {a.segment} than "
                           f"the one accepted now. The end state reads the same, so {nxt['id']}'s prompt still fits - but the words do "

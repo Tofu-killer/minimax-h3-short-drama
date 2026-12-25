@@ -4,6 +4,7 @@
     python disk_report.py                    # sizes by kind, for every episode under takes/
     python disk_report.py --paths A          # only the paths of one tier, one per line - to look through, then delete yourself
     python disk_report.py --paths B > logs/can_go.txt
+    python disk_report.py --comfyui D:\\ComfyUI_windows_portable\\ComfyUI      # also measure ComfyUI's own folders
 
 Run it from the project root. It reads the storyboards (episodes/*.json: which take each segment has accepted), the
 edit lists (edit/*.edl.json: which clips a film is cut from) and the take folders, and sorts what is under takes/ into
@@ -22,9 +23,15 @@ edit lists (edit/*.edl.json: which clips a film is cut from) and the take folder
 
 A take folder under an episode that has no storyboard here (episodes/<name>.json) is reported as unknown and is in no
 tier. Beside takes/ the report gives the size of the other project folders - most of them can be made again by the
-script that wrote them (qc/, final/, subs/). Two places it cannot see are in ComfyUI itself: output/ keeps its own copy
-of every take (comfy_submit.py fetched them - that copy can go), and input/ keeps every file that was uploaded
+script that wrote them (qc/, final/, subs/). Two places it cannot see by itself are in ComfyUI: output/ keeps its own
+copy of every take (comfy_submit.py fetched them - that copy can go), and input/ keeps every file that was uploaded
 (pictures, voice samples, the latents of --from-latent runs - uploaded again when needed).
+
+--comfyui <the ComfyUI folder> measures those too, still reading only: models/ (the files the shipped workflows
+load, set by set, with the workflows that load each set and how many takes and pictures of this project were made
+with them; the files no shipped workflow names; unfinished downloads), output/ (and how much of it this project
+already holds a copy of - same file name and size), input/, temp/, and the HuggingFace cache of this user. It works
+without a project too (run anywhere; the project part is left out).
 """
 from __future__ import annotations
 
@@ -71,6 +78,163 @@ def read(path: Path) -> dict:
         return {}
 
 
+SKILL = HERE.parent
+
+
+def files_under(root: Path) -> list[tuple[Path, int]]:
+    out = []
+    try:
+        for f in root.rglob("*"):
+            try:
+                if f.is_file():
+                    out.append((f, f.stat().st_size))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def comfyui_report(given: Path, project: Path | None) -> tuple[list[str], dict]:
+    """What ComfyUI's own folders hold. Reads only. -> (lines to print, the same as data)"""
+    root = given
+    if not (root / "models").is_dir() and (root / "ComfyUI" / "models").is_dir():
+        root = root / "ComfyUI"                              # the portable build: the folder above was given
+    if not (root / "models").is_dir() and not (root / "main.py").is_file():
+        return [f"--comfyui {given}: no models/ folder and no main.py in it - give the ComfyUI folder itself (in the portable "
+                f"build: ...\\ComfyUI_windows_portable\\ComfyUI)"], {}
+    lines = [f"ComfyUI at {root}  (read only - nothing is deleted)"]
+    data: dict = {"root": str(root)}
+
+    # which shipped workflow loads which model file, and which workflows this project's takes and pictures were made with
+    listed = read(SKILL / "assets" / "workflows" / "models.json")
+    flows = {}
+    for wf in sorted((SKILL / "assets" / "workflows").glob("*.api.json")):
+        try:
+            flows[wf.name] = wf.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    made_with: dict = {}
+    if project is not None:
+        for rec in project.rglob("run.json"):
+            if "_prev_" in rec.as_posix():
+                continue
+            name = Path(str(read(rec).get("workflow") or "")).name
+            if name:
+                made_with[name] = made_with.get(name, 0) + 1
+    models = root / "models"
+    found = files_under(models)
+    total = sum(n for _f, n in found)
+    known = {(str(item.get("folder")), Path(str(item.get("path"))).name): item for item in listed.get("files") or []}
+    lines.append(f"  models/   {gb(total)}")
+    mine = 0
+    sets: dict = {}
+    for (folder, name), item in known.items():
+        f = models / folder / name
+        entry = sets.setdefault(item.get("set", "?"), {"have": 0, "of": 0, "bytes": 0, "loaded_by": set()})
+        entry["of"] += 1
+        entry["loaded_by"].update(w for w, text in flows.items() if f'"{name}"' in text)
+        try:
+            if f.is_file():
+                entry["have"] += 1
+                entry["bytes"] += f.stat().st_size
+                mine += f.stat().st_size
+        except OSError:
+            pass
+    data["sets"] = {}
+    for key, entry in sets.items():
+        if not entry["have"]:
+            continue
+        loaders = sorted(entry["loaded_by"])
+        takes_n = sum(made_with.get(w, 0) for w in loaders)
+        used = "" if project is None else (f"; {takes_n} take(s) / picture(s) of this project were made with them" if takes_n else
+                                           "; nothing in this project was made with them (as far as the run.json records here show)")
+        families: dict = {}                                  # h3_ref2va_sage_refine.api.json -> h3_ref2va*
+        for w in loaders:
+            fam = "_".join(w.replace(".api.json", "").split("_")[:2]) + "*"
+            families[fam] = families.get(fam, 0) + 1
+        named = ", ".join(f"{fam} ({n})" for fam, n in sorted(families.items(), key=lambda kv: (key not in kv[0], kv[0])))
+        lines.append(f"      {gb(entry['bytes']):>10}  set {key:<7} {entry['have']} of {entry['of']} file(s) - loaded by "
+                     f"{len(loaders)} shipped workflow(s): {named}{used}")
+        data["sets"][key] = {"bytes": entry["bytes"], "files": entry["have"], "of": entry["of"], "workflows": loaders,
+                             "made_with_them": takes_n if project is not None else None}
+    here = {(f.parent.name, f.name) for f, _n in found}
+    other = sorted(((n, f) for f, n in found if (f.parent.name, f.name) not in known and not f.name.endswith(".part")
+                    and n >= 100 * 2**20), reverse=True)
+    parts = [(n, f) for f, n in found if f.name.endswith(".part")]
+    if other:
+        lines.append(f"      {gb(sum(n for n, _f in other)):>10}  {len(other)} other file(s) of 100 MB or more - no workflow of this skill "
+                     f"names them (models of other workflows, older versions): yours to judge")
+        for n, f in other[:8]:
+            lines.append(f"          {gb(n):>10}  {f.relative_to(models).as_posix()}")
+        if len(other) > 8:
+            lines.append(f"          ... and {len(other) - 8} more")
+    if parts:
+        lines.append(f"      {gb(sum(n for n, _f in parts)):>10}  {len(parts)} unfinished download(s) (*.part) - fetch_models.py --download "
+                     f"carries on from them; delete one only if its set is not wanted")
+    lines.append("      a set can go when you run none of the workflows that load it (the line of each set names them: a set is "
+                 "often loaded by the workflows of another one too) - its files come back with fetch_models.py --sets <set> "
+                 "--download; the download is the price, the sizes are in assets/workflows/models.json")
+    data["models"] = {"bytes": total, "of_this_skill": mine, "other": [[f.as_posix(), n] for n, f in other],
+                      "unfinished": [[f.as_posix(), n] for n, f in parts]}
+
+    # output/: ComfyUI's copy of everything it rendered. What this project fetched has the same name and size here.
+    # A file is never its own copy: with ComfyUI's folder inside the project, its files are not the project's; with the
+    # project inside output/, the project's files are not ComfyUI's renders
+    def within(f: Path, folder: Path) -> bool:
+        return folder == f or folder in f.parents
+    root_dir = root.resolve()
+    proj_dir = project.resolve() if project is not None else None
+    comfy_in_project = proj_dir is not None and within(root_dir, proj_dir)
+    mine_by_name: dict = {}
+    if proj_dir is not None:
+        for f, n in files_under(proj_dir):
+            if n >= 1024 and not (comfy_in_project and within(f, root_dir)):
+                mine_by_name.setdefault((f.name, n), f)
+    out_files = files_under(root_dir / "output")
+    own = [(f, n) for f, n in out_files if proj_dir is not None and not comfy_in_project and within(f, proj_dir)]
+    renders = [x for x in out_files if x not in own] if own else out_files
+    copies = [(f, n) for f, n in renders if (f.name, n) in mine_by_name]
+    out_total = sum(n for _f, n in out_files)
+    line = f"  output/   {gb(out_total)}  {len(out_files)} file(s) - ComfyUI's own copy of what it rendered"
+    if own:
+        line += (f"; {len(own)} of them ({gb(sum(n for _f, n in own))}) are THIS PROJECT itself - its folder lies inside output/: "
+                 f"they are the project, not copies, and stay. Of the other {len(renders)}, ")
+    if project is not None and out_files:
+        line += (f"{'' if own else '; '}{len(copies)} {'' if own else 'of them '}({gb(sum(n for _f, n in copies))}) "
+                 f"{'is' if len(copies) == 1 else 'are'} in this project too (same file name and size): that part can go. The rest "
+                 f"is not in this project (other projects, runs started in the browser) - look before deleting")
+    lines.append(line)
+    in_files = files_under(root / "input")
+    kinds: dict = {}
+    for f, n in in_files:
+        kinds[f.suffix.lower() or "(none)"] = kinds.get(f.suffix.lower() or "(none)", 0) + n
+    top = ", ".join(f"{k} {gb(n)}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])[:4])
+    lines.append(f"  input/    {gb(sum(n for _f, n in in_files))}  {len(in_files)} file(s)" + (f" ({top})" if top else "")
+                 + " - every picture, voice sample and latent a job was given; comfy_submit.py uploads a file again when a job "
+                   "needs it, so this can go (files you put there by hand for workflows run in the browser are yours to judge)")
+    tmp_files = files_under(root / "temp")
+    lines.append(f"  temp/     {gb(sum(n for _f, n in tmp_files))}  {len(tmp_files)} file(s) - previews; ComfyUI removes this folder itself "
+                 f"each time it starts and when it closes (read in its source, v0.37.2)")
+    data.update({"output": {"bytes": out_total, "files": len(out_files), "in_project_too": [len(copies), sum(n for _f, n in copies)],
+                            "the_project_itself": [len(own), sum(n for _f, n in own)]},
+                 "input": {"bytes": sum(n for _f, n in in_files), "files": len(in_files)},
+                 "temp": {"bytes": sum(n for _f, n in tmp_files), "files": len(tmp_files)}})
+
+    import os
+    cache = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    if cache.is_dir():
+        n = sum(x for _f, x in files_under(cache))
+        if n >= 100 * 2**20:
+            lines.append(f"  HuggingFace cache {cache}: {gb(n)} - kept by tools that download through huggingface_hub "
+                         f"(fetch_models.py does not use it). A model that is in models/ as well is there twice: the copy in "
+                         f"the cache can go, and a tool that wants it downloads it again")
+        data["huggingface_cache"] = {"path": str(cache), "bytes": n}
+    lines.append("  before deleting anything there: close ComfyUI, or at least let its queue run empty - a job reads input/ when "
+                 "it starts and writes output/ when it ends, and Windows does not delete a model file that is open")
+    return lines, data
+
+
 def main():
     _utf8_console()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -80,9 +244,25 @@ def main():
     ap.add_argument("--edit", default="edit", help="folder of the edit lists; default: edit")
     ap.add_argument("--paths", choices=sorted(TIERS), help="print only the paths of this tier, one per line")
     ap.add_argument("--json", help="also write the findings to this file")
+    ap.add_argument("--comfyui", help="the ComfyUI folder (the one that holds main.py and models/): also measure its models/, "
+                                      "output/, input/ and temp/, and the HuggingFace cache. Reads only")
     a = ap.parse_args()
     takes = Path(a.takes)
+    if a.comfyui:                                            # a wrong folder is said before anything is measured
+        given = Path(a.comfyui)
+        if not any(((r / "models").is_dir() or (r / "main.py").is_file()) for r in (given, given / "ComfyUI")):
+            print(comfyui_report(given, None)[0][0], file=sys.stderr)
+            sys.exit(2)
     if not takes.is_dir():
+        if a.comfyui and not a.paths:                        # ComfyUI's folders can be measured from anywhere
+            comfy_lines, comfy = comfyui_report(Path(a.comfyui), None)
+            print("\n".join(comfy_lines))
+            print(f"(no folder {takes} here, so nothing is said about a project: run this from the project root to see which "
+                  f"takes can go and how much of output/ the project already holds)")
+            if a.json:
+                Path(a.json).parent.mkdir(parents=True, exist_ok=True)
+                Path(a.json).write_text(json.dumps({"comfyui": comfy}, ensure_ascii=False, indent=1), encoding="utf-8")
+            return
         print(f"no folder {takes} here - run this from the project root (the folder that holds episodes/ and takes/)", file=sys.stderr)
         sys.exit(2)
 
@@ -229,14 +409,21 @@ def main():
                 others.append((n, p.name))
     if others:
         print("beside it: " + ", ".join(f"{name}/ {gb(n)}" for n, name in sorted(others, reverse=True)[:10]))
-    print("not seen from here: ComfyUI's own output/ (its copy of every take - the take folders have theirs) and input/ "
-          "(every uploaded picture, voice sample and latent - uploaded again when a job needs them)")
+    comfy: dict = {}
+    if a.comfyui:
+        comfy_lines, comfy = comfyui_report(Path(a.comfyui), Path.cwd())
+        print("\n".join(comfy_lines))
+    else:
+        print("not seen from here: ComfyUI's own output/ (its copy of every take - the take folders have theirs) and input/ "
+              "(every uploaded picture, voice sample and latent - uploaded again when a job needs them), and the models. "
+              "To measure them too: add --comfyui <the ComfyUI folder>")
     print(f"paths of one tier, to look through before deleting anything: python {Path(__file__).resolve()} --paths A   (or B, C)")
     if a.json:
         out = Path(a.json)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"takes": here_total, "keep": keep, "unknown": [[p.as_posix(), n] for p, n in unknown],
-                                   "tiers": {t: [[p.as_posix(), n, w] for p, n, w in v] for t, v in tiers.items()}},
+                                   "tiers": {t: [[p.as_posix(), n, w] for p, n, w in v] for t, v in tiers.items()},
+                                   **({"comfyui": comfy} if comfy else {})},
                                   ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"written: {out}")
 

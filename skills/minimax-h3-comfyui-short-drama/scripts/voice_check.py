@@ -10,7 +10,10 @@ damages the lines that were fine, so measure first: for each line with times in 
 retime_subtitles.py before this) the script takes the sound that will be in the cut, finds the voiced
 frames and their median fundamental frequency, and compares it with the character's anchor - the
 `voice_reference` from the storyboard, a file given with --anchor, or else the median of that character's
-own lines in this episode.
+own lines in this episode. A line with a recording of its own (`lines[].audio` - spoken again by you) is
+measured on that recording, since that is what the cut plays, and marked `your recording`: spoken by another
+person it will read as another register, which is the point - it is the one line of that character in
+another voice.
 
     |offset| <= 0.5 semitone   same voice as far as pitch can tell - leave it
     0.5 - 2 semitones          drift: listen; convert only if the timbre also sounds off
@@ -151,22 +154,27 @@ def main():
     rows = []
     for p in plan:
         seg = p["seg"]
-        if not seg.get("audio"):
-            continue
-        src = edl_lib.resolve(edl_path, seg["video"] if seg["audio"] == "native" else seg["audio"])
+        src = edl_lib.resolve(edl_path, seg["video"] if seg["audio"] == "native" else seg["audio"]) if seg.get("audio") else None
         for i, ln in enumerate(seg.get("lines") or []):
             if ln.get("start") is None or ln.get("end") is None or ln.get("speaker") in (None, "narrator"):
                 continue
-            t0, t1 = p["src_in"] + float(ln["start"]), p["src_in"] + float(ln["end"])
-            f0, n = f0_track(pcm(src, t0, t1))
+            if ln.get("audio"):                              # spoken again: the recording is what the cut plays for this line
+                f0, n = f0_track(pcm(edl_lib.resolve(edl_path, ln["audio"])))
+            elif src is not None:
+                t0, t1 = p["src_in"] + float(ln["start"]), p["src_in"] + float(ln["end"])
+                f0, n = f0_track(pcm(src, t0, t1))
+            else:
+                continue
             rows.append({"segment": p["id"], "line": i, "speaker": ln["speaker"], "name": ln.get("name", ln["speaker"]),
-                         "text": ln["text"], "timeline_s": round(p["start_s"] + float(ln["start"]), 2), **summarise(f0, n)})
+                         "text": ln["text"], "timeline_s": round(p["start_s"] + float(ln["start"]), 2),
+                         "source": f"your recording {ln['audio']}" if ln.get("audio") else "clip", **summarise(f0, n)})
     if not rows:
         sys.exit("no timed lines in the EDL - run retime_subtitles.py first")
 
     refs: dict[str, dict] = {}
     for spk in sorted({r["speaker"] for r in rows}):
-        own = [r["f0_hz"] for r in rows if r["speaker"] == spk and r["f0_hz"]]
+        own = [r["f0_hz"] for r in rows if r["speaker"] == spk and r["f0_hz"] and r["source"] == "clip"] \
+            or [r["f0_hz"] for r in rows if r["speaker"] == spk and r["f0_hz"]]     # ... unless every line is a recording
         if spk in anchors and anchors[spk].exists():
             f0, n = f0_track(pcm(anchors[spk]))
             s = summarise(f0, n)
@@ -202,16 +210,16 @@ def main():
                                                       ensure_ascii=False, indent=1), encoding="utf-8")
     with open(out / "voice_summary.csv", "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
-        w.writerow(["segment", "speaker", "timeline_s", "f0_hz", "offset_semitones", "voiced_ratio", "verdict", "text"])
+        w.writerow(["segment", "speaker", "timeline_s", "f0_hz", "offset_semitones", "voiced_ratio", "verdict", "text", "source"])
         for r in rows:
             w.writerow([r["segment"], r["name"], r["timeline_s"], r["f0_hz"] or "", "" if r["offset_semitones"] is None else r["offset_semitones"],
-                        r["voiced_ratio"], r["verdict"], r["text"]])
+                        r["voiced_ratio"], r["verdict"], r["text"], r["source"]])
     for spk, ref in refs.items():
         print(f"{spk}: reference {ref['hz']} Hz ({ref['source']})" + (f", spread across lines {spread[spk]} semitones" if spk in spread else ""))
     for r in rows:
         off = "   n/a" if r["offset_semitones"] is None else f"{r['offset_semitones']:+6.2f}"
         print(f"  {r['verdict']:18s} {r['segment']:>5} {r['name']:<8} {str(r['f0_hz'] or '-'):>6} Hz  {off} st  voiced {r['voiced_ratio']:.0%}  {r['text'][:16]}"
-              + (f"  ({r['note']})" if r["note"] else ""))
+              + (f"  ({r['note']})" if r["note"] else "") + (f"  [{r['source']}]" if r["source"] != "clip" else ""))
     counts = {k: sum(1 for r in rows if r["verdict"] == k) for k in ("ok", "drift", "different_register", "unreadable", "no_reference")}
     print(f"{len(rows)} line(s): {counts} -> {out / 'voice_report.json'}")
     if counts["unreadable"]:

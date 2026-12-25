@@ -58,11 +58,19 @@ def shape_notes(segments: list, width: int, height: int, fit: str = "") -> list[
                  f"with \"{'focus_y' if tall else 'focus_x'}\" on this entry of the edit list: 0 = the {'top' if tall else 'left'} edge, "
                  f"1 = the {'bottom' if tall else 'right'} edge)")
         contain = f"--fit contain leaves {round(lost * 100)} % of the frame black ({'left and right' if tall else 'above and below'})"
-        out.append(f"{seg.get('id', '?')}: the clip is {size} ({w / h:.2f}:1), the film {width}x{height} ({width / height:.2f}:1) - "
-                   + (cover if fit == "cover" else contain if fit == "contain" else f"{cover}; {contain}")
-                   + ". Cutting cannot turn one shape into the other: make the segment in the film's shape, or choose which loss "
-                     "you accept (references/qc-and-assembly.md, the --fit entry)")
-    return out
+        out.append((str(seg.get("id", "?")),
+                    f"the clip is {size} ({w / h:.2f}:1), the film {width}x{height} ({width / height:.2f}:1) - "
+                    + (cover if fit == "cover" else contain if fit == "contain" else f"{cover}; {contain}")
+                    + ". Cutting cannot turn one shape into the other: make the segment in the film's shape, or choose which loss "
+                      "you accept (references/qc-and-assembly.md, the --fit entry)"))
+    said: dict[str, list] = {}                           # a 9:16 list cut from 16:9 clips: one line for all of them, not one each
+    for sid, text in out:
+        said.setdefault(text, []).append(sid)
+    return [f"{ids[0]}: {text}" if len(ids) == 1 else
+            f"{', '.join(ids)}: " + text.replace("the clip is", f"each of these {len(ids)} clips is", 1)
+                                        .replace("on this entry of the edit list", "on an entry of the edit list", 1)
+                                        .replace("make the segment in", "make the segments in", 1)
+            for text, ids in said.items()]
 
 
 def resolve(edl_path: Path, p: str | Path) -> Path:
@@ -109,6 +117,12 @@ def mix_is_stale(edl: dict, report_path=None, mix_path=None, edl_path=None) -> s
             if _P(there).exists() and clip_sha(there) != film_sha:
                 return (f"{film} is not the file this mix made (it was replaced or encoded again since): what is in it cannot be "
                         f"told from the report - run mix_episode.py again")
+        if rep.get("subtitles_stale"):                          # the mix said so when it ran; the report remembers
+            return (f"{rep.get('output') or 'the film'} was mixed while the line times belonged to another cut (a clip or an in / out "
+                    f"frame had changed and retime_subtitles.py had not run again): what it burned in, its level matching and its "
+                    f"music ducking follow the old times - "
+                    + ("run retime_subtitles.py, then mix_episode.py again" if subtitles_stale(edl, edl_path)
+                       else "the lines are timed for this cut now, so run mix_episode.py again") + ", then export once more")
         burned, burned_sha = rep.get("subtitles_file"), rep.get("subtitles_sha")
         if burned and burned_sha:
             now = clip_sha(resolve(edl_path, burned) if edl_path is not None else burned)
@@ -164,6 +178,82 @@ def sound_signature(edl: dict, edl_path) -> str:
                                    for ln in s.get("lines") or []]}
                         for s in edl.get("segments", [])]}
     return hashlib.sha1(_json.dumps(key, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:12]
+
+
+def list_name(edl_path) -> str:
+    """The name an edit-list file would give itself: edit/ep01_9x16.edl.json -> ep01_9x16."""
+    name = Path(edl_path).name
+    return name[:-len(".edl.json")] if name.endswith(".edl.json") else Path(edl_path).stem
+
+
+def borrowed_name(edl: dict, edl_path) -> str:
+    """'' - or what is wrong when this file looks like a COPY of another edit list that make_edl.py has not been run on
+    yet: it is named like a second edit list of an episode (edit/ep01_9x16.edl.json) and still carries the first one's
+    `name` (ep01). Its size, its subtitle record and the name of its editor draft are then still the other list's - a
+    film mixed from it is the same film again under a new file name."""
+    stem, name = list_name(edl_path), str(edl.get("name") or "")
+    if not name or name == stem or not stem.startswith(name):
+        return ""
+    return (f"{edl_path} still carries the name `{name}`: it looks like a copy of that edit list which make_edl.py has not been "
+            f"run on yet. Nothing in it differs from `{name}` so far - its size is {edl.get('width', '?')}x{edl.get('height', '?')}, and "
+            f"its subtitles, its mix and its editor draft would be taken for the other list's, or written over them. Run "
+            f"make_edl.py <storyboard> --out {edl_path} [--size WIDTHxHEIGHT] first: it gives the copy its own name")
+
+
+def owned_elsewhere(edl: dict, edl_path, files: list) -> str:
+    """'' - or the other edit list (a *.edl.json beside this one) whose subtitles record names one of `files`, when this
+    list's own record does not: writing them would replace the other film's subtitles."""
+    import json as _json
+    mine = {str(Path(f)) for f in ((edl.get("subtitles") or {}).get("files") or [])}
+    want = {str(Path(f)) for f in files}
+    if want & mine:
+        return ""
+    here = Path(edl_path)
+    try:
+        others = sorted(q for q in here.parent.glob("*.edl.json") if q.resolve() != here.resolve())
+    except OSError:
+        return ""
+    for other in others:
+        try:
+            theirs = {str(Path(f)) for f in ((_json.loads(other.read_text(encoding="utf-8")).get("subtitles") or {}).get("files") or [])}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if want & theirs:
+            return str(other)
+    return ""
+
+
+def recorded_lines(plan: list, report: dict | None = None) -> list[dict]:
+    """Lines spoken again by the user (`lines[].audio`), as mix_episode.py places them - for the exporters, which
+    otherwise write a timeline where the clip still speaks the old line. One dict per line:
+      id, file, text   the segment, the recording, the line
+      film_s           where the file's first sample goes, in seconds of the film (negative: its head is cut off)
+      gain_db          the level change the mix gave it
+      mute             (from, to) in seconds of the segment: where the clip's own sound gives way
+      length_s         the length of the recording, when known (else None)
+      exact            True when place, level and span are the mix's own (from its report, `line_audio`); False when
+                       there is no report: laid from the line's start, at its own level, muted for the line's length
+    A line without times is left out (the mix refuses such an edit list)."""
+    by_seg = {s.get("id"): list(s.get("line_audio") or []) for s in (report or {}).get("segments", [])}
+    out = []
+    for p in plan:
+        mixed = by_seg.get(p["id"], [])
+        for ln in p["seg"].get("lines") or []:
+            if not ln.get("audio") or ln.get("start") is None or ln.get("end") is None:
+                continue
+            start, end = float(ln["start"]), float(ln["end"])
+            shift = float(ln.get("audio_shift") or 0.0)
+            hit = next((m for m in mixed if str(m.get("file")) == str(ln["audio"])), None)
+            if hit is not None:
+                mixed.remove(hit)
+                out.append({"id": p["id"], "file": ln["audio"], "text": str(ln.get("text") or ""),
+                            "film_s": p["start_s"] + float(hit["at_s"]), "gain_db": float(hit.get("gain_db") or 0.0),
+                            "mute": tuple(float(x) for x in hit["muted_s"]), "length_s": hit.get("length_s"), "exact": True})
+            else:
+                out.append({"id": p["id"], "file": ln["audio"], "text": str(ln.get("text") or ""),
+                            "film_s": p["start_s"] + start + shift, "gain_db": 0.0,
+                            "mute": (start + min(0.0, shift), start + shift + (end - start)), "length_s": None, "exact": False})
+    return out
 
 
 def exports_file(edl_path) -> Path:

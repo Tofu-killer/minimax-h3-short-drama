@@ -367,6 +367,71 @@ def case_full_disk(root: Path, url: str, state: dict) -> list[str]:
         if "WARNING: this folder holds the ACCEPTED take of s01 in episodes/ep01.json" not in r.stdout or what not in r.stdout \
                 or "--tag s01_b" not in r.stdout or batch_id(r) in ("", batch_id(before)):
             notes.append(f"a run into the accepted take's folder ({what[:24]}): {r.stdout.strip()[-300:]}")
+    # the accepted draft is gone and the film is cut from what stands for it - a copy of that very take, or its second
+    # pass: the segment asks for nothing more (no command that would loop), and the overview says which of the two it is
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+
+    def s01_of(r) -> str:
+        return r.stdout.split("\ns02 ")[0]
+    as_copy = s01_of(run(status, root))                              # refined.mp4 was written as a copy of the take
+    run(["ffmpeg", "-v", "error", "-y", "-i", str(second / "refined.mp4"), "-c", "copy", "-metadata", "title=second pass",
+         str(second / "other.mp4")], root)
+    (second / "other.mp4").replace(second / "refined.mp4")           # the same pictures in another file: a second pass
+    as_pass = s01_of(run(status, root))
+    if "(the file is no longer on disk)" not in as_copy or "is that take - the same content" not in as_copy \
+            or "deleted to free the disk?" not in as_pass or "nothing more is needed for the film" not in as_pass \
+            or any("NOT ON DISK" in x or "\n     next " in x for x in (as_copy, as_pass)):
+        notes.append(f"the accepted draft gone, the film cut from a copy of it: {as_copy.strip()[-300:]} | from its second pass: "
+                     f"{as_pass.strip()[-300:]}")
+    # a second pass by seed would land in the folder of the clip the film uses: warned about, with a tag of its own offered;
+    # and a draft command for a take folder that is gone altogether says what that folder was
+    again = run([py, str(HERE / "comfy_submit.py"), *draft_args(flow.with_name("h3_ref2va_sage_refine.api.json"), "s01", 1002, url, "s01_refine"),
+                 "--dry-run"], root)
+    shutil.rmtree(takes / "s01/s01_1002")
+    lost = run(cmd + ["--dry-run"], root)
+    if "WARNING: this folder holds the clip the film uses for s01 in edit/ep01.edl.json" not in again.stdout or "--tag s01_refine_b" not in again.stdout \
+            or "this folder was the ACCEPTED take of s01 in episodes/ep01.json and is no longer on disk" not in lost.stdout \
+            or "WARNING" in lost.stdout:
+        notes.append(f"a second pass into the folder of the film's clip: {again.stdout.strip()[-300:]} | the accepted take's folder gone: "
+                     f"{lost.stdout.strip()[-300:]}")
+    # ComfyUI's own folders, measured on request: the model sets with the workflows that load them and whether this
+    # project used them, how much of output/ the project already holds, and a folder that is not ComfyUI's refused
+    comfy = root / "comfy/ComfyUI"
+    for d in ("models/diffusion_models", "output", "input", "temp"):
+        (comfy / d).mkdir(parents=True)
+    for name in ("minimax_h3_ref2va_pruned_int8_convrot.safetensors", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"):
+        (comfy / "models/diffusion_models" / name).write_bytes(b"0" * 2048)
+    fetched = root / take_clip(root, "s02", "s02_1001")
+    shutil.copyfile(fetched, comfy / "output" / fetched.name)
+    (comfy / "output/elsewhere.mp4").write_bytes(b"1" * 4096)
+    (comfy / "input/ref.png").write_bytes(b"2" * 4096)
+    measured = run([py, str(HERE / "disk_report.py"), "--comfyui", "comfy", "--json", "logs/disk_comfy.json"], root)
+    not_it = run([py, str(HERE / "disk_report.py"), "--comfyui", "bible"], root)
+    try:
+        found = json.loads((root / "logs/disk_comfy.json").read_text(encoding="utf-8")).get("comfyui") or {}
+    except (OSError, ValueError):
+        found = {}
+    sets = found.get("sets") or {}
+    if measured.returncode != 0 or "ComfyUI at" not in measured.stdout or (sets.get("ref2va") or {}).get("made_with_them", 0) < 1 \
+            or (sets.get("fl2va") or {}).get("made_with_them") != 0 or "h3_fl2va*" not in measured.stdout \
+            or (found.get("output") or {}).get("files") != 2 or ((found.get("output") or {}).get("in_project_too") or [0])[0] != 1 \
+            or "ComfyUI removes this folder itself" not in measured.stdout or "close ComfyUI" not in measured.stdout \
+            or not_it.returncode != 2 or "give the ComfyUI folder itself" not in not_it.stderr:
+        notes.append(f"disk_report.py --comfyui: exit {measured.returncode}, sets {sets.keys()}, made with them "
+                     f"{[(k, v.get('made_with_them')) for k, v in sets.items()]}, output {found.get('output')}; a folder that is "
+                     f"not ComfyUI: exit {not_it.returncode}: {(measured.stderr.strip() or measured.stdout.strip())[-300:]}")
+    # a project kept inside ComfyUI's output/ folder: its own files are not offered as copies that can go
+    inner = comfy / "output/myfilm"
+    (inner / "takes/ep01/s02/s02_1001").mkdir(parents=True)
+    shutil.copyfile(fetched, inner / "takes/ep01/s02/s02_1001" / fetched.name)
+    inside = run([py, str(HERE / "disk_report.py"), "--comfyui", "../..", "--json", "disk.json"], inner)
+    try:
+        held = (json.loads((inner / "disk.json").read_text(encoding="utf-8")).get("comfyui") or {}).get("output") or {}
+    except (OSError, ValueError):
+        held = {}
+    if inside.returncode != 0 or (held.get("the_project_itself") or [0])[0] != 1 or (held.get("in_project_too") or [0])[0] != 1 \
+            or "are THIS PROJECT itself" not in inside.stdout:
+        notes.append(f"a project inside output/: exit {inside.returncode}, {held}: {(inside.stderr.strip() or inside.stdout.strip())[-300:]}")
     return notes
 
 
@@ -382,6 +447,20 @@ def case_vertical(root: Path, url: str) -> list[str]:
     cut = edl["segments"][0]["out_frame"]
     shutil.copyfile(first, tall)
     mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out"]
+    # the copy before make_edl.py --size has run on it: still the 16:9 list under another file name. It is called what it
+    # is, and it does not write over the first film's subtitle files; turning the FIRST list in place is refused too
+    subs_were, first_was = (root / "subs/ep01.ass").read_bytes(), first.read_bytes()
+    slip_mix = run([py, str(HERE / "mix_episode.py"), "edit/ep01_9x16.edl.json", "--out", "final/ep01_9x16.mp4", "--dry-run"], root)
+    slip_sub = run([py, str(HERE / "retime_subtitles.py"), "edit/ep01_9x16.edl.json", "--aligner", "units", "--units-dir", "units",
+                    "--out", "subs/ep01"], root)
+    turn_first = run(mk + ["edit/ep01.edl.json", "--size", "1080x1920"], root)
+    if "it looks like a copy of that edit list which make_edl.py has not been run on yet" not in slip_mix.stdout \
+            or slip_sub.returncode != 1 or "Nothing was written" not in (slip_sub.stderr + slip_sub.stdout) \
+            or (root / "subs/ep01.ass").read_bytes() != subs_were or turn_first.returncode != 1 \
+            or "add --in-place" not in turn_first.stderr or first.read_bytes() != first_was:
+        notes.append(f"a copy without --size, and --size on the first list: {slip_mix.stdout.strip()[-200:]} | retime exit "
+                     f"{slip_sub.returncode}: {(slip_sub.stderr.strip() or slip_sub.stdout.strip())[-200:]} | make_edl exit "
+                     f"{turn_first.returncode}: {turn_first.stderr.strip()[-200:]}")
     made = run(mk + ["edit/ep01_9x16.edl.json", "--size", "1080x1920"], root)
     now = json.loads(tall.read_text(encoding="utf-8"))
     if made.returncode != 0 or now.get("name") != "ep01_9x16" or (now.get("width"), now.get("height")) != (1080, 1920) \
@@ -405,6 +484,11 @@ def case_vertical(root: Path, url: str) -> list[str]:
     if wide.returncode != 2 or "was laid out for a 1920x1080 frame" not in (wide.stderr + wide.stdout) or (root / "final/ep01_9x16.mp4").exists():
         notes.append(f"the 16:9 subtitles on the 9:16 film: exit {wide.returncode}: {(wide.stderr.strip() or wide.stdout.strip())[-200:]}")
     sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01_9x16.edl.json", "--aligner", "units", "--units-dir", "units", "--out"]
+    onto_first = run(sub + ["subs/ep01"], root)                      # the tall list onto the first film's subtitle files
+    if onto_first.returncode != 1 or "are the subtitle files of another edit list" not in (onto_first.stderr + onto_first.stdout) \
+            or (root / "subs/ep01.ass").read_bytes() != subs_were:
+        notes.append(f"the tall list's subtitles onto the first film's files: exit {onto_first.returncode}: "
+                     f"{(onto_first.stderr.strip() or onto_first.stdout.strip())[-240:]}")
     laid = run(sub + ["subs/ep01_9x16"], root)
     moved = run(sub + ["subs/ep01_9x16_m", "--margins", "0.3,0.1,0.1"], root)
 
@@ -452,6 +536,27 @@ def case_vertical(root: Path, url: str) -> list[str]:
     if tried.returncode != 0 or "final/ep01_9x16.mp4 - !!" not in moved_on.stdout \
             or not re.search(r'mix_episode\.py"? edit/ep01_9x16\.edl\.json --out final/ep01_9x16\.mp4 --ass subs/ep01_9x16\.ass', moved_on.stdout):
         notes.append(f"another part of the picture kept after the mix: exit {tried.returncode}: {moved_on.stdout.strip()[-300:]}")
+    if importlib.util.find_spec("pyJianYingDraft"):
+        # the editor draft of the tall list is the tall film's framing: every clip enlarged to cover the canvas and moved
+        # by its focus_x, the subtitles where this list's own .ass has them (not at the height of a 16:9 frame)
+        (root / "drafts").mkdir()
+        out = run([py, str(HERE / "export_capcut_draft.py"), "edit/ep01_9x16.edl.json", "--drafts", "drafts"], root)
+        try:
+            draft = json.loads((root / "drafts/ep01_9x16/draft_content.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            draft = {}
+        tracks = {tr.get("name"): tr["segments"] for tr in draft.get("tracks") or []}
+        clips = [s.get("clip") or {} for s in tracks.get("picture") or []]
+        text_y = [(s.get("clip") or {}).get("transform", {}).get("y") for s in tracks.get("subtitle") or []]
+        probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                     now["segments"][0]["video"]], root).stdout.strip().split(",")
+        grow = (int(probe[0]) / int(probe[1])) / (1080 / 1920) if len(probe) == 2 and all(x.isdigit() for x in probe) else 0.0
+        if out.returncode != 0 or (draft.get("canvas_config") or {}).get("height") != 1920 or len(clips) != 2 or grow < 2 \
+                or any(abs(c["scale"]["x"] - grow) > 0.01 or abs(c["scale"]["y"] - grow) > 0.01 for c in clips) \
+                or abs(clips[0]["transform"]["x"] - (grow - 1) * (1 - 2 * 0.8)) > 0.01 or abs(clips[1]["transform"]["x"]) > 0.001 \
+                or not text_y or any(y is None or not -0.65 < y < -0.3 for y in text_y) or "not opened in the editor" not in out.stdout or "moved by focus_x" not in out.stdout:
+            notes.append(f"the editor draft of the tall list: exit {out.returncode}, clips {clips} (enlarged by {grow:.4f}, focus_x 0.8 on the "
+                         f"first), subtitles at y {text_y}: {(out.stderr.strip() or out.stdout.strip())[-300:]}")
     # a second pass of a portrait take with the workflow's own landscape target is not queued
     turn = [py, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va_refine.api.json"), "--media", "prompts/ep01/s01.media.json",
             "--out", "takes/ep01/s01", "--tag", "s01_tall_refine", "--seed", "1002", "--server", url, "--no-preflight", "--dry-run",
@@ -542,6 +647,69 @@ def case_own_recording(root: Path) -> list[str]:
             or f"goes on {at + 0.2:.2f} s of the segment" not in shifted.stdout:
         notes.append(f"the recording after the lines were timed again {timed} and the entry rebuilt {rebuilt}: exit {untimed.returncode}: "
                      f"{(untimed.stderr.strip() or untimed.stdout.strip())[-160:]} | {shifted.stdout.strip()[-200:]}")
+    # the exported timelines carry the recording too: on a track of its own where the mix put it, the clip's own sound
+    # taken down for that line - an editor that plays the clips as they are would play the old voice
+    film = run(mix + ["final/ep01_dub2.mp4"], root)
+    try:
+        rep = json.loads((root / "final/ep01_dub2.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    spot = (next((s.get("line_audio") for s in rep.get("segments") or [] if s.get("id") == "s02"), None) or [{}])[0]
+    film_s = seg_at + float(spot.get("at_s") or 0)
+    if film.returncode != 0 or spot.get("file") != "audio/line.wav":
+        notes.append(f"the mix the exports are made from: exit {film.returncode}, {spot}: {(film.stderr.strip() or film.stdout.strip())[-200:]}")
+    elif importlib.util.find_spec("pyJianYingDraft"):
+        (root / "drafts").mkdir()
+        cap = [py, str(HERE / "export_capcut_draft.py"), "edit/ep01.edl.json", "--drafts", "drafts", "--report",
+               "final/ep01_dub2.mix.report.json", "--mix", "final/ep01_dub2.mix.wav"]
+        out = run(cap, root)
+        content = root / "drafts/ep01/draft_content.json"
+        try:
+            tracks = {tr.get("name"): tr["segments"] for tr in json.loads(content.read_text(encoding="utf-8"))["tracks"]}
+        except (OSError, ValueError, KeyError):
+            tracks = {}
+        rec = (tracks.get("recorded_lines") or [{}])[0]
+        s02 = (tracks.get("picture") or [{}, {}])[1]
+        dips = [k["values"][0] for kf in s02.get("common_keyframes") or [] for k in kf.get("keyframe_list") or []]
+        if out.returncode != 0 or abs(float((rec.get("target_timerange") or {}).get("start", -1)) / 1e6 - film_s) > 0.03 \
+                or not dips or min(dips) != 0 or max(dips) <= 0 or "recorded_lines" not in out.stdout:
+            notes.append(f"the recording in the editor draft: exit {out.returncode}, on its track at "
+                         f"{(rec.get('target_timerange') or {}).get('start')} (the mix: {film_s:.3f} s), volume keyframes of the clip {dips}: "
+                         f"{(out.stderr.strip() or out.stdout.strip())[-240:]}")
+        # replacing a draft: a clip that is not on disk stops the export before the draft that is there is touched
+        was = content.read_bytes() if content.is_file() else b""
+        s01 = root / take_clip(root, "s01", "s01_1002")
+        s01.rename(s01.with_suffix(".away"))
+        broken = run(cap + ["--overwrite"], root)
+        s01.with_suffix(".away").rename(s01)
+        left = sorted(x.name for x in (root / "drafts").iterdir())
+        if broken.returncode != 2 or "was not touched" not in broken.stderr or not was or content.read_bytes() != was or left != ["ep01"]:
+            notes.append(f"--overwrite with a clip missing: exit {broken.returncode}, the draft folder holds {left}, the draft that was "
+                         f"there is {'as it was' if was and content.is_file() and content.read_bytes() == was else 'CHANGED'}: "
+                         f"{broken.stderr.strip()[-200:]}")
+    if film.returncode == 0 and importlib.util.find_spec("opentimelineio"):
+        out = run([py, str(HERE / "export_otio.py"), "edit/ep01.edl.json", "--out", "edit/ep01", "--mix", "final/ep01_dub2.mix.wav"], root)
+        try:
+            timeline = (root / "edit/ep01.otio").read_text(encoding="utf-8")
+        except OSError:
+            timeline = ""
+        if out.returncode != 0 or '"name": "A5"' not in timeline or "line.wav" not in timeline or "A5" not in out.stdout \
+                or "mute" not in out.stdout:
+            notes.append(f"the recording in the exported timeline: exit {out.returncode}: {(out.stderr.strip() or out.stdout.strip())[-300:]}")
+    if importlib.util.find_spec("numpy"):
+        # the voice check measures the recording for that line - it is what the cut plays
+        voice = run([py, str(HERE / "voice_check.py"), "edit/ep01.edl.json", "--out", "qc/voice"], root)
+        if voice.returncode != 0 or "[your recording audio/line.wav]" not in voice.stdout:
+            notes.append(f"voice_check.py on a line with its own recording: exit {voice.returncode}: "
+                         f"{(voice.stderr.strip() or voice.stdout.strip())[-240:]}")
+    # a recording with nothing in it (a dead microphone, the wrong file) would leave the line silent: not mixed
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0", "audio/silent.wav"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    edl["segments"][1]["lines"][0]["audio"] = "audio/silent.wav"
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    mute = run(mix + ["final/ep01_mute.mp4"], root)
+    if mute.returncode != 2 or "holds no sound" not in (mute.stderr + mute.stdout) or (root / "final/ep01_mute.mp4").exists():
+        notes.append(f"a recording without sound: exit {mute.returncode}: {(mute.stderr.strip() or mute.stdout.strip())[-240:]}")
     return notes
 
 
@@ -629,13 +797,289 @@ def case_other_look(root: Path) -> list[str]:
             ("unknown", lambda e: e["segments"][1].update(wardrobe={"hero": "tuxedo"}), "tuxedo", 1),
             ("stranger", lambda e: e["segments"][1].update(wardrobe={"nobody": "gown"}), "nobody", 1),
             ("nameless", lambda e: [e["characters"][0]["variants"]["gown"].pop(k) for k in ("identity_phrase", "short_phrase")], "gown", 1),
+            # the short_phrase is what every later mention uses: a look that has only its first description is an error too
+            ("no_short", lambda e: e["characters"][0]["variants"]["gown"].pop("short_phrase"), "give it a short_phrase", 1),
+            ("string", lambda e: e["segments"][1].update(wardrobe="gown"), "wardrobe must be an object", 1),
+            ("frozen_only", lambda e: e["characters"][0]["variants"]["gown"].update(reference_images=["bible/face.png", "bible/hero_full.png"]),
+             "are only hero's own pictures", 0),
+            ("face_only", lambda e: e["characters"][0]["variants"]["gown"].update(reference_images=["bible/face.png"]),
+             "hold a face and no full-body picture", 0),
+            ("no_identity", lambda e: e["characters"][0]["variants"]["gown"].pop("identity_phrase"), "variant gown: no identity_phrase - where the person first appears", 0),
             ("same_scene", lambda e: e["segments"][1].update(continuity="@observed"), "the clothes change from one frame to the next", 0)):
         bad = json.loads(json.dumps(base))
         change(bad)
         write(bad, root / f"episodes/ep02_{name}.json")
         r = run([py, str(HERE / "validate_episode.py"), f"episodes/ep02_{name}.json"], root)
-        if (r.returncode != 0) != bool(code) or expect not in (r.stdout + r.stderr) or ("wardrobe" not in (r.stdout + r.stderr) and code and name != "nameless"):
+        if (r.returncode != 0) != bool(code) or expect not in (r.stdout + r.stderr) or "Traceback" in r.stderr \
+                or ("wardrobe" not in (r.stdout + r.stderr) and code and name not in ("nameless", "no_short")):
             notes.append(f"validate_episode.py on '{name}': exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-240:]}")
+    # a first frame made BEFORE the change of clothes was written (the picture is on disk, its prompt shows the edit model
+    # no picture of the outfit): named until it is made again or someone confirms that it does show the look
+    val = [py, str(HERE / "validate_episode.py")]
+    proper = json.loads(json.dumps(base))                             # the prompt that does name the outfit picture
+    proper["segments"][1]["first_frame"] = "bible/first_s02_b.png"
+    shutil.copyfile(root / "bible/first_s02.png", root / "bible/first_s02_b.png")
+    write(proper, root / "episodes/ep02_proper.json")
+    quiet, old = run(val + ["episodes/ep02_proper.json"], root), run(val + ["episodes/ep02_bare.json"], root)
+    listed = run([py, str(HERE / "plan_stills.py"), "episodes/ep02_bare.json", "--out", "bible/plan_bare.md"], root)
+    built = run([py, str(HERE / "build_prompts.py"), "episodes/ep02_bare.json", "--out", "prompts/ep02_bare", "--allow-planned"], root)
+    seen = run([py, str(HERE / "project_status.py"), "episodes/ep02_bare.json", "--prompts", "prompts/ep02_bare"], root)
+    plan_text = (root / "bible/plan_bare.md").read_text(encoding="utf-8") if (root / "bible/plan_bare.md").is_file() else ""
+    why = "hero wears the look `gown` in s02"
+    if why in quiet.stdout or old.returncode != 0 or why not in old.stdout or "hero_gown_full.png" not in old.stdout \
+            or "CHECK s02: bible/first_s02.png is on disk" not in listed.stdout or "  - CHECK: bible/first_s02.png is on disk" not in plan_text \
+            or "FIRST FRAME - s02: bible/first_s02.png is on disk" not in built.stdout \
+            or "first      !! bible/first_s02.png is on disk" not in seen.stdout or "before any draft, the first frame" not in seen.stdout:
+        notes.append(f"a first frame made before the change of clothes: validate {old.returncode}: {old.stdout.strip()[-200:]} | "
+                     f"{listed.stdout.strip()[:200]} | {built.stdout.strip()[-200:]} | {seen.stdout.strip()[-200:]} | with the outfit "
+                     f"picture in its prompt: {quiet.stdout.strip()[-160:]}")
+    wrong = run([py, str(HERE / "plan_stills.py"), "episodes/ep02_bare.json", "--out", "bible/plan_bare.md", "--fits", "bible/first_s03.png"], root)
+    fits = run([py, str(HERE / "plan_stills.py"), "episodes/ep02_bare.json", "--out", "bible/plan_bare.md", "--fits", "bible/first_s02.png"], root)
+    after = run(val + ["episodes/ep02_bare.json"], root)
+    if wrong.returncode == 0 or fits.returncode != 0 or why in after.stdout or "CHECK s02" in fits.stdout:
+        notes.append(f"--fits for that first frame: exits {wrong.returncode} {fits.returncode}: {(wrong.stderr.strip() or wrong.stdout.strip())[-160:]} | "
+                     f"{after.stdout.strip()[-200:]}")
+    # a `wardrobe` written as a string is that one error line for the validator, and no script that reads the storyboard
+    # stops with a traceback (last in this case: plan_stills.py writes the prompt files all these storyboards share)
+    for tool, args in (("build_prompts.py", ["--out", "prompts/ep02_string", "--allow-planned"]), ("plan_stills.py", ["--out", "bible/plan_string.md"]),
+                       ("project_status.py", [])):
+        r = run([py, str(HERE / tool), "episodes/ep02_string.json", *args], root)
+        if "Traceback" in r.stderr + r.stdout:
+            notes.append(f"{tool} on a wardrobe that is a string: {r.stderr.strip()[-200:]}")
+    return notes
+
+
+def case_picks_into_the_edit(root: Path) -> list[str]:
+    """Every segment has its second pass and there is no edit list yet. The overview names one --pick per segment - and
+    one command that carries them all, because each of them run alone ends with exit code 2 (the other segment has no
+    clip yet), which reads like a failure to someone who copied the first line."""
+    py, notes = sys.executable, []
+    ep = json.loads((root / "episodes/ep01.json").read_text(encoding="utf-8"))
+    for d in ("edit", "subs", "final"):
+        shutil.rmtree(root / d)
+    picks = []
+    for seg in ep["segments"]:
+        acc = seg["accepted_take"]
+        folder = root / "takes/ep01" / seg["id"] / f"{seg['id']}_refine_{acc['seed']}"
+        folder.mkdir()
+        shutil.copyfile(root / acc["path"], folder / "refined.mp4")
+        (folder / "run.json").write_text(json.dumps({"status": "success", "seed": acc.get("seed"), "segment": seg["id"], "second_pass": True,
+                                                     "inputs_sha": acc.get("inputs_sha"),
+                                                     "files": [str((folder / "refined.mp4").relative_to(root))]}), encoding="utf-8")
+        picks += ["--pick", f"{seg['id']}={(folder / 'refined.mp4').relative_to(root)}"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+    mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--selects", "selects/ep01", "--out", "edit/ep01.edl.json"]
+    seen = run(status, root)
+    both = next((ln for ln in seen.stdout.splitlines() if "in one command" in ln), "")
+    then = next((ln for ln in seen.stdout.splitlines() if ln.strip().startswith("then ")), "")
+    if "all 2 segment(s) that wait for it in one command:" not in both or any(x not in both for x in picks[1::2]) \
+            or seen.stdout.count("put it into the edit:") != 2 or "retime_subtitles.py" not in then or "make_edl.py" in then:
+        notes.append(f"the overview with every second pass made and no edit list: {both[:300]} | {then[:200]} | {seen.stdout.strip()[-200:]}")
+    alone = run(mk + picks[:2], root)
+    held = [s["id"] for s in json.loads((root / "edit/ep01.edl.json").read_text(encoding="utf-8"))["segments"]] \
+        if (root / "edit/ep01.edl.json").is_file() else []
+    if alone.returncode != 2 or held != ["s01"] or "was written with the 1 segment(s) that have a clip" not in (alone.stderr + alone.stdout) \
+            or "Exit code 2 until every segment has a clip" not in (alone.stderr + alone.stdout):
+        notes.append(f"one --pick alone: exit {alone.returncode}, the edit list holds {held}: {(alone.stderr.strip() or alone.stdout.strip())[-300:]}")
+    shutil.rmtree(root / "edit")
+    whole = run(mk + picks, root)
+    held = [s["id"] for s in json.loads((root / "edit/ep01.edl.json").read_text(encoding="utf-8"))["segments"]] \
+        if (root / "edit/ep01.edl.json").is_file() else []
+    if whole.returncode != 0 or held != ["s01", "s02"] or "MISSING" in whole.stdout + whole.stderr:
+        notes.append(f"the one command with both picks: exit {whole.returncode}, the edit list holds {held}: "
+                     f"{(whole.stderr.strip() or whole.stdout.strip())[-300:]}")
+    return notes
+
+
+def case_words_on_screen(root: Path) -> list[str]:
+    """A line changed after its take was accepted. The clip goes on speaking the old words: changed in the storyboard
+    alone, the change is not in the film at all; once the edit-list entry is rebuilt, the subtitle shows words nobody
+    says. Every step says which of the two it is, and the mix of the second ends with exit code 4 until it is settled."""
+    py, notes = sys.executable, []
+    board, edl_path = root / "episodes/ep01.json", root / "edit/ep01.edl.json"
+    clip = str(take_clip(root, "s02", "s02_1001"))
+    mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out", "edit/ep01.edl.json"]
+    sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"]
+    mix = [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--out", "final/ep01.mp4", "--preset", "ultrafast"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+    obs = [py, str(HERE / "observe_take.py"), "--episode", "episodes/ep01.json", "--segment", "s02", "--out", "qc/observe"]
+
+    def line(text: str) -> None:
+        ep = json.loads(board.read_text(encoding="utf-8"))
+        ep["segments"][1]["shots"][0]["dialogue"][0]["text"] = text
+        board.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def shown() -> str:
+        return json.loads(edl_path.read_text(encoding="utf-8"))["segments"][1]["lines"][0]["text"]
+
+    def confirmed():
+        return json.loads(board.read_text(encoding="utf-8"))["segments"][1]["accepted_take"].get("lines")
+    # the film on disk has its subtitles burned in: a mix command without --ass is told what it would drop
+    with_subs, bare = run(mix + ["--ass", "subs/ep01.ass", "--dry-run"], root), run(mix + ["--dry-run"], root)
+    if "had its subtitles burned in" in with_subs.stdout or "had its subtitles burned in (subs/ep01.ass)" not in bare.stdout \
+            or "add: --ass subs/ep01.ass" not in bare.stdout or "words" in with_subs.stdout:
+        notes.append(f"a mix without the --ass of the film it replaces: {bare.stdout.strip()[-300:]} | {with_subs.stdout.strip()[-200:]}")
+    # 1. the storyboard alone: the entry keeps the words the clip speaks, and every step says the change is not in the film
+    line("现在出发")
+    kept, timed, dry = run(mk, root), run(sub, root), run(mix + ["--ass", "subs/ep01.ass", "--dry-run"], root)
+    built, seen = run([py, str(HERE / "build_prompts.py"), "episodes/ep01.json", "--out", "prompts/ep01"], root), run(status, root)
+    still = 'the storyboard\'s line reads "现在出发" now; this entry was built before that and its subtitle still shows "开始吧"'
+    if shown() != "开始吧" or "in the take: 开始吧 - in the storyboard now: 现在出发" not in kept.stdout \
+            or any(still not in r.stdout for r in (timed, dry)) or timed.returncode != 0 or dry.returncode != 0 \
+            or "words nobody says" in timed.stdout + dry.stdout or "LINES - s02:" not in built.stdout \
+            or "a `!!` line above waits for a decision: s02" not in seen.stdout:
+        notes.append(f"the line changed in the storyboard alone: subtitle {shown()!r}: {kept.stdout.strip()[-200:]} | {timed.stdout.strip()[-200:]} | "
+                     f"{dry.stdout.strip()[-200:]} | {built.stdout.strip()[-160:]} | {seen.stdout.strip()[-160:]}")
+    # 2. the entry rebuilt: the subtitle now shows the new words, the clip does not speak them
+    rebuilt, timed = run(mk + ["--pick", f"s02={clip}"], root), run(sub, root)
+    film = run(mix + ["--ass", "subs/ep01.ass"], root)
+    try:
+        rep = json.loads((root / "final/ep01.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    rough, seen = run(mix[:4] + ["final/ep01_rough.mp4"] + mix[5:] + ["--ass", "subs/ep01.ass", "--rough-cut"], root), run(status, root)
+    if shown() != "现在出发" or "its subtitle shows words the clip was not made to speak" not in rebuilt.stdout \
+            or "the film would show words nobody says" not in timed.stdout or film.returncode != 4 \
+            or "exit code 4" not in film.stdout or rep.get("lines_not_spoken") != 1 or not (root / "final/ep01.mp4").is_file() \
+            or rough.returncode != 0 or "as it stands the film shows words the clip does not speak" not in seen.stdout \
+            or "!! with a subtitle that shows words the clip does not speak" not in seen.stdout:
+        notes.append(f"the entry rebuilt with the new line: subtitle {shown()!r}, mix exit {film.returncode} (--rough-cut: {rough.returncode}), "
+                     f"report {rep.get('lines_not_spoken')}: {rebuilt.stdout.strip()[-200:]} | {timed.stdout.strip()[-200:]} | "
+                     f"{(film.stderr.strip() or film.stdout.strip())[-200:]} | {seen.stdout.strip()[-200:]}")
+    # 3. the clip does speak the new words (the storyboard was corrected to what was said): recorded for the accepted
+    #    clip only, and then nothing asks any more
+    wrong = run(obs + [str(take_clip(root, "s01", "s01_1001")), "--lines-ok"], root)
+    before = confirmed()
+    right = run(obs + [clip, "--lines-ok"], root)
+    dry, seen = run(mix + ["--ass", "subs/ep01.ass", "--dry-run"], root), run(status, root)
+    if wrong.returncode != 1 or "Nothing was written" not in (wrong.stderr + wrong.stdout) or before is not None \
+            or right.returncode != 0 or confirmed() != ["现在出发"] or "words nobody says" in dry.stdout \
+            or "waits for a decision" in seen.stdout or "2 of 2 segment(s) need nothing more" not in seen.stdout:
+        notes.append(f"--lines-ok: exits {wrong.returncode} {right.returncode}, recorded {before} -> {confirmed()}: "
+                     f"{(wrong.stderr.strip() or wrong.stdout.strip())[-160:]} | {dry.stdout.strip()[-200:]} | {seen.stdout.strip()[-160:]}")
+    # 4. another spelling of the same words is a note; words written into the edit list by hand are named as such
+    line("现在出发！")
+    respelt = run(mk, root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    edl["segments"][1]["lines"][0]["text"] = "随便写的"
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    by_hand = run(sub, root)
+    # ... and an entry that still shows the words of the take's prompt, after the clip was confirmed to say others
+    edl["segments"][1]["lines"][0]["text"] = "开始吧"
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    as_prompted = run(sub, root)
+    if "WARN" in respelt.stdout or "the same words by sound" not in respelt.stdout \
+            or "it was changed in the edit list" not in by_hand.stdout or by_hand.stdout.count("WARN") != 1 \
+            or "the words of the take's prompt" not in as_prompted.stdout or "this entry was built before that" not in as_prompted.stdout:
+        notes.append(f"another spelling / a subtitle written by hand / the prompt's words after --lines-ok: "
+                     f"{respelt.stdout.strip()[-240:]} | {by_hand.stdout.strip()[-300:]} | {as_prompted.stdout.strip()[-300:]}")
+    return notes
+
+
+def case_prompt_edited_by_hand(root: Path, url: str) -> list[str]:
+    """Somebody changes a prompt file after it was built. The next build must not put the storyboard's text over it
+    unasked, everything that reads the file says that it is not what the storyboard gives, and the take made from it
+    keeps a note of that. A file that was only saved again (other line ends, a byte-order mark, another indentation)
+    is not an edit, and neither is a file an earlier version of the builder wrote."""
+    py, notes = sys.executable, []
+    flow = HERE.parent / "assets" / "workflows" / "h3_ref2va_sage.api.json"
+    build = [py, str(HERE / "build_prompts.py"), "episodes/ep01.json", "--out", "prompts/ep01"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+    board, txt, media = root / "episodes/ep01.json", root / "prompts/ep01/s02.txt", root / "prompts/ep01/s02.media.json"
+    hand = "Hero keeps one hand on the window frame."
+
+    def s02_line(r) -> str:
+        return next((ln for ln in r.stdout.splitlines() if ln.startswith("s02:")), r.stdout.strip()[-200:])
+
+    # the second segment is not accepted any more: the builder writes it on every run
+    ep = json.loads(board.read_text(encoding="utf-8"))
+    for key in ("status", "accepted_take", "observed_end_state", "observation_confidence"):
+        ep["segments"][1].pop(key, None)
+    board.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    first = run(build, root)
+    built_text = txt.read_text(encoding="utf-8")
+    if first.returncode != 0 or "NOT WRITTEN" in first.stdout or not json.loads(media.read_text(encoding="utf-8")).get("built_sha"):
+        notes.append(f"the build before any edit: exit {first.returncode}: {s02_line(first)[:200]}")
+    # saved again by an editor that changes line ends, leaves spaces at the ends of lines, adds an empty line at the end
+    # and puts a byte-order mark in front: no word differs
+    txt.write_bytes(b"\xef\xbb\xbf" + (built_text.rstrip("\n").replace("\n", "  \r\n") + "\r\n\r\n").encode("utf-8"))
+    spec = json.loads(media.read_text(encoding="utf-8"))
+    media.write_text(json.dumps(spec, ensure_ascii=False, indent=4, sort_keys=True), encoding="utf-8")
+    resaved = run(build, root)
+    if resaved.returncode != 0 or "NOT WRITTEN" in resaved.stdout or "[unchanged]" not in s02_line(resaved) \
+            or txt.read_bytes().startswith(b"\xef\xbb\xbf"):
+        notes.append(f"files only saved again were taken for edited ones: exit {resaved.returncode}: {s02_line(resaved)[:240]}")
+    # a sentence written into the prompt file by hand
+    txt.write_text(built_text.rstrip("\n") + "\n" + hand + "\n", encoding="utf-8")
+    kept = run(build, root)
+    if kept.returncode != 0 or "s02: NOT WRITTEN" not in kept.stdout or f'the file adds "{hand}"' not in kept.stdout \
+            or "EDITED BY HAND, left as they are: s02" not in kept.stdout or "--only s02 --discard-edits" not in kept.stdout \
+            or hand not in txt.read_text(encoding="utf-8"):
+        notes.append(f"the build after a hand edit: exit {kept.returncode}, the sentence still in the file "
+                     f"{hand in txt.read_text(encoding='utf-8')}: {kept.stdout.strip()[-360:]}")
+    seen = run(status, root)
+    if "s02.txt edited by hand after the build" not in seen.stdout or "next       build the prompts" in seen.stdout.split("s02  ")[-1]:
+        notes.append(f"the overview with a hand-edited prompt: {seen.stdout.strip()[-400:]}")
+    # the draft made from it says so before it is queued, and its folder keeps the text and a note
+    shown = run([py, str(HERE / "comfy_submit.py"), *draft_args(flow, "s02", 1001, url, "s02_h"), "--dry-run"], root)
+    made = run([py, str(HERE / "comfy_submit.py"), *draft_args(flow, "s02", 1001, url, "s02_h")], root)
+    folder = root / "takes/ep01/s02/s02_h_1001"
+    try:
+        record_ = json.loads((folder / "media.json").read_text(encoding="utf-8"))
+        text_there = hand in (folder / "prompt.txt").read_text(encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        record_, text_there = {}, False
+    if "s02.txt was edited by hand" not in shown.stdout or made.returncode != 0 or record_.get("edited_by_hand") != ["s02.txt"] \
+            or "built_sha" in record_ or not text_there:
+        notes.append(f"the draft from a hand-edited prompt: exit {made.returncode}, record {record_.get('edited_by_hand')}, "
+                     f"fingerprint kept {'built_sha' in record_}, text beside it {text_there}: {shown.stdout.strip()[-240:]}")
+    # the storyboard is changed as well: two versions, each without the other's change - that is not a finished build
+    ep = json.loads(board.read_text(encoding="utf-8"))
+    ep["segments"][1]["shots"][0]["action"] = "Hero turns from the window toward the door, takes one step and speaks one calm sentence."
+    board.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    both = run(build, root)
+    stuck = run(status, root)
+    now_text = txt.read_text(encoding="utf-8")
+    if both.returncode != 1 or "THE STORYBOARD HAS CHANGED SINCE THAT BUILD AS WELL" not in both.stdout or "NOT BUILT" not in both.stdout \
+            or hand not in now_text or "takes one step" in now_text \
+            or "the storyboard has changed since as well" not in stuck.stdout or "fix what stops the build" not in stuck.stdout:
+        notes.append(f"a hand edit and a changed storyboard: exit {both.returncode}: {both.stdout.strip()[-300:]} | {stuck.stdout.strip()[-200:]}")
+    # asked for, the storyboard's text replaces the file - and what went with it is listed
+    dropped = run(build + ["--only", "s02", "--discard-edits"], root)
+    again = run(build, root)
+    now_text = txt.read_text(encoding="utf-8")
+    if dropped.returncode != 0 or "replaced: s02.txt had been edited by hand" not in dropped.stdout \
+            or f'dropped - the file adds "{hand}"' not in dropped.stdout or hand in now_text or "takes one step" not in now_text \
+            or again.returncode != 0 or "[unchanged]" not in s02_line(again) or "NOT WRITTEN" in again.stdout:
+        notes.append(f"--discard-edits: exit {dropped.returncode}: {dropped.stdout.strip()[-300:]} | then {s02_line(again)[:160]}")
+    # the media list is guarded the same way
+    spec = json.loads(media.read_text(encoding="utf-8"))
+    spec["frames"] = 90
+    media.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+    listed = run(build, root)
+    if "s02: NOT WRITTEN" not in listed.stdout or "s02.media.json differs in: frames" not in listed.stdout \
+            or json.loads(media.read_text(encoding="utf-8")).get("frames") != 90:
+        notes.append(f"a hand-edited media.json: {listed.stdout.strip()[-300:]}")
+    run(build + ["--only", "s02", "--discard-edits"], root)
+    # files an earlier version of the builder wrote carry no fingerprint: they are written as before, not held back
+    spec = json.loads(media.read_text(encoding="utf-8"))
+    media.write_text(json.dumps({k: v for k, v in spec.items() if k not in ("built_sha", "built_spec_sha")}, ensure_ascii=False, indent=1),
+                     encoding="utf-8")
+    txt.write_text(txt.read_text(encoding="utf-8").rstrip("\n") + "\n" + hand + "\n", encoding="utf-8")
+    older = run(build, root)
+    if older.returncode != 0 or "NOT WRITTEN" in older.stdout or hand in txt.read_text(encoding="utf-8") \
+            or not json.loads(media.read_text(encoding="utf-8")).get("built_sha"):
+        notes.append(f"files of an earlier version: exit {older.returncode}: {s02_line(older)[:240]}")
+    # an accepted segment is not rebuilt unless it is named; named, its hand-edited file is left alone all the same - and
+    # the overview says that the file was edited, not that it was built again
+    first = root / "prompts/ep01/s01.txt"
+    first.write_text(first.read_text(encoding="utf-8").rstrip("\n") + "\n" + hand + "\n", encoding="utf-8")
+    quiet, asked, told = run(build, root), run(build + ["--only", "s01"], root), run(status, root)
+    if hand not in first.read_text(encoding="utf-8") or "kept as they are: s01" not in quiet.stdout \
+            or "s01: NOT WRITTEN" not in asked.stdout or "s01.txt edited by hand after the take was accepted" not in told.stdout \
+            or "built again after the take was accepted" in told.stdout or "make drafts from the edited prompt" not in told.stdout \
+            or "--only s01 --discard-edits" not in told.stdout:
+        notes.append(f"a hand edit in an accepted segment: {asked.stdout.strip()[:160]} | {told.stdout.strip()[:500]}")
     return notes
 
 
@@ -715,6 +1159,16 @@ def case_changed_after_acceptance(root: Path, url: str) -> list[str]:
             or "!! this is not the accepted take (s02_b_1001)" not in after.stdout:
         notes.append(f"the segment made again from the new line: exits {made.returncode} {taken.returncode}: {found.stdout.strip()[-300:]} | "
                      f"{after.stdout.strip()[-300:]}")
+    # s01 accepted once more, this time with another ending: the hint names what confirms s02 beside it (--stale-ok with
+    # the acceptance - --as-planned alone is refused, since that take opens from the earlier ending)
+    ended = run(obs + [str(take_clip(root, "s01", "s01_1002")), "--segment", "s01", "--write", "Hero sits on the floor under the window.",
+                       "--confidence", "high", "--deviation", "he sat down"], root)
+    alone = run(obs + [str(fresh), "--segment", "s02", "--as-planned"], root)
+    both = run(obs + [str(fresh), "--segment", "s02", "--as-planned", "--stale-ok"], root)
+    if ended.returncode != 0 or "--stale-ok together with --as-planned" not in ended.stdout \
+            or "without --stale-ok it is refused" not in ended.stdout or alone.returncode == 0 or both.returncode != 0:
+        notes.append(f"another ending for s01: exit {ended.returncode}: {ended.stdout.strip()[-300:]} | s02 confirmed with --as-planned "
+                     f"alone: exit {alone.returncode}, with --stale-ok: exit {both.returncode}: {(both.stderr.strip() or both.stdout.strip())[-160:]}")
     return notes
 
 
@@ -879,6 +1333,92 @@ def main():
                    "" if good else f"own words {judged} ({words}), rhythm {agrees}, mixer {named}: {r_long.stdout.strip()[-160:]} | {a1.stdout.strip()[-160:]}")
         except Exception as e:  # noqa: BLE001
             record("advice that does not contradict itself", "FAIL", f"{type(e).__name__}: {e}")
+
+        # how the camera is written: each thing the audit names is found where it was put, and the shots written beside
+        # them on purpose - a reverse shot, a move with a modifier, one slow moment, a segment opening on its own picture -
+        # are left alone
+        try:
+            def cam(i, start, framing, camera, action, **more):
+                return dict({"index": i, "start": start, "framing": framing, "camera": camera, "action": action}, **more)
+
+            def pair(sid, seconds, shots, **more):
+                return dict({"id": sid, "duration": seconds, "scene_id": "room", "character_ids": ["hero", "anna"],
+                             "soundscape": "A steady hum fills the room.", "continuity": "Hero and Anna stand by the window.",
+                             "end_state": "Hero and Anna stand by the window, facing each other.", "shots": shots}, **more)
+            still, push = "The camera holds a static shot.", "The camera pushes in with small amplitude at slow speed."
+            said = [{"speaker": "hero", "language": "Chinese", "text": "开始吧"}]
+            written = json.loads(json.dumps(ep))
+            written["characters"].append({"id": "anna", "name": "Anna", "identity_phrase": "a short woman in a red scarf",
+                                          "reference_images": ["bible/face.png"]})
+            written["scenes"].append({"id": "yard", "name": "the yard", "description": "A paved yard with one tree",
+                                      "reference_images": ["bible/room.png"]})
+            written["segments"] = [
+                pair("t01", 8, [cam(1, 0, "a medium shot of Hero at the window", "The camera pushes in slowly, then pans left to the door.",
+                                    "Hero turns from the window and walks to the door with even steps."),
+                                cam(2, 4.0, "an extreme close-up of Hero's eyes", push,
+                                    "Hero blinks once and narrows his eyes at the door handle in front of him.")]),
+                pair("t02", 8, [cam(1, 0, "an extreme close-up of Hero's eyes", "The camera holds a static shot, then tilts up.",
+                                    "Hero looks up as if he had heard something above him in the ceiling."),
+                                cam(2, 4.0, "a medium shot of Anna", "The camera pans right.",
+                                    "Anna crosses from the window to the table with quick, short steps."),
+                                cam(3, 5.5, "a wide shot of the room", "The camera arcs around Hero.",
+                                    "Hero stands in the middle of the room while Anna waits at the table.")]),
+                pair("t03", 8, [cam(1, 0, "a wide shot of the room", still,
+                                    "Hero throws the glass at the wall in slow motion and the pieces fly apart.", dialogue=said),
+                                cam(2, 4.0, "a close-up of {anna}", still,
+                                    "Anna raises her hand to her mouth in slow-motion and steps back to the window.")]),
+                pair("t04", 5, [cam(1, 0, "a close-up of Anna's face", still,
+                                    "Anna lowers her hand, realizes the glass is broken, and breathes out slowly.",
+                                    performance="She seems to calm down, shoulders dropping.")]),
+                pair("n01", 8, [cam(1, 0, "a medium close-up of {hero} over the shoulder of {anna}",
+                                    "The camera pans left, following Hero to the door.",
+                                    "Hero walks from the window to the door and puts his hand on the handle."),
+                                cam(2, 4.0, "a medium close-up of {anna} over the shoulder of {hero}",
+                                    "The camera holds a static shot with a slight handheld shake.",
+                                    "Anna watches him go and folds her arms across her chest, weight on one leg.")]),
+                pair("n02", 6, [cam(1, 0, "a medium close-up of {hero} over the shoulder of {anna}", "The camera tracks alongside Hero.",
+                                    "Hero walks back from the door to the window and stops beside Anna there."),
+                                cam(2, 3.0, "a medium shot of Anna", "The camera holds a static dutch tilt angle.",
+                                    "Anna turns her head to the window and lets her arms fall to her sides.")]),
+                pair("n03", 5, [cam(1, 0, "a medium shot of Hero", push,
+                                    "Hero turns away as the glass hits the wall; the moment the glass breaks plays in slow motion.")],
+                     scene_id="yard"),
+                pair("n04", 5, [cam(1, 0, "a medium shot of Hero", still,
+                                    "Hero stands under the tree with his hands in his coat pockets, looking up.")]),
+                pair("n05", 5, [cam(1, 0, "a medium shot of Hero", still,
+                                    "Hero keeps standing by the window with his hands in his coat pockets, quiet.")],
+                     first_frame="bible/first_s03.png")]
+            (work / "ep_camera.json").write_text(json.dumps(written, ensure_ascii=False, indent=1), encoding="utf-8")
+            r = run([sys.executable, str(HERE / "validate_episode.py"), "ep_camera.json", "--rhythm"], work)
+            lines = [ln.split("camera - ", 1)[1] for ln in r.stdout.splitlines() if " ~ camera - " in ln]
+            want = ("segment t01 shot 1: the camera line names two moves (push in + pan)",
+                    "segment t01 shot 2: a push in that starts on an extreme close-up",
+                    "segment t02 shot 1: the camera line says static and names a move (tilt)",
+                    'segment t02 shot 1 action: "as if"',
+                    "segment t02 shot 2: a pan in a 1.5s shot",
+                    "segment t02 shot 3: an arc in a 2.5s shot",          # long enough for a pan, not for an arc
+                    "segment t03 shot 1: slow motion in a shot with a spoken line",
+                    "segment t03 shot 2: 4.0s of slow motion",
+                    'segment t04 shot 1 action: "realizes"',
+                    'segment t04 shot 1 performance: "seems to"',
+                    "segment t02 opens at the shot size segment t01 ends at (both are extreme close-up shots of the same person)",
+                    "segment t03 opens at the shot size segment t02 ends at (both are wide shots of the same place)",
+                    "segment t04 opens at the shot size segment t03 ends at (both are close-up shots of the same person)")
+            missed = [w for w in want if not any(ln.startswith(w) for ln in lines)]
+            extra = [ln[:70] for ln in lines if not any(ln.startswith(w) for w in want)]
+            plain = run([sys.executable, str(HERE / "validate_episode.py"), "ep_camera.json"], work)
+            calm = run([sys.executable, str(HERE / "validate_episode.py"), "ep.json", "--rhythm"], work)
+            good = not missed and not extra and "camera" not in plain.stdout.replace("camera's picture", "") \
+                and "camera check: no findings" in calm.stdout and "camera check" not in r.stdout
+            record("validate_episode.py --rhythm (how the camera is written: two moves in a shot, static plus a move, a move in a shot "
+                   "too short for it, a push in from an extreme close-up, slow motion with a line or for a whole shot, wording a camera "
+                   "cannot film, two segments of a scene meeting at one shot size - and a reverse shot, a modifier, one slow moment, a "
+                   "segment opening on its own picture are left alone)", "PASS" if good else "FAIL",
+                   "" if good else f"not reported {missed}, reported without cause {extra}; without --rhythm: "
+                                   f"{[ln[:60] for ln in plain.stdout.splitlines() if 'camera -' in ln]}; the base storyboard: "
+                                   f"{[ln[:60] for ln in calm.stdout.splitlines() if 'camera' in ln and 'picture' not in ln]}")
+        except Exception as e:  # noqa: BLE001
+            record("validate_episode.py --rhythm (how the camera is written)", "FAIL", f"{type(e).__name__}: {e}")
 
         # the setup check reads a server's own answers: an old CUDA build, a loading flag, a node pack that is not installed,
         # a model file that is missing or sits one folder too deep must each be named
@@ -2011,10 +2551,18 @@ def main():
                 remade = _tk.stale_first_frames(ff, Path("ep_guard.json"), Path("no_record.json"))
             seen = seen and list(old_pic) == [follower["id"]] and "older than the accepted take" in old_pic[follower["id"]]["why"] \
                 and "he stops short of the window" in old_pic[follower["id"]]["why"] and not confirmed and not remade
-            # the accepted take's file is gone, or has other content than when it was accepted: the overview says so too
+            # the accepted take's file is gone, or has other content than when it was accepted: the overview says so too. Gone
+            # with nothing in its place is a take to put back or accept again; gone while the edit list holds that very take
+            # (the same content under another name) leaves the film whole, and the segment asks for nothing
             st_g = run([sys.executable, str(HERE / "project_status.py"), "ep_guard_moved.json", "--prompts", "prompts/guard", "--takes", "takes/guard",
                         "--selects", "selects", "--edl", "edit/guard_b.edl.json"], work)
-            seen = seen and "NOT ON DISK" in st_g.stdout and "THE FILE WAS REPLACED since" in st_g.stdout and "accept it again" in st_g.stdout
+            st_g0 = run([sys.executable, str(HERE / "project_status.py"), "ep_guard_moved.json", "--prompts", "prompts/guard", "--takes", "takes/guard",
+                         "--selects", "selects", "--edl", "edit/none.edl.json"], work)
+            first_g, first_g0 = st_g.stdout.split("\ns02 ")[0], st_g0.stdout.split("\ns02 ")[0]
+            seen = seen and "(the file is no longer on disk)" in first_g and "is that take - the same content" in first_g \
+                and "NOT ON DISK" not in first_g and "\n     next " not in first_g \
+                and "!! NOT ON DISK" in first_g0 and "put the file back, or accept the take that is there now" in first_g0 \
+                and "THE FILE WAS REPLACED since" in st_g.stdout and "accept it again" in st_g.stdout
             # a reference path written as an absolute path of another root (the project was moved): found by its tail
             with in_dir(work):
                 moved_ref = _tk.find_media("/a/root/that/is/gone/bible/first_s03.png")
@@ -2065,6 +2613,70 @@ def main():
                    f"cuts: s01 {rows['s01']['cuts']}, s02 {rows['s02']['cuts']}, s03 {rows['s03']['cuts']}")
         except Exception as e:  # noqa: BLE001
             record("qc_probe.py", "FAIL", f"{type(e).__name__}: {e}; {r.stderr.strip()[-200:]}")
+
+        # Dark pictures. Every measurement here is a difference between pixel values, so the same cut, the same
+        # movement and the same calm shot give smaller numbers in a dark picture; the thresholds have to follow
+        # the picture's level, or a good night scene is reported as one shot short, frozen, or a slideshow.
+        # The clips are lossless so that the numbers do not depend on the encoder.
+        try:
+            dark = work / "dark"
+            dark.mkdir(exist_ok=True)
+
+            def lossless(name: str, graph: str) -> bool:
+                made_ = run(["ffmpeg", "-v", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-r", "24", "-c:v", "libx264",
+                             "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", str(dark / name)], work)
+                return made_.returncode == 0
+
+            # the same place seen a little closer: a mild cut, like two shots of one room
+            punch_in = ("smptehdbars=s=640x360:r=24:d=6,split[a][b];[a]trim=0:3,setpts=PTS-STARTPTS[a1];"
+                        "[b]trim=3:6,setpts=PTS-STARTPTS,crop=560:316:40:22,scale=640:360,setsar=1[b1];[a1][b1]concat=n=2:v=1")
+            # a bar creeping over a plain ground: a calm shot, not a still one (the hold is the same shot, stopped)
+            creep = ("color=c=0x121212:s=640x360:r=24:d={d}[bg];color=c=0x474747:s=16x115:r=24:d={d}[bar];"
+                     "[bg][bar]overlay=x='10+floor(t*6.6)':y=100")
+            built = (lossless("cut_bright.mp4", punch_in + "[v]")
+                     # two controls of ordinary brightness, where nothing may change: a reframing too slight to be a cut,
+                     # and a pale picture that moves too little
+                     and lossless("slight_bright.mp4", punch_in.replace("crop=560:316:40:22", "crop=620:349:10:5") + "[v]")
+                     and lossless("pale_bright.mp4", "testsrc2=s=640x360:r=24:d=4,lutrgb=r=val*0.25+96:g=val*0.25+96:b=val*0.25+96[v]")
+                     and lossless("cut_dark.mp4", punch_in + ",lutrgb=r=val*0.3:g=val*0.3:b=val*0.3[v]")
+                     and lossless("moving_dark.mp4", "testsrc2=s=640x360:r=24:d=4,lutrgb=r=val*0.25:g=val*0.25:b=val*0.25[v]")
+                     and lossless("near_black.mp4", "color=c=0x010101:s=640x360:r=24:d=6[bg];color=c=0xd0d0d0:s=4x200:r=24:d=6[ln];"
+                                                    "color=c=0xcccccc:s=64x36:r=24:d=6[box];[bg][ln]overlay=x='100+t*30':y=80[m];"
+                                                    "[m][box]overlay=x=400:y=200:enable='gte(t,3)'[v]")
+                     and lossless("calm_dark.mp4", creep.format(d=5) + "[v]")
+                     # two frames of the next shot left on the end of a clip: the flash at a join
+                     and lossless("stray_dark.mp4", "smptehdbars=s=640x360:r=24:d=4,split[a][b];[a]trim=0:3,setpts=PTS-STARTPTS[a1];"
+                                                    "[b]trim=3:3.08,setpts=PTS-STARTPTS,crop=560:316:40:22,scale=640:360,setsar=1[b1];"
+                                                    "[a1][b1]concat=n=2:v=1,lutrgb=r=val*0.3:g=val*0.3:b=val*0.3[v]")
+                     and lossless("held_dark.mp4", creep.format(d=3) + ",tpad=stop_mode=clone:stop_duration=1.5[v]"))
+            run([sys.executable, str(HERE / "qc_probe.py"), "dark/*.mp4", "--shots", "0,3", "--no-text", "--out", "qc/dark"], work)
+            rows = {Path(x["file"]).stem: x for x in json.loads((work / "qc/dark/probe_report.json").read_text(encoding="utf-8"))} if built else {}
+            said = {k: " | ".join(v["problems"] + v["warnings"]) for k, v in rows.items()}
+            one_cut = all(len(rows[k]["cuts"]) == 1 and abs(rows[k]["cuts"][0] - 3.0) < 0.1 and rows[k]["cut_check"]["ok"]
+                          for k in ("cut_bright", "cut_dark")) if rows else False
+            moving = bool(rows) and rows["moving_dark"]["cuts"] == [] and rows["moving_dark"]["edge_jumps"] == [] \
+                and "close to a still" not in said["moving_dark"] and "very dark" not in said["moving_dark"]
+            # something that appears in a nearly black picture is not a cut, and the missing cut is reported with the caveat
+            murky = bool(rows) and rows["near_black"]["cuts"] == [] and "very dark around 3s" in said["near_black"]
+            calm = bool(rows) and rows["calm_dark"]["freeze"] == [] and "frozen" not in said["calm_dark"] \
+                and "close to a still" in said["calm_dark"] and rows["calm_dark"]["level"] < 0.09
+            held = bool(rows) and len(rows["held_dark"]["freeze"]) == 1 and 2.0 < rows["held_dark"]["freeze"][0][0] < 3.0 \
+                and rows["held_dark"]["freeze"][0][1] > 4.2
+            stray = bool(rows) and rows["stray_dark"]["cuts"] == [] and len(rows["stray_dark"]["edge_jumps"]) == 1 \
+                and abs(rows["stray_dark"]["edge_jumps"][0] - 3.0) < 0.1 and "will flash at the join" in said["stray_dark"]
+            bright = bool(rows) and rows["slight_bright"]["cuts"] == [] and rows["pale_bright"]["level"] >= 0.3 \
+                and "close to a still" in said["pale_bright"] and "lowered for a dark picture" not in said["pale_bright"]
+            fine = built and one_cut and moving and murky and calm and held and stray and bright
+            record("dark pictures (a mild cut and stray end frames are found, a calm shot is not called frozen or a slideshow, "
+                   "a real hold still is; a bright picture is judged as before)",
+                   "PASS" if fine else "FAIL",
+                   "" if fine else f"built {built}; cut {one_cut}: {[rows[k]['cuts'] for k in ('cut_bright', 'cut_dark')] if rows else '-'}; "
+                                   f"moving {moving}: {said.get('moving_dark', '-')[:160]}; near black {murky}: {said.get('near_black', '-')[:200]}; "
+                                   f"calm {calm}: {said.get('calm_dark', '-')[:200]}; held {held}: {rows['held_dark']['freeze'] if rows else '-'}; "
+                                   f"stray frames {stray}: {rows['stray_dark']['edge_jumps'] if rows else '-'}; "
+                                   f"bright controls {bright}: {rows['slight_bright']['cuts'] if rows else '-'}, {said.get('pale_bright', '-')[:160]}")
+        except Exception as e:  # noqa: BLE001
+            record("dark pictures", "FAIL", f"{type(e).__name__}: {e}")
 
         ok, note = script("contact_sheet.py", ["selects/s02.mp4", "--out-dir", "qc/sheets"], work)
         record("contact_sheet.py", "PASS" if ok and (work / "qc/sheets/s02_sheet.png").exists() else "FAIL", note)
@@ -2274,14 +2886,26 @@ def main():
                       # an exported timeline plays the clips themselves: the exporters say what is not in it
                       and "k1 darker by" in look.not_in_export(rep, "the draft") and "The draft plays the clips themselves" in look.not_in_export(rep, "the draft")
                       and look.not_in_export(json.loads((work / "final/look_plain.mix.report.json").read_text(encoding="utf-8")), "the draft") == "")
+            # the next mix of that film without the option would put the clips back as they were: said, with what to add; and
+            # two clips too far apart for the option are not reported as "nothing to even out"
+            dropped = run(mix_cmd + ["--out", "final/look_even.mp4", "--dry-run"], work)
+            carried = run(mix_cmd + ["--out", "final/look_even.mp4", "--match-scenes", "--dry-run"], work)
+            far = dict(edl_now, segments=[e for e in edl_now["segments"] if e["id"] in ("k1", "k3")])
+            (work / "edit/look_far.edl.json").write_text(json.dumps(far, ensure_ascii=False, indent=1), encoding="utf-8")
+            too_far = run([sys.executable, str(HERE / "mix_episode.py"), "edit/look_far.edl.json", "--rough-cut", "--preset", "ultrafast",
+                           "--out", "final/look_far.mp4", "--match-scenes", "--dry-run"], work)
+            evened = evened and "was evened out with --match-scenes (strength 0.7: k1, k2)" in dropped.stdout \
+                and "add: --match-scenes --match-strength 0.7" in dropped.stdout and "was evened out with" not in carried.stdout \
+                and "nothing changed - 2 clip(s) differ from their scene by more than this option corrects" in too_far.stdout \
+                and "nothing to even out" not in too_far.stdout
             # "match": false set by hand: the segment is left out, the mark survives a rebuilt entry
             next(e for e in edl_now["segments"] if e["id"] == "k2")["match"] = False
             (work / "edit/look.edl.json").write_text(json.dumps(edl_now, ensure_ascii=False, indent=1), encoding="utf-8")
             off = run(mix_cmd + ["--out", "final/look_off.mp4", "--match-scenes", "--dry-run"], work)
             again = run(edl_cmd + ["--pick", "k2=look/k2.mp4"], work)
             kept_mark = next(e for e in json.loads((work / "edit/look.edl.json").read_text(encoding="utf-8"))["segments"] if e["id"] == "k2").get("match") is False
-            by_hand = "nothing to even out" in off.stdout and '"match": false of the earlier entry stays' in again.stdout and kept_mark \
-                and "k1 -> k2" not in again.stdout
+            by_hand = "nothing to even out" in off.stdout and 'kept apart by "match": false on k2' in off.stdout \
+                and '"match": false of the earlier entry stays' in again.stdout and kept_mark and "k1 -> k2" not in again.stdout
             # a rough cut from the accepted takes themselves, before any second pass - and never over an edit that holds other clips
             acc = json.loads((work / "look_ep.json").read_text(encoding="utf-8"))
             for seg in acc["segments"]:
@@ -2308,7 +2932,8 @@ def main():
                    "" if good else f"told={told} shown={shown} evened={evened} by_hand={by_hand} from_accepted={from_accepted} gaps={gap_was:.4f}->{gap_now:.4f} | "
                                    f"{rough.stdout.strip()[-200:]} {rough.stderr.strip()[-200:]} | {refused.stderr.strip()[-200:]} | "
                                    f"{built.stdout.strip()[-300:]} | {sheet.stdout.strip()[-200:]} {sheet.stderr.strip()[-200:]} | "
-                                   f"{even.stdout.strip()[-300:]} {even.stderr.strip()[-200:]} | {off.stdout.strip()[-160:]} | {again.stdout.strip()[-200:]}")
+                                   f"{even.stdout.strip()[-300:]} {even.stderr.strip()[-200:]} | {off.stdout.strip()[-160:]} | {again.stdout.strip()[-200:]} | "
+                                   f"without the option next time: {dropped.stdout.strip()[-200:]} | too far apart: {too_far.stdout.strip()[:200]}")
         except Exception as e:  # noqa: BLE001
             record("neighbouring segments of one scene", "FAIL", f"{type(e).__name__}: {e}")
         # a night of drafts: the waiting takes of an episode, queued one after another with nobody watching. Against the
@@ -2331,6 +2956,20 @@ def main():
 
             def queue_id(r) -> str:
                 return next((ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("queue ")), "")
+            # segments that open from the ending of the one before, with their prompts not built yet: the preview queues what it
+            # can, says how many it left out and why, and gives the one command that gets them in
+            chained = json.loads((work / "ep.json").read_text(encoding="utf-8"))
+            for later in chained["segments"][1:]:
+                later["continuity"] = "@observed"
+            (work / "ep_q3.json").write_text(json.dumps(chained, ensure_ascii=False, indent=1), encoding="utf-8")
+            run([sys.executable, str(HERE / "build_prompts.py"), "ep_q3.json", "--out", "prompts_q3"], work)
+            part = run([sys.executable, str(HERE / "queue_episode.py"), "ep_q3.json", "--prompts", "prompts_q3", "--takes", "takes/q3", "--drafts", "2",
+                        "--server", url, "--dry-run"] + tail, work)
+            if part.returncode != 0 or "1 segment(s), 2 take(s)" not in part.stdout \
+                    or "not queued (2 of the 3 segment(s) looked at - the headline above counts only what is queued):" not in part.stdout \
+                    or part.stdout.count("first: build the prompts with --allow-planned") != 2 \
+                    or part.stdout.count("the command for that:") != 1 or "ep_q3.json --out prompts_q3 --allow-planned" not in part.stdout:
+                notes.append(f"a preview with segments it cannot queue yet: exit {part.returncode}: {(part.stderr.strip() or part.stdout.strip())[:600]}")
             # another run already sits where the first seed of s01 would go: that take is named and left out
             other = work / "takes/q/s01/s01_1001"
             other.mkdir(parents=True)
@@ -2455,7 +3094,17 @@ def main():
                               "takes face and outfit from two pictures; entries that cannot work are errors)", case_other_look),
                      ("changed", "changes after acceptance (another clip for one segment: the next one is to be looked at until it is "
                                  "confirmed; a changed line: drafts from the rebuilt prompt under their own tag, or the old take kept on "
-                                 "purpose)", lambda root: case_changed_after_acceptance(root, url)))
+                                 "purpose)", lambda root: case_changed_after_acceptance(root, url)),
+                     ("picks", "from the second passes to the edit list (the overview gives one command with every --pick; one "
+                               "pick run alone says that exit code 2 stays until every segment has a clip)", case_picks_into_the_edit),
+                     ("words", "the words on screen against the words the clip speaks (a line changed in the storyboard alone is "
+                               "told by every step and is not in the film; an entry rebuilt with it shows words nobody says and the "
+                               "mix ends with exit code 4; --lines-ok settles it for the accepted clip only; another spelling is a "
+                               "note; a mix without the --ass of the film it replaces is told so)", case_words_on_screen),
+                     ("handedit", "a prompt file edited by hand (the next build leaves it and lists what it says differently, the "
+                                  "overview and the draft made from it say so, a storyboard changed as well is not a finished build, "
+                                  "--discard-edits writes the storyboard's text; a file only saved again or built by an earlier "
+                                  "version is not held back)", lambda root: case_prompt_edited_by_hand(root, url)))
             for folder, title, case in cases:
                 if trouble:
                     record(title.split(" (")[0], "FAIL", "the small episode it starts from was not made")

@@ -23,6 +23,12 @@ fixes them. Also reported: an abrupt picture change in the first / last 8 frames
 flash at the join - trim it), and a near-still clip (median frame change below --min-motion).
 The cut detector is calibrated on a small amount of footage (see h3lib/signals.py); look at the contact
 sheet before acting on a WARN.
+Dark pictures: every one of these measurements is a difference between pixel values, and the same movement
+or cut gives a smaller number in a dark picture. The smallest step that counts as a cut, the tolerance of
+the freeze test and --min-motion are therefore lowered in proportion to the picture's mean level once it
+is below 0.30 (never raised; nothing changes for a picture of ordinary brightness). The report line then
+carries `level=`. Below a level of about 0.09 the thresholds stop following, and a planned cut that is not
+found there is reported with that caveat instead of as a plain miss.
 """
 from __future__ import annotations
 
@@ -85,7 +91,8 @@ def main():
                          "whose last shot has end_hold; without a storyboard it is skipped on every clip")
     ap.add_argument("--freeze-tail-all", action="store_true", help="skip the freeze tail on every clip even with --episode")
     ap.add_argument("--min-motion", type=float, default=1.2,
-                    help="warn below this median frame change (240 px grey difference; action >= 2.5, close-up acting >= 1.8)")
+                    help="warn below this median frame change (240 px grey difference; action >= 2.5, close-up acting >= 1.8). "
+                         "Lowered in proportion for a picture darker than level 0.30")
     ap.add_argument("--strict-cuts", action="store_true", help="a shot-count mismatch fails the clip")
     ap.add_argument("--no-cuts", action="store_true", help="skip cut detection (faster)")
     ap.add_argument("--no-text", action="store_true", help="skip the burned-in text check (it needs numpy and is skipped without it)")
@@ -156,7 +163,12 @@ def main():
         hold = a.freeze_tail > 0 and (a.freeze_tail_all or seg is None and not segs or declared_hold(seg))
         usable = dur - a.freeze_tail if hold else None
         row["freeze_tail_excluded"] = a.freeze_tail if hold else 0
-        bf = signals.black_and_freeze(p, usable)
+        # the picture's level comes first: the freeze test, the motion warning and the cut test all depend on it
+        det = None if a.no_cuts else signals.detect_cuts(p, info["fps"], usable)
+        level = det["level"] if det else signals.picture_level(p, usable)
+        dim = signals.dimness(level)
+        row["level"] = level
+        bf = signals.black_and_freeze(p, usable, level=level)
         row.update(bf)
         if bf["freeze"]:
             problems.append("frozen " + ", ".join(f"{s:.2f}-{e:.2f}s" for s, e in bf["freeze"]))
@@ -168,10 +180,10 @@ def main():
             warns.append("text is burned into the lower third at " + ", ".join(f"{s0:.1f}-{s1:.1f}s" for s0, s1 in text)
                          + " (F-BURN-TEXT): trim it if it is a flash, otherwise regenerate - and do not burn subtitles over it")
         row["motion"] = signals.motion(p, usable)
-        if row["motion"] is not None and row["motion"] < a.min_motion:
-            warns.append(f"motion {row['motion']} is below {a.min_motion:g}: close to a still picture - check it is not a slideshow take")
-        if not a.no_cuts:
-            det = signals.detect_cuts(p, info["fps"], usable)
+        if row["motion"] is not None and row["motion"] < a.min_motion * dim:
+            limit_txt = f"{a.min_motion:g}" if dim >= 1 else f"{a.min_motion * dim:.2f} ({a.min_motion:g} lowered for a dark picture, level {level:.2f})"
+            warns.append(f"motion {row['motion']} is below {limit_txt}: close to a still picture - check it is not a slideshow take")
+        if det:
             row["cuts"] = [c["t"] for c in det["cuts"]]
             row["edge_jumps"] = [e["t"] for e in det["edge_jumps"]]
             for e in det["edge_jumps"]:
@@ -187,6 +199,12 @@ def main():
                     msg = f"shots: planned {len(expected) + 1}, found {len(row['cuts']) + 1}"
                     if chk["missing"]:
                         msg += f"; no cut near {', '.join(f'{t:g}s' for t in chk['missing'])}"
+                        near = {t: signals.level_near(det, t) for t in chk["missing"]}
+                        murky = [t for t in chk["missing"] if near[t] is not None and near[t] < signals.LEVEL_MIN]
+                        if murky:
+                            msg += (f" - the picture is very dark around {', '.join(f'{t:g}s' for t in murky)} (level below "
+                                    f"{signals.LEVEL_MIN:g}), where a cut between two similar shots can go unseen: look at the "
+                                    "contact sheet before calling it a miss")
                     if chk["extra"]:
                         msg += f"; unplanned cut at {', '.join(f'{t:g}s' for t in chk['extra'])}"
                     (problems if a.strict_cuts else warns).append(msg)
@@ -198,8 +216,9 @@ def main():
         row.update({"segment": sid, "verdict": verdict, "problems": problems, "warnings": warns})
         rows.append(row)
         cuts_txt = ("" if a.no_cuts else f" cuts={row['cuts']}") + (f" (last {a.freeze_tail:g}s = declared freeze, not checked)" if hold else "")
+        level_txt = f" level={level:.2f}" if level is not None and dim < 1 else ""       # shown only where it changed a threshold
         print(f"{verdict.upper():4s} {signals.take_label(p)}: {row['size']} {info['fps']:.0f}fps {dur:.2f}s audio={'yes' if info['has_audio'] else 'no'} "
-              f"peak={peak} motion={row['motion']}{cuts_txt}" + ("  " + "; ".join(problems + warns) if problems or warns else ""))
+              f"peak={peak} motion={row['motion']}{level_txt}{cuts_txt}" + ("  " + "; ".join(problems + warns) if problems or warns else ""))
     if a.out:
         out = Path(a.out)
         out.mkdir(parents=True, exist_ok=True)

@@ -143,7 +143,9 @@ class Episode:
         """The character - as dressed in `seg` when the segment's `wardrobe` puts one of the character's variants on:
         the variant's phrases and pictures in place of the entry's own, everything else (name, voice) unchanged."""
         c = next(c for c in self.characters if c.id == cid)
-        look = (c.variants or {}).get(str((getattr(seg, "wardrobe", None) or {}).get(cid) or "")) if seg is not None else None
+        worn = getattr(seg, "wardrobe", None) if seg is not None else None
+        # a `wardrobe` or `variants` that is not an object is the validator's to report (wardrobe_problems), not a crash here
+        look = c.variants.get(str(worn.get(cid) or "")) if isinstance(worn, dict) and isinstance(c.variants, dict) else None
         if not isinstance(look, dict):
             return c
         return replace(c, **{k: look[k] for k in ("identity_phrase", "short_phrase", "reference_images") if look.get(k)})
@@ -351,9 +353,11 @@ def wardrobe_problems(ep: "Episode") -> list[str]:
             if not isinstance(look, dict):
                 out.append(f"{where}: must be an object with identity_phrase / short_phrase / reference_images / outfit")
                 continue
-            if not (str(look.get("short_phrase") or "").strip() or str(look.get("identity_phrase") or "").strip()):
-                out.append(f"{where}: give it a short_phrase (and an identity_phrase) that name this look - without them the prompt "
-                           f"goes on calling the person \"{designation_of(c)}\", the look this variant is meant to replace")
+            if not str(look.get("short_phrase") or "").strip():
+                # the short_phrase is what every mention after the first uses: an identity_phrase alone changes one sentence
+                out.append(f"{where}: give it a short_phrase" + ("" if str(look.get("identity_phrase") or "").strip() else " (and an identity_phrase)")
+                           + f" that names this look - without it the prompt goes on calling the person \"{designation_of(c)}\", "
+                             f"the look this variant is meant to replace")
             elif not str(look.get("identity_phrase") or "").strip():
                 out.append(f"{where}: WARN no identity_phrase - where the person first appears the prompt then describes the "
                            f"entry's own look (\"{c.identity_phrase[:50]}...\") and calls it \"{look.get('short_phrase')}\" afterwards. "
@@ -367,6 +371,17 @@ def wardrobe_problems(ep: "Episode") -> list[str]:
                            f"frozen face picture first ({Path(c.reference_images[0]).name}) and this look's full-body picture after "
                            f"it - and make that picture by EDITING the frozen full-body (references/image-stage.md, 换装), not "
                            f"from text, or the face drifts")
+            elif pics and c.reference_images and set(pics) <= set(c.reference_images) \
+                    and any("face" not in Path(str(x)).stem.lower() for x in pics):
+                # every picture is one of the character's own, and not only the face: the old outfit is what they show
+                out.append(f"{where}: WARN its reference_images are only {c.id}'s own pictures - they show the other outfit, and "
+                           f"the picture wins over the words. Keep the face picture first and put this look's full-body picture "
+                           f"(an edit of the frozen one, references/image-stage.md 换装) in place of "
+                           f"{', '.join(Path(str(x)).name for x in pics if 'face' not in Path(str(x)).stem.lower())}")
+            elif pics and all("face" in Path(str(x)).stem.lower() for x in pics):
+                out.append(f"{where}: WARN its reference_images hold a face and no full-body picture of this look - the garment is "
+                           f"then drawn from the words in every segment and differs between them. Make this look's full-body "
+                           f"picture (an edit of the frozen one, references/image-stage.md 换装) and list it after the face")
             elif not pics and c.reference_images:
                 out.append(f"{where}: WARN no reference_images - the segments that wear it attach {c.id}'s own pictures, which show "
                            f"the other outfit, and the picture wins over the words. Make this look's full-body picture (an edit of "
@@ -690,6 +705,105 @@ def rhythm_warnings(ep: "Episode") -> list[str]:
     segd = [seg.duration for seg in ep.segments]
     if len(segd) >= 4 and len(set(segd)) == 1:
         out.append(f"all {len(segd)} segments are {segd[0]}s long - vary segment length with the content")
+    return out
+
+
+# ---------------------------------------------------------------- camera writing (advice)
+
+_MOVES = (       # (what it is called here, how a camera sentence writes it): the official vocabulary and its verbs
+    ("push in", r"\bpush(?:es|ing)?[- ]in\b|\bdoll(?:y|ies|ying) (?:in|forward)\b"),
+    ("pull out", r"\bpull(?:s|ing)?[- ](?:out|back)\b|\bdoll(?:y|ies|ying) (?:out|back)\b"),
+    ("zoom in", r"\bzoom(?:s|ing)?[- ]in\b"),
+    ("zoom out", r"\bzoom(?:s|ing)?[- ]out\b"),
+    ("pan", r"\bpan(?:s|ning)?\b"),
+    ("tilt", r"(?<!dutch )\btilt(?:s|ing)?\b(?! angle)"),
+    ("truck", r"\btruck(?:s|ing)?\b"),
+    ("pedestal", r"\bpedestal(?:s|ing)?\b|\b(?:crane|boom)s? (?:up|down)\b|\bthe camera (?:\w+ly )?(?:rises|descends)\b"),
+    ("arc", r"\barc(?:s|ing)?\b|\borbit(?:s|ing)?\b"),
+    ("tracking", r"\btrack(?:s|ing)?\b"),          # "follows" is left out: "pans left, following her" is one move
+    ("roll", r"\broll(?:s|ing)? (?:counter)?clockwise\b"),
+)
+_STATIC_CAMERA = re.compile(r"\bstatic\b|\blocked[- ]off\b", re.I)
+_SLOW_MOTION = re.compile(r"\bslow[- ]motion\b|\bslo[- ]?mo\b", re.I)
+_SLOW_MOMENT = re.compile(r"\bthe moment\b[^.]*\bslow[- ]motion\b|\bslow[- ]motion beat\b", re.I)      # one moment of the shot, not all of it
+_INFERENCE = re.compile(r"\b(seems? to|appears? to|as if|as though|reali[sz](?:es?|ed|ing)|suddenly understands?)\b", re.I)
+MOVE_SECONDS, ARC_SECONDS, SLOW_SECONDS = 2.0, 3.0, 2.6      # figures of another H3 pipeline's linter (h3-drama-kit), not measured here
+
+
+def camera_moves(camera: str) -> list[str]:
+    """The camera moves a shot's camera sentence names, in the order of the vocabulary above."""
+    return [name for name, pattern in _MOVES if re.search(pattern, camera or "", re.I)]
+
+
+def _shot_subject(ep: "Episode", seg: "Segment", sh: "Shot") -> frozenset:
+    """Whom a shot is of: the person its framing names first ("a close-up of A over the shoulder of B" is a shot of A -
+    the reverse shot names B first), else the people the shot lists, else everybody of the segment."""
+    text, first = sh.framing or "", None
+    for cid in seg.character_ids:
+        c = ep.char(cid)
+        for w in [f"{{{cid}}}"] + [n for n in (c.name, c.name_en) if n]:
+            m = re.search(r"(?<![A-Za-z0-9_])" + re.escape(w) + r"(?![A-Za-z0-9_])", text)
+            if m and (first is None or m.start() < first[0]):
+                first = (m.start(), cid)
+    if first:
+        return frozenset([first[1]])
+    return frozenset(sh.on_screen_characters or seg.character_ids)
+
+
+def camera_advice(ep: "Episode") -> list[str]:
+    """How the camera is written, read from the storyboard's text alone. Every item is advice, not an error: the
+    rules are what this skill's references already say in prose, plus three figures taken from the linter of another
+    H3 pipeline (egguy886/h3-drama-kit, shot_lint.py) - those are named as such where they are printed."""
+    out: list[str] = []
+    for seg in ep.segments:
+        for sh, s0, e0 in shot_spans(seg):
+            where, seconds = f"segment {seg.id} shot {sh.index}", e0 - s0
+            moves = camera_moves(sh.camera)
+            if len(moves) >= 2:
+                out.append(f"{where}: the camera line names two moves ({' + '.join(moves[:3])}) - a shot carries one; give the "
+                           f"second move a shot of its own")
+            elif moves and _STATIC_CAMERA.search(sh.camera or ""):
+                out.append(f"{where}: the camera line says static and names a move ({moves[0]}) - these are two shots; write "
+                           f"the one this shot is, and give the other its own shot")
+            need = ARC_SECONDS if "arc" in moves else MOVE_SECONDS if set(moves) - {"tracking", "roll"} else 0.0
+            if need and seconds < need - 1e-6:
+                first = next(m for m in moves if m not in ("tracking", "roll"))
+                out.append(f"{where}: {'an' if first[0] in 'aeiou' else 'a'} {first} in a {seconds:.1f}s shot - a camera move needs "
+                           f"about {MOVE_SECONDS:g} s to be seen, an arc {ARC_SECONDS:g} s (figures of another H3 pipeline's linter, "
+                           f"not measured here); lengthen the shot or hold the camera still")
+            if _framing_class(sh.framing) == "extreme close-up" and {"push in", "zoom in"} & set(moves):
+                out.append(f"{where}: a {'push in' if 'push in' in moves else 'zoom in'} that starts on an extreme close-up has "
+                           f"nowhere to go - start the move from a wider size, or hold the camera still")
+            written = " ".join(x or "" for x in (sh.framing, sh.camera, sh.action, sh.performance))
+            if _SLOW_MOTION.search(written):
+                if sh.dialogue:
+                    out.append(f"{where}: slow motion in a shot with a spoken line - picture and speech cannot both keep their "
+                               f"speed; put the line in a shot at normal speed")
+                elif seconds > SLOW_SECONDS + 1e-6 and not _SLOW_MOMENT.search(written):
+                    out.append(f"{where}: {seconds:.1f}s of slow motion - past about {SLOW_SECONDS:g} s the model often plays it "
+                               f"at normal speed (a figure of another H3 pipeline, not measured here); let one moment be slow "
+                               f"(\"the moment the glass breaks plays in slow motion\") or shorten the shot")
+            for name in ("action", "performance"):
+                m = _INFERENCE.search(getattr(sh, name, "") or "")
+                if m:
+                    out.append(f"{where} {name}: \"{m.group(0)}\" - a camera films what is there, not what it means; write the "
+                               f"movement or the expression that shows it")
+    for a, b in zip(ep.segments, ep.segments[1:]):
+        if a.scene_id != b.scene_id or b.first_frame or not a.shots or not b.shots:
+            continue                                   # a segment that opens on its own picture: the picture decides, not this text
+        last, first = a.shots[-1], b.shots[0]
+        size = _framing_class(first.framing)
+        if size in ("other", "insert") or size != _framing_class(last.framing):
+            continue
+        if size in ("wide", "medium wide"):
+            what = f"both are {size} shots of the same place"
+        elif _shot_subject(ep, a, last) == _shot_subject(ep, b, first):
+            what = f"both are {size} shots of the same {'person' if len(_shot_subject(ep, b, first)) == 1 else 'people'}"
+        else:
+            continue
+        out.append(f"segment {b.id} opens at the shot size segment {a.id} ends at ({what}) - two takes cut together at one size "
+                   f"read as a jump, because position and light never match exactly; open {b.id} one size closer or wider, or "
+                   f"on someone else")
     return out
 
 

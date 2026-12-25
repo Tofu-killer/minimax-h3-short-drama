@@ -12,6 +12,23 @@ a single shot scored up to 0.30, so no threshold separates them. Instead each fr
   persistence  the picture stays different afterwards (a flash of 1-3 frames returns to the old picture)
 Calibrated on one 38 s H3 film (7 of 7 cuts found, 0 false) plus synthetic cuts / flashes / pans.
 Dissolves and fades are not hard cuts and are not reported. Treat the result as evidence, not truth.
+
+Brightness. Every number measured here is a difference between pixel values, so the same picture change
+gives a proportionally smaller number in a dark picture: an example clip of an upstream project with six
+jump cuts inside one location (steps 0.07-0.11) kept five of them at 0.7x brightness, one at 0.5x and
+none at 0.35x or below when its pixel values were scaled down, and a dark motion-graphics clip lost two
+of its five cuts as published. The thresholds that are absolute numbers (the smallest step of a cut, the floor of the
+isolation test, the noise tolerance of the freeze test, and in qc_probe.py the "close to a still"
+warning) are therefore multiplied by dimness(): 1.0 for a picture whose mean level is REF_LEVEL or
+more - nothing changes there - and proportionally less below it, down to LEVEL_MIN. Below LEVEL_MIN
+they stop shrinking (a nearly black picture is mostly coding noise), so a cut between two similar
+very dark shots can still be missed; detect_cuts() returns the level so the caller can say so.
+What that was checked on: the two clips above (six of six down to 0.25x, five of five as published),
+85 clips found in other projects' repositories (every cut found before is still found, the only
+additions are the two in the dark clip, both real) and synthetic cases. Scaling pixel values is a
+stand-in for a dark scene, not a dark scene: no dark H3 take with known cuts was available.
+A lamp switched on between two frames is a sudden, lasting picture change and is reported as a cut,
+in a bright picture as in a dark one.
 """
 from __future__ import annotations
 
@@ -22,6 +39,16 @@ from statistics import median
 
 W, H, K = 32, 18, 4
 MIN_STEP, MIN_RATIO, MIN_PERSIST, NEIGHBOURHOOD, FLOOR = 0.05, 4.0, 0.5, 24, 0.004
+REF_LEVEL, LEVEL_MIN = 0.30, 0.09            # mean picture level (0-1): thresholds are scaled between these two
+FREEZE_NOISE = 0.001                         # freezedetect's own default (-60 dB)
+
+
+def dimness(level: float | None) -> float:
+    """Factor for the thresholds that are absolute pixel differences: 1.0 at ordinary brightness
+    (mean level >= REF_LEVEL, or unknown), level / REF_LEVEL below it, never less than LEVEL_MIN / REF_LEVEL."""
+    if level is None:
+        return 1.0
+    return min(1.0, max(level, LEVEL_MIN) / REF_LEVEL)
 
 
 def live_takes(paths: list) -> tuple[list, int]:
@@ -162,31 +189,56 @@ def _window_sums(frames: list[list[int]], k: int) -> list[list[int] | None]:
     return out
 
 
+def _levels(frames: list[list[int]]) -> list[float]:
+    """Mean picture level of each frame, 0 (black) to 1 (white)."""
+    return [sum(f) / (W * H * 3 * 255.0) for f in frames]
+
+
+def picture_level(path: Path, analyse_seconds: float | None = None) -> float | None:
+    """Median over the clip of the mean picture level (0-1); None when no frame could be read.
+    detect_cuts() returns the same number - call this only when the cuts are not wanted."""
+    levels = _levels(_thumbs(path, analyse_seconds))
+    return round(median(levels), 3) if levels else None
+
+
+def level_near(det: dict, t: float, window: float = 0.5) -> float | None:
+    """Mean picture level within `window` seconds of time t, from a detect_cuts() result."""
+    levels, fps = det.get("levels") or [], det.get("fps") or 24.0
+    near = levels[max(0, int((t - window) * fps)):int((t + window) * fps) + 1]
+    return sum(near) / len(near) if near else None
+
+
 def detect_cuts(path: Path, fps: float | None = None, analyse_seconds: float | None = None) -> dict:
-    """-> {"cuts": [{"t", "frame", "step", "ratio"}], "edge_jumps": [{"t", "frame", "jump"}], "frames": n, "fps": fps}
+    """-> {"cuts": [{"t", "frame", "step", "ratio"}], "edge_jumps": [{"t", "frame", "jump"}], "frames": n, "fps": fps,
+           "level": median picture level 0-1 (None without frames), "levels": the level of every frame}
     `t` is the time of the first frame of the new shot. analyse_seconds limits the scan (drop a freeze tail).
     edge_jumps are abrupt picture changes inside the first / last 8 frames - too close to an end to be
-    confirmed as a cut, but visible as a glitch when clips are joined."""
+    confirmed as a cut, but visible as a glitch when clips are joined.
+    In a dark picture the smallest step that counts is lowered in proportion (see dimness() and the module text)."""
     fps = fps or probe(path)["fps"] or 24.0
     frames = _thumbs(path, analyse_seconds)
     n = len(frames)
+    levels = _levels(frames)
+    level = round(median(levels), 3) if levels else None
     if n < 4 * K:
-        return {"cuts": [], "edge_jumps": [], "frames": n, "fps": fps}
+        return {"cuts": [], "edge_jumps": [], "frames": n, "fps": fps, "level": level, "levels": levels}
     sums = _window_sums(frames, K)
     norm = K * W * H * 3 * 255.0
     step = [0.0] * n
+    dim = [1.0] * n                                                            # dimness of the 2K frames around i
     for i in range(K, n - K + 1):
         a, b = sums[i - K], sums[i]
         step[i] = sum(abs(x - y) for x, y in zip(a, b)) / norm
+        dim[i] = dimness((sum(a) + sum(b)) / (2 * norm))
     cuts = []
     for i in range(K, n - K + 1):
         s = step[i]
-        if s < MIN_STEP or s < max(step[max(K, i - 6):i + 7]):
+        if s < MIN_STEP * dim[i] or s < max(step[max(K, i - 6):i + 7]):
             continue
         before = [v for v in step[max(K, i - K - NEIGHBOURHOOD):max(K, i - K)]]
         after = [v for v in step[i + K + 1:i + K + 1 + NEIGHBOURHOOD]]
         sides = [median(x) for x in (before, after) if len(x) >= 6]
-        base = max(min(sides), FLOOR) if sides else FLOOR
+        base = max(min(sides), FLOOR * dim[i]) if sides else FLOOR * dim[i]
         ratio = s / base
         if ratio < MIN_RATIO:
             continue
@@ -214,18 +266,24 @@ def detect_cuts(path: Path, fps: float | None = None, analyse_seconds: float | N
     for zone in (range(1, 2 * K), range(n - 2 * K, n)):
         d = sorted(((_diff(frames[q], frames[q - 1]), q) for q in zone), reverse=True)
         (top, q), second = d[0], d[1][0]
-        if top >= MIN_STEP and top >= 3 * max(second, FLOOR) and not any(abs(q - c["frame"]) < 3 for c in cuts):
+        dark = dimness((levels[q] + levels[q - 1]) / 2)
+        if top >= MIN_STEP * dark and top >= 3 * max(second, FLOOR * dark) and not any(abs(q - c["frame"]) < 3 for c in cuts):
             edge.append({"t": round(q / fps, 3), "frame": q, "jump": round(top, 3)})      # one isolated jump, not motion
-    return {"cuts": cuts, "edge_jumps": edge, "frames": n, "fps": fps}
+    return {"cuts": cuts, "edge_jumps": edge, "frames": n, "fps": fps, "level": level, "levels": levels}
 
 
 def black_and_freeze(path: Path, analyse_seconds: float | None = None, freeze_min: float = 1.0,
-                     black_min: float = 0.25) -> dict:
-    """-> {"black": [[start, end]], "freeze": [[start, end]]} (seconds)."""
+                     black_min: float = 0.25, level: float | None = None) -> dict:
+    """-> {"black": [[start, end]], "freeze": [[start, end]]} (seconds).
+    `level` is the clip's picture level (detect_cuts()["level"] or picture_level()): in a dark picture a
+    calm shot moves by less than the freeze test's noise tolerance and would be called frozen, so the
+    tolerance is lowered in proportion (see dimness()). A picture that really stands still differs by
+    far less than either tolerance and is still found."""
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path)]
     if analyse_seconds and analyse_seconds > 0:
         cmd += ["-t", f"{analyse_seconds:.3f}"]
-    cmd += ["-an", "-vf", f"freezedetect=n=-60dB:d={freeze_min},blackdetect=d={black_min}:pix_th=0.05", "-f", "null", "-"]
+    cmd += ["-an", "-vf", f"freezedetect=n={FREEZE_NOISE * dimness(level):.6f}:d={freeze_min},blackdetect=d={black_min}:pix_th=0.05",
+            "-f", "null", "-"]
     err = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace").stderr
     black = [[round(float(a), 3), round(float(b), 3)] for a, b in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", err)]
     starts = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", err)]

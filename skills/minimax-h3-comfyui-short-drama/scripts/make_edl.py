@@ -228,6 +228,10 @@ def main():
                                    "the storyboard's `ratio` at 1080 lines (16:9 -> 1920x1080, 9:16 -> 1080x1920, 1:1 -> 1080x1080, "
                                    "4:3 -> 1440x1080, 3:4 -> 1080x1440, 21:9 -> 2520x1080). A second version of a finished film in "
                                    "another shape is a second edit list: --out edit/<episode>_9x16.edl.json --size 1080x1920")
+    ap.add_argument("--in-place", action="store_true",
+                    help="with --size: turn THIS edit list into the other shape (landscape <-> portrait) although it already has "
+                         "subtitles - its subtitles, mix and exports are then made again in the new shape, over the old film's. "
+                         "Without it such a change is refused: the usual wish is a second edit list beside the first")
     ap.add_argument("--lead-trim-frames", type=int, default=2)
     ap.add_argument("--freeze-tail", type=float, default=1.0, help="seconds of declared end freeze to cut")
     ap.add_argument("--freeze-tail-all", action="store_true", help="cut the freeze tail on every segment, not only end_hold ones")
@@ -254,12 +258,21 @@ def main():
             w, h = (int(x) for x in a.size.lower().split("x"))
         except ValueError:
             sys.exit(f"--size takes WIDTHxHEIGHT in pixels, e.g. 1920x1080 or 1080x1920 - got {a.size}")
+        turned = bool(had) and abs((w / h) / (had[0] / had[1]) - 1) > 0.02
+        if had and had != (w, h) and turned and prev.get("subtitles") and not second and not a.in_place:
+            beside = out_path.parent / (ep_path.stem + ("_9x16" if (w, h) == (1080, 1920) else f"_{w}x{h}") + ".edl.json")
+            sys.exit(f"--size {w}x{h} would turn {out_path} - the edit list of a {had[0]}x{had[1]} film that already has subtitles - "
+                     f"into another shape in place: its subtitles, its mix and its exports would then be made again over the "
+                     f"{had[0]}x{had[1]} film's. Nothing was written.\n"
+                     f"  to make the {w}x{h} film BESIDE the other one (the usual wish): copy {out_path} to {beside} and run this "
+                     f"command with --out {beside}\n"
+                     f"  to really turn this edit list: add --in-place")
         if had and had != (w, h):
             print(f"note: the delivery size of {out_path} changes from {had[0]}x{had[1]} to {w}x{h}. Subtitles are laid out for a "
                   f"frame size: run retime_subtitles.py on this edit list again before mixing."
-                  + ("" if second else f" (To keep the {had[0]}x{had[1]} film and make this one beside it, give the new one its own "
-                                       f"file: copy this edit list to {out_path.parent / (ep_path.stem + f'_{w}x{h}.edl.json')} and "
-                                       f"run this command on the copy)"))
+                  + ("" if second else f" (To go back: --size {had[0]}x{had[1]}. To keep the {had[0]}x{had[1]} film and make this "
+                                       f"one beside it, go back first, then copy this edit list to "
+                                       f"{out_path.parent / (ep_path.stem + f'_{w}x{h}.edl.json')} and run this command on the copy)"))
     elif had:
         w, h = had
     else:
@@ -343,14 +356,27 @@ def main():
         except ValueError:
             return False
 
+    def words(seg: dict, entry: dict) -> None:
+        """What this entry's subtitles will show against what the clip speaks and what the storyboard says now: the text
+        is the entry's own copy, taken from the storyboard when the entry is built - a kept entry does not follow a
+        later edit of the storyboard, a rebuilt one takes words the clip may not speak."""
+        if not str(seg.get("status") or "").startswith("accepted"):
+            return
+        for level, why in take_records.subtitle_text_notes(entry, seg, ep_path):
+            print(f"  {'note' if level == 'note' else 'WARN'} {seg['id']}: {why}")
+            if level != "note" and seg["id"] not in drifted:
+                drifted.append(seg["id"])
+
     for seg in ep["segments"]:
         sid = seg["id"]
-        drift = script_drift(seg, ep_path)
+        drift = script_drift(seg, ep_path, before.get(sid))
         if drift:
             drifted.append(sid)
             print(f"  WARN {sid}: {drift}")
         if sid in old and sid not in picks:
             segments.append(old[sid])
+            if not drift:                                    # said once: the line above names both versions already
+                words(seg, old[sid])
             kept_clip = Path(str(old[sid].get("video") or ""))
             if kept_clip.is_file():                          # the accepted take may have changed since this entry was made
                 check(seg, kept_clip, old[sid], kept=True)
@@ -413,6 +439,12 @@ def main():
         if lost:
             print(f"  note {sid}: {lost}")
         check(seg, clip, segments[-1])
+        if not drift:
+            words(seg, segments[-1])
+        elif any(ln.get("text") for ln in segments[-1]["lines"]):
+            # rebuilt while the storyboard's line is not what the take speaks: the entry now carries the storyboard's words
+            print(f"  WARN {sid}: this entry was built with the storyboard's line as it is now - its subtitle shows words the "
+                  f"clip was not made to speak, and mix_episode.py ends with exit code 4 until the line above is settled")
         if not in_selects(clip) or len(candidates(selects, sid)) > 1:
             also_there(seg, clip)
 
@@ -422,6 +454,12 @@ def main():
         name = own_name
         print(f"note: this edit list is named {own_name} from now on (it carried the name of {ep_path.stem}'s first edit list, "
               f"which it was copied from): its editor draft gets that name and does not land on the other one")
+        theirs = (prev.get("subtitles") or {}).get("files") or []
+        if theirs:                                           # the record names the OTHER film's subtitle files
+            prev = {k: v for k, v in prev.items() if k != "subtitles"}
+            print(f"note: the subtitles record it carried names the other list's files ({', '.join(str(f) for f in theirs[:2])}) and "
+                  f"was dropped - this list gets its own: retime_subtitles.py {out_path} --out "
+                  f"{(Path(str(theirs[0])).parent / own_name).as_posix()}")
     edl = {"name": name,
            "title": ep.get("title", ""), "fps": a.fps, "width": w, "height": h,
            "episode": str(ep_path),                          # mix_episode.py compares the clips with it again, at mix time
@@ -471,7 +509,9 @@ def main():
         print(f"MISSING: {', '.join(missing)} - no accepted take on disk for these (observe_take.py records one; "
               f"--pick <segment>=<clip> names a clip directly)")
     elif missing:
-        print(f"MISSING selected clips for: {', '.join(missing)} (looked under {selects})")
+        print(f"MISSING selected clips for: {', '.join(missing)} (looked under {selects}) - {out_path} was written with the "
+              f"{len(segments)} segment(s) that have a clip; give the others one each with --pick <segment>=<clip> (one command "
+              f"can carry several --pick, and entries that are there stay). Exit code 2 until every segment has a clip")
     if ambiguous:
         print(f"NOT DECIDED: {', '.join(ambiguous)} - more than one clip each (AMBIGUOUS lines above); the edit list "
               + ("keeps their earlier entries" if all(x in before for x in ambiguous) else "has no entry for them yet") + " until you choose")

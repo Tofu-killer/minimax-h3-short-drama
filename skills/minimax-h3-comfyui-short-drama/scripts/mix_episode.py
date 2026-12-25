@@ -45,8 +45,17 @@ storyboard that is not in the edit, is a WARN - and the run ends with exit code 
 else than what was chosen is not mistaken for the finished one. A cut made on purpose before the takes are settled:
 --rough-cut (same warnings, exit code 0).
 
+The words are compared too. A subtitle shows the edit list's own copy of a line (`lines[].text`, taken from the
+storyboard when the entry is built). When that copy is not what the clip was made to speak - the line was edited in
+the storyboard after the take was made, and the entry rebuilt since - the film would show words nobody says: a WARN,
+and exit code 4 as well. A line with its own recording (`lines[].audio`) is left out; a take that was listened to and
+does speak the new words is recorded with observe_take.py --lines-ok.
+
+A run that replaces a film made with --match-scenes or with burned-in subtitles, and is not asked for the same
+again, says so (a WARN, with the option to add): the report beside the film is what remembers how it was made.
+
 Exit codes: 0 ok, 1 acceptance failed, 2 bad or missing input, 3 ffmpeg/ffprobe missing, 4 technically sound but not
-the film that was chosen (see above). Standard library + ffmpeg.
+the film that was chosen, or with subtitles nobody speaks (see above). Standard library + ffmpeg.
 """
 from __future__ import annotations
 
@@ -309,8 +318,8 @@ def main():
     ap.add_argument("--keep-temp", help="keep intermediate files in this folder")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and stop")
     ap.add_argument("--rough-cut", action="store_true",
-                    help="a cut made on purpose before every take is accepted: clips that are not accepted takes are still "
-                         "reported, but the run ends with exit code 0 instead of 4")
+                    help="a cut made on purpose before every take is accepted: clips that are not accepted takes (and subtitles "
+                         "the clip does not speak) are still reported, but the run ends with exit code 0 instead of 4")
     a = ap.parse_args()
 
     for tool in ("ffmpeg", "ffprobe"):
@@ -370,6 +379,10 @@ def main():
             elif ln.get("start") is None or ln.get("end") is None:
                 problems.append(f"{p['id']}: the line '{str(ln.get('text'))[:12]}' has a recording ({ln['audio']}) but no time - "
                                 f"run retime_subtitles.py first: the recording is laid where the line is spoken in the clip")
+            elif measure(resolve(ln["audio"])) is None:      # a dead microphone, the wrong file: the line would be silence
+                problems.append(f"{p['id']}: the recording for the line '{str(ln.get('text'))[:12]}' ({ln['audio']}) holds no sound "
+                                f"that can be measured (silence, or below -60 LUFS). The clip's own voice is muted under a recorded "
+                                f"line, so the line would be silent in the film - record it again, or take \"audio\" off the line")
     if problems:
         print("cannot mix:\n  " + "\n  ".join(problems), file=sys.stderr)
         sys.exit(2)
@@ -433,6 +446,27 @@ def main():
     not_chosen = [f"{w} (checked against the storyboard as it is now: accept a take with observe_take.py, or put the accepted one "
                   f"in with make_edl.py --pick <segment>=<clip>)"
                   for w in take_records.edit_against_storyboard(edl, edl_path)]
+    # the words: a subtitle shows the edit list's own copy of a line - what the clip speaks, and what the storyboard says?
+    unsaid, respelled = [], []
+    for level, sid, why in take_records.subtitles_against_script(edl, edl_path):
+        (respelled if level == "note" else unsaid).append(f"{sid}: {why}")
+    copied = [edl_lib.borrowed_name(edl, edl_path)] if edl_lib.borrowed_name(edl, edl_path) else []
+    # the film this run writes over: what was done to it on purpose and is not asked for again
+    dropped = []
+    try:
+        before = json.loads(Path(a.out).with_suffix(".mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        before = {}
+    was = before.get("match_scenes") if isinstance(before, dict) else None
+    if isinstance(was, dict) and was.get("fixes") and not a.match_scenes:
+        dropped.append(f"the film this run replaces ({a.out}) was evened out with --match-scenes (strength {was.get('strength', look.STRENGTH):g}: "
+                       f"{', '.join(list(was['fixes'])[:8])}); this run is made without it, so those clips go back to their own "
+                       f"brightness and tint. To keep it, add: --match-scenes --match-strength {was.get('strength', look.STRENGTH):g}")
+    if isinstance(before, dict) and before.get("subtitles_burned") and not a.ass:
+        dropped.append(f"the film this run replaces ({a.out}) had its subtitles burned in"
+                       + (f" ({before['subtitles_file']})" if before.get("subtitles_file") else "")
+                       + "; this run has no --ass, so the new film has none. To keep them, add: --ass "
+                       + str(before.get("subtitles_file") or "<the .ass file>"))
     matched = None
     if a.match_scenes:
         if not 0 < a.match_strength <= 1:
@@ -443,9 +477,17 @@ def main():
             for sid, f in matched["fixes"].items():
                 print(f"  {sid:>6}  {look.fix_said(f)}  (luma x{f['gain']:.3f} {f['lift'] * 219:+.1f}, chroma "
                       f"{f['du'] * 224:+.1f} / {f['dv'] * 224:+.1f} in 8-bit steps; group {', '.join(f['group'])})")
+        elif matched["apart"]:                               # a difference, and too large to be a drift between two takes
+            print(f"--match-scenes: nothing changed - {len(matched['apart'])} clip(s) differ from their scene by more than this "
+                  f"option corrects (the lines below say which, and what to do)")
         else:
-            print("--match-scenes: nothing to even out - no two neighbouring segments of one scene differ enough"
-                  + ("" if look.groups(edl["segments"]) else " (no two neighbouring segments share a scene)"))
+            why = ""
+            if not look.groups(edl["segments"]):
+                marked = [str(s.get("id")) for s in edl["segments"] if s.get("match", True) is False]
+                apart_by_mark = marked and look.groups([{**s, "match": True} for s in edl["segments"]])
+                why = (f" (the neighbours of one scene are kept apart by \"match\": false on {', '.join(marked)} - set by hand in "
+                       f"the edit list)" if apart_by_mark else " (no two neighbouring segments share a scene)")
+            print("--match-scenes: nothing to even out - no two neighbouring segments of one scene differ enough" + why)
         for line in look.lines(matched, fixing=True):
             print(f"  {line}")
         if matched["unread"]:
@@ -455,8 +497,10 @@ def main():
             print("WARN  the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py before mixing with --ass")
         if music_short:
             print(f"WARN  {music_short}")
-        for w in not_chosen + misshapen + short_sound:
+        for w in not_chosen + unsaid + copied + dropped + misshapen + short_sound:
             print(f"WARN  {w}")
+        for w in respelled:
+            print(f"note  {w}")
         if any(ln.get("audio") for p in plan for ln in p["seg"].get("lines") or []):
             said: list[str] = []
             with tempfile.TemporaryDirectory() as td:        # the recordings are read (where the voice starts, how loud)
@@ -473,7 +517,9 @@ def main():
         warnings: list[str] = []
         if music_short:
             warnings.append(music_short)
-        warnings += not_chosen + misshapen + short_sound
+        warnings += not_chosen + unsaid + copied + dropped + misshapen + short_sound
+        for w in respelled:
+            print(f"note  {w}")
         seen_now = {w.split(":", 1)[0] for w in not_chosen}
         for p in plan:                                       # what make_edl.py found out about the clip travels to the master
             if p["seg"].get("take_check") and p["id"] not in seen_now:
@@ -601,7 +647,8 @@ def main():
             entry["gain_db"] = round(gain, 2)
             if dubs.get(p["id"]):
                 entry["line_audio"] = [{"text": str(ln.get("text"))[:12], "file": str(ln["audio"]), "at_s": round(spot["at"], 3),
-                                        "gain_db": round(spot["gain"], 2), "muted_s": [round(x, 3) for x in spot["mute"]]}
+                                        "gain_db": round(spot["gain"], 2), "muted_s": [round(x, 3) for x in spot["mute"]],
+                                        "length_s": round(spot["length"], 3)}
                                        for ln, spot in dubs[p["id"]]]
             k = len(labels)
             inputs += ["-i", str(path)]
@@ -814,7 +861,7 @@ def main():
         if pre_meas is not None and integ is not None:
             checks["loudness_within_1LU"] = abs(integ - tgt_i) <= 1.0
             checks["true_peak_at_most_-1dBTP"] = peak is not None and peak <= -1.0 + 0.05
-        report = {"output": str(out), "fps": fps, "size": [W, H], "total_frames": total_frames, "duration_s": round(total, 4),
+        report = {"output": str(out), "fps": fps, "size": [W, H], "fit": a.fit, "total_frames": total_frames, "duration_s": round(total, 4),
                   "video_s": round(vdur, 4), "audio_s": round(adur, 4), "segments": seg_report,
                   "loudness": {"dialogue_target_lufs": loud["dialogue_lufs"], "target_lufs": tgt_i, "measured_lufs": integ,
                                "true_peak_dbfs": peak, "pre_master_lufs": pre_meas[0] if pre_meas else None,
@@ -831,6 +878,7 @@ def main():
             if e.get("gain_db") is not None:
                 print(f"  {e['id']:>6}  {e.get('basis', '-'):11s} {e.get('measured_lufs', '-')} LUFS -> {e['gain_db']:+.2f} dB")
         if edl_lib.subtitles_stale(edl, edl_path):
+            report["subtitles_stale"] = True                 # project_status.py and the exporters say so until it is mixed again
             warnings.append("the cut changed after the lines were timed (an in / out frame moved, or a clip was replaced since "
                             "retime_subtitles.py ran): line times - and with them level matching, music ducking and burned "
                             "subtitles - belong to the old cut. Run retime_subtitles.py and mix again")
@@ -846,7 +894,9 @@ def main():
                 pass
         # written last: the report carries every warning, also the ones found after the encode
         wrong_clips = [w_ for w_ in warnings if "checked against the storyboard as it is now" in w_ or "found by make_edl.py" in w_]
+        not_spoken = [w_ for w_ in warnings if "the film would show words nobody says" in w_]
         report["clips_not_accepted"] = len(wrong_clips)
+        report["lines_not_spoken"] = len(not_spoken)
         report["rough_cut"] = bool(a.rough_cut)
         out.with_suffix(".mix.report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
         for w_ in warnings:
@@ -861,7 +911,11 @@ def main():
             print(f"!!  {len(wrong_clips)} segment(s) of this film hold a clip that is not an accepted take, or the film lacks a segment "
                   f"(the WARN lines that name the storyboard): the file is technically sound and is not the film that was chosen"
                   + ("" if a.rough_cut else " - exit code 4 (a rough cut on purpose: --rough-cut)"))
-        sys.exit(1 if not ok else 4 if wrong_clips and not a.rough_cut else 0)
+        if not_spoken:
+            print(f"!!  {len(not_spoken)} subtitle(s) of this film show words the clip was not made to speak (the WARN lines that say "
+                  f"`words nobody says`): the file is technically sound and is not a film to hand over"
+                  + ("" if a.rough_cut else " - exit code 4 (a rough cut on purpose: --rough-cut)"))
+        sys.exit(1 if not ok else 4 if (wrong_clips or not_spoken) and not a.rough_cut else 0)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,13 @@
 Writes <out>.otio always; <out>.xml (FCP7 XML - Resolve: File > Import > Timeline; Premiere: File > Import)
 and <out>.cmx3600.edl (CMX3600, picture only) when the adapter packages are installed.
 Timeline: V1 picture, A1 the sound of each segment (the clip's own audio, or the dialogue stem named in the
-EDL), A2 non-dialogue stems, A3 music, A4 the mastered mix (--mix). Every dialogue line with times becomes a
-marker on its clip. Subtitles are not part of these formats: import the .srt from retime_subtitles.py.
+EDL), A2 non-dialogue stems, A3 music, A4 the mastered mix (--mix), A5 the recordings of lines spoken again
+(`lines[].audio`), each where the mix puts it. Every dialogue line with times becomes a marker on its clip.
+Subtitles are not part of these formats: import the .srt from retime_subtitles.py.
 Levels are NOT carried over (the formats have no portable gain); use the mastered mix track, or set clip gains
-from the mix report by hand.
+from the mix report by hand. That includes the clip's own voice under a recorded line: A1 still plays it - the
+script names the spans to mute by hand. Nor is the picture's fit carried over: in an edit list of another shape
+than its clips (9:16 from 16:9 clips) the editor shows the clips its own way - scale and place them there.
 
 Needs: pip install opentimelineio otio-fcp-adapter otio-cmx3600-adapter
 """
@@ -44,6 +47,8 @@ def main():
     ap.add_argument("edl")
     ap.add_argument("--out", required=True, help="output path prefix, e.g. edit/ep01")
     ap.add_argument("--mix", help="mastered mix wav to add as track A4")
+    ap.add_argument("--report", help="mix_episode.py report (*.mix.report.json): recorded lines are placed where the mix put "
+                                     "them. Default: the report beside --mix")
     a = ap.parse_args()
     try:
         import opentimelineio as otio
@@ -61,10 +66,19 @@ def main():
     def ref(p, frames: float, rate: float):
         return otio.schema.ExternalReference(target_url=url(p), available_range=TR(RT(0, rate), RT(frames, rate)))
 
+    report = a.report
+    if not report and a.mix and str(a.mix).lower().endswith(".mix.wav"):  # mix_episode.py writes <name>.mix.wav and <name>.mix.report.json
+        report = str(a.mix)[:-len(".wav")] + ".report.json"
+    try:
+        rep = json.loads(Path(report).read_text(encoding="utf-8")) if report and Path(report).is_file() else None
+    except ValueError:
+        rep = None
+    recorded = edl_lib.recorded_lines(plan, rep)
+
     tl = otio.schema.Timeline(name=edl.get("name") or edl_path.stem)
     tl.global_start_time = RT(0, fps)
     tracks = {"V1": otio.schema.Track(name="V1", kind=otio.schema.TrackKind.Video)}
-    for n in ("A1", "A2", "A3", "A4"):
+    for n in ("A1", "A2", "A3", "A4", "A5"):
         tracks[n] = otio.schema.Track(name=n, kind=otio.schema.TrackKind.Audio)
     conformed = []
     for p in plan:
@@ -102,6 +116,29 @@ def main():
     if a.mix:
         mix_ref = otio.schema.ExternalReference(target_url=Path(a.mix).resolve().as_uri(), available_range=whole)
         tracks["A4"].append(otio.schema.Clip(name="master mix", media_reference=mix_ref, source_range=whole))
+    placed, cursor = [], 0
+    for r in sorted(recorded, key=lambda r_: r_["film_s"]):  # each recording where the mix puts the file's first sample
+        length = r.get("length_s")
+        if not length:
+            try:
+                import signals
+                length = signals.probe(edl_lib.resolve(edl_path, r["file"])).get("duration")
+            except Exception:  # noqa: BLE001 - no ffprobe: the length of the line stands in
+                length = None
+        length = float(length or (r["mute"][1] - r["mute"][0]))
+        at = max(0, int(round(r["film_s"] * fps)))
+        skip = int(round(max(0.0, -r["film_s"]) * fps))
+        if at < cursor:                                      # one track: a recording that runs into the next loses its tail
+            skip, at = skip + cursor - at, cursor
+        n_rec = min(int(round(length * fps)) - skip, total_frames - at)
+        if n_rec <= 0:
+            continue
+        if at > cursor:
+            tracks["A5"].append(otio.schema.Gap(source_range=TR(RT(0, fps), RT(at - cursor, fps))))
+        tracks["A5"].append(otio.schema.Clip(name=f"{r['id']} recorded line", media_reference=ref(r["file"], round(length * fps), fps),
+                                             source_range=TR(RT(skip, fps), RT(n_rec, fps))))
+        cursor = at + n_rec
+        placed.append(r)
     for n, tr in tracks.items():
         if n in ("V1", "A1") or any(isinstance(c, otio.schema.Clip) for c in tr):
             tl.tracks.append(tr)
@@ -134,11 +171,32 @@ def main():
     if conformed:
         print(f"NOTE: {', '.join(conformed)} are not {fps:g} fps clips; the editor will conform them - check their length there")
     print("levels are not exported: use the master mix track or apply the gains from the mix report by hand")
+    if placed:
+        by_seg = {p["id"]: p["start_s"] for p in plan}
+        print(f"NOTE: {len(placed)} recorded line(s) are on A5 where the mix puts them ("
+              + "; ".join(f"{r['id']} from {max(0.0, r['film_s']):.2f} s" for r in placed) + "). A1 still plays the clip's own voice "
+              "under each - these formats carry no levels: mute A1 by hand at "
+              + "; ".join(f"{by_seg[r['id']] + r['mute'][0]:.2f}-{by_seg[r['id']] + r['mute'][1]:.2f} s" for r in placed)
+              + " of the film" + (" and give each recording its level from the mix (" + ", ".join(f"{r['gain_db']:+.1f} dB" for r in placed) + ")"
+                                  if all(r["exact"] for r in placed) else "")
+              + ", or use the mastered mix track"
+              + ("" if all(r["exact"] for r in placed) else ". Without the mix report (--report, or --mix beside it) each "
+                 "recording is laid from the start of its line, not from where the mix found its first sound"))
+    W_, H_ = int(edl.get("width", 1920)), int(edl.get("height", 1080))
+    if edl_lib.shape_notes([p["seg"] for p in plan], W_, H_, "contain"):
+        print(f"NOTE: this edit list is {W_}x{H_} and its clips are another shape: the film (mix_episode.py) crops them to fill the "
+              f"frame, following focus_x / focus_y. These formats carry no such setting - scale and place the clips in the editor, "
+              f"or cut with the film itself as the picture")
+    copied = edl_lib.borrowed_name(edl, edl_path)
+    if copied:
+        print("WARN " + copied)
+    import takes as take_records                             # what the mix says about this edit list, said again
+    for w in take_records.edit_against_storyboard(edl, edl_path):
+        print(f"WARN {w} (checked against the storyboard as it is now)")
+    for level, sid, why in take_records.subtitles_against_script(edl, edl_path):
+        print(f"{'note' if level == 'note' else 'WARN'} {sid}: {why}")
     if edl_lib.subtitles_stale(edl, edl_path):
         print("WARN the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py again before using the .srt / .ass")
-    report = None
-    if a.mix and str(a.mix).lower().endswith(".mix.wav"):          # mix_episode.py writes <name>.mix.wav and <name>.mix.report.json
-        report = str(a.mix)[:-len(".wav")] + ".report.json"
     stale = edl_lib.mix_is_stale(edl, report_path=report, mix_path=a.mix, edl_path=edl_path) if a.mix else None
     if stale:
         print("WARN " + stale)

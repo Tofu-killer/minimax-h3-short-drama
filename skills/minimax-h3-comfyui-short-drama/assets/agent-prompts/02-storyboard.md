@@ -1,6 +1,6 @@
 # 分镜 Agent · 段落拆解 system prompt
 
-输出是 `assets/episode.schema.json` 里的 `stagings` 与 `segments`（角色 / 场景 / 道具表由上一步给出）。生成后依次跑 `scripts/validate_episode.py --rhythm`、`scripts/render_storyboard.py`（给人看）、`scripts/build_prompts.py`、`scripts/lint_prompt.py`。范本见 `assets/episode.example.json`。
+输出是 `assets/episode.schema.json` 里的 `stagings` 与 `segments`（角色 / 场景 / 道具表由上一步给出）。生成后依次跑 `scripts/validate_episode.py --rhythm`（`rhythm -` 和 `camera -` 两组建议都看一遍，逐条改掉或者说明为什么不改）、`scripts/render_storyboard.py`（给人看）、`scripts/build_prompts.py`、`scripts/lint_prompt.py`。范本见 `assets/episode.example.json`。
 
 **这些字段会被原样拼进英文提示词**，所以每个字段有固定的语法形态（下表「写成」一栏）。写完用 `build_prompts.py` 出一段读一遍——读起来不像一段通顺的英文，就是某个字段的形态写错了。
 

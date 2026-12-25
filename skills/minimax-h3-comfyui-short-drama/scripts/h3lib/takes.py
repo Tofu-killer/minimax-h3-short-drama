@@ -57,12 +57,51 @@ def find_media(path) -> Path:
     return p
 
 
+def read_prompt(path) -> str:
+    """A prompt file as it is sent to the model. An editor on Windows may put a byte-order mark in front of a file
+    it saves; that is not part of the prompt."""
+    return Path(path).read_text(encoding="utf-8-sig")
+
+
+FINGERPRINTS = ("built_sha", "built_spec_sha")       # what build_prompts.py records about the two files it writes
+
+
+def spec_fingerprint(spec: dict) -> str:
+    """Hash of what a media.json says, without the fingerprints the builder adds about itself. Layout and key order
+    do not count: a file that was only re-indented reads the same."""
+    body = {k: v for k, v in json.loads(json.dumps(spec)).items() if k not in FINGERPRINTS}
+    return text_sha(json.dumps(body, ensure_ascii=False, sort_keys=True))
+
+
+def hand_edited(media_json) -> list:
+    """Which of a built segment's two files (the prompt text, the media.json) were changed after build_prompts.py
+    wrote them: their names. [] when neither was, and for files built before the fingerprints existed - there is
+    nothing to compare those with. Spaces and line ends do not count as a change of the text."""
+    try:
+        spec = json.loads(Path(media_json).read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(spec, dict):
+        return []
+    out = []
+    recorded, recorded_spec = spec.get("built_sha"), spec.get("built_spec_sha")
+    txt = Path(media_json).parent / spec.get("prompt_file", f"{spec.get('segment')}.txt")
+    try:
+        if recorded and text_sha(read_prompt(txt)) != recorded:
+            out.append(txt.name)
+    except OSError:
+        pass
+    if recorded_spec and spec_fingerprint(spec) != recorded_spec:
+        out.append(Path(media_json).name)
+    return out
+
+
 def media_inputs_sha(media_json: Path) -> Optional[str]:
     """The inputs_sha a take gets when it is submitted with `--media <this file>` as it is on disk now.
     None when the file, its prompt or one of its references cannot be read."""
     try:
         spec = json.loads(Path(media_json).read_text(encoding="utf-8"))
-        prompt = (Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt")).read_text(encoding="utf-8")
+        prompt = read_prompt(Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt"))
         media = {}
         for item in spec.get("media", []):
             p = find_media(item["path"])
@@ -82,7 +121,7 @@ def what_changed(rec: dict, media_json: Path, take_folder: Optional[Path] = None
     then = {k: v for k, v in (rec.get("media_sha256") or {}).items() if not k.lower().endswith(".latent")}
     try:
         spec = json.loads(Path(media_json).read_text(encoding="utf-8"))
-        now_prompt = (Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt")).read_text(encoding="utf-8")
+        now_prompt = read_prompt(Path(media_json).parent / spec.get("prompt_file", f"{spec['segment']}.txt"))
         now = {}
         for item in spec.get("media", []):
             now[upload_name(find_media(item["path"]))] = find_media(item["path"])
@@ -268,9 +307,86 @@ def stale_first_frames(raw: dict, episode: Path, stills_record: Path | None = No
         if made >= since or (observed and fits.get(str(first)) == text_sha(observed)):
             continue
         devs = [str(d) for d in prev.get("accepted_deviations") or []]
-        out[seg["id"]] = {"picture": str(first), "previous": prev["id"], "deviations": devs,
+        out[seg["id"]] = {"picture": str(first), "previous": prev["id"], "deviations": devs, "kind": "ending",
                           "why": (f"{first} is older than the accepted take of {prev['id']}, which ends differently from the plan"
                                   + (f" ({'; '.join(devs)})" if devs else "") + " - it was made for the planned ending")}
+    for sid, c in outfit_first_frames(raw, episode, stills_record).items():
+        out.setdefault(sid, c)                               # one thing at a time: the ending first, the outfit after it
+    return out
+
+
+OUTFIT_IN_PROMPT = r"(?:outfit|clothes|clothing|costume|garment|dress) (?:that is |as )?(?:shown|worn|seen) in Picture \d"
+
+
+def _plain(text) -> str:
+    """Lower case, letters and digits only, single spaces: for finding one English phrase inside another text."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).split())
+
+
+def outfit_first_frames(raw: dict, episode: Path, stills_record: Path | None = None) -> dict:
+    """{segment id: {"picture", "kind": "outfit", "who", "look", "token", "why", "fix"}} for first frames that are on
+    disk and were made WITHOUT a picture of the look a person wears in that segment (`wardrobe` -> the character's
+    `variants`): the frame then shows the other outfit, and every draft starts from it. Typical: the change of
+    clothes was written into the storyboard after the first frames were made, and the frame prompt was left as it
+    was - nothing is out of date by its own record. Told from what the picture was made from (the stills record keeps
+    the input pictures of each frame; when it has none for this file, from the frame prompt: no "outfit shown in
+    Picture N" sentence). Not for accepted segments. `plan_stills.py --fits <picture>` records that someone looked
+    and the picture does show the look (`token` is what it stores)."""
+    out: dict = {}
+    try:
+        rec = json.loads((stills_record or STILLS_RECORD).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        rec = {}
+    if not isinstance(rec, dict):
+        rec = {}
+    seen, fits = rec.get("pictures") or {}, rec.get("fits_look") or {}
+    chars = {c.get("id"): c for c in raw.get("characters") or [] if isinstance(c, dict)}
+    for seg in raw.get("segments") or []:
+        first, worn = seg.get("first_frame"), seg.get("wardrobe")
+        if not first or not isinstance(worn, dict) or str(seg.get("status") or "").startswith("accepted"):
+            continue
+        pic = Path(first) if Path(first).exists() else Path(episode).parent / first
+        try:
+            made = round(pic.stat().st_mtime, 2)
+        except OSError:
+            continue                                         # not made yet: the stills plan lists it, with its own CHECK
+        shots = seg.get("shots") or [{}]
+        named = shots[0].get("on_screen_characters")                      # who the first shot says is in it, when it says so
+        prompt = seg.get("first_frame_prompt")
+        text = " ".join(str(x) for x in prompt) if isinstance(prompt, list) else str(prompt or "")
+        flat = _plain(text)
+        for cid, vname in worn.items():
+            look = ((chars.get(cid) or {}).get("variants") or {}).get(vname) if isinstance((chars.get(cid) or {}).get("variants"), dict) else None
+            if not isinstance(look, dict):
+                continue
+            # is this person in the frame at all? A frame prompt quotes the look of everyone it keeps (their sheet_phrase)
+            quoted = any(_plain(ph) and _plain(ph) in flat for ph in (look.get("sheet_phrase"), chars[cid].get("sheet_phrase")))
+            if not quoted and not (named and list(named) == [cid]) and not (not text and cid in (named or seg.get("character_ids") or [])):
+                continue
+            own = {str(x) for x in chars[cid].get("reference_images") or []}
+            full = [str(x) for x in look.get("reference_images") or [] if str(x) not in own and "face" not in Path(str(x)).stem.lower()]
+            if not full:
+                continue                                     # a look without a picture of its own: the validator's warning
+            token = text_sha(f"{cid}={vname}|{full[0]}")
+            if fits.get(str(first)) == token:
+                continue
+            was = seen.get(str(first)) if isinstance(seen.get(str(first)), dict) else None
+            if was and was.get("mtime") == made and isinstance(was.get("inputs"), dict) and was["inputs"]:
+                if any(Path(i).as_posix() == Path(full[0]).as_posix() for i in was["inputs"]):
+                    continue                                 # the outfit picture was one of its inputs
+                how = f"the pictures it was made from ({', '.join(Path(i).name for i in was['inputs'])}) do not include that look's {Path(full[0]).name}"
+            else:
+                if re.search(OUTFIT_IN_PROMPT, text):
+                    continue
+                how = f"its prompt gives the edit model no picture of that outfit ({Path(full[0]).name})"
+            out[seg["id"]] = {
+                "picture": str(first), "previous": "", "deviations": [], "kind": "outfit", "who": cid, "look": vname, "token": token,
+                "why": f"{first} is on disk, and {cid} wears the look `{vname}` in {seg['id']}: {how} - the frame shows the other outfit, "
+                       f"and every draft of {seg['id']} starts from it",
+                "fix": f"Name the outfit picture in {seg['id']}'s first_frame_prompt (\"..., wearing the outfit shown in Picture N: same "
+                       f"cut, color and fabric\" - assets/image-prompts.md section 6) and run plan_stills.py again: the picture is then "
+                       f"listed to make again. If the picture on disk does show {cid} in that look: plan_stills.py {episode} --fits {first}"}
+            break
     return out
 
 
@@ -392,11 +508,14 @@ def source_take(clip: Path, acc: dict, episode: Path) -> Path | None:
     return None
 
 
-def lines_of_take(seg: dict, episode: Path) -> list[str] | None:
-    """The dialogue lines the accepted take was made with, read from the prompt kept beside it (prompt.txt in the take's
-    folder) or, for takes made before prompts were kept, from the prompt file its run.json names. None when neither
-    can be read."""
+def lines_of_take(seg: dict, episode: Path, confirmed: bool = True) -> list[str] | None:
+    """The dialogue lines the accepted take speaks, as far as the records say: the lines someone confirmed by ear
+    (`accepted_take.lines`, written by observe_take.py --lines-ok; left aside with confirmed=False), else the lines it
+    was made with - read from the prompt kept beside it (prompt.txt in the take's folder) or, for takes made before
+    prompts were kept, from the prompt file its run.json names. None when nothing can be read."""
     acc = seg.get("accepted_take") or {}
+    if confirmed and isinstance(acc.get("lines"), list):     # observe_take.py --lines-ok: someone listened to the clip
+        return [" ".join(str(t).split()) for t in acc["lines"]]
     rel = Path(str(acc.get("path") or ""))
     if not rel.name:
         return None
@@ -419,21 +538,162 @@ def lines_of_take(seg: dict, episode: Path) -> list[str] | None:
     return None
 
 
-def script_drift(seg: dict, episode: Path) -> str:
-    """The storyboard's lines against the lines the accepted take was made with. Subtitles are written from the
-    storyboard: when a line was edited after the take was accepted, they would show words nobody says."""
+def sounds(text) -> tuple:
+    """A line as it is spoken: punctuation and spaces dropped, Chinese characters as pinyin with their tone when
+    pypinyin is installed. A line written with another character of the same sound (在 / 再) or with other punctuation
+    is the same spoken line - what a take says does not change with the spelling. Without pypinyin the characters
+    themselves are compared, and a respelled line counts as another line."""
+    import speech
+    flat = speech.norm(str(text or ""))
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except ImportError:
+        return tuple(flat)
+    return tuple(lazy_pinyin(ch, style=Style.TONE3)[0] if "\u4e00" <= ch <= "\u9fff" else ch for ch in flat)
+
+
+def storyboard_lines(seg: dict) -> list[str]:
+    """The lines of a segment as the storyboard has them now, in order."""
+    return [" ".join(str(d.get("text", "")).split()) for sh in seg.get("shots", []) for d in sh.get("dialogue", [])]
+
+
+def _apart(a: list[str], b: list[str]) -> tuple[list[str], list[str]]:
+    """(lines of a that no line of b sounds like, lines of b that no line of a sounds like) - one for one."""
+    left = list(b)
+    only_a = []
+    for x in a:
+        hit = next((y for y in left if sounds(y) == sounds(x)), None)
+        if hit is None:
+            only_a.append(x)
+        else:
+            left.remove(hit)
+    return only_a, left
+
+
+def script_drift(seg: dict, episode: Path, entry: dict | None = None) -> str:
+    """The storyboard's lines against the lines the accepted take speaks (lines_of_take). A subtitle shows the edit
+    list's copy of a line, and that copy is taken from the storyboard whenever the entry is built: when a line was
+    edited after the take was made, the film ends up showing words nobody says. Compared by sound - another spelling
+    or other punctuation is no drift. `entry`, the segment's entry in the edit list: a line that has its own recording
+    there (`audio`) is spoken by the recording, so the take need not say it."""
     made = lines_of_take(seg, episode)
     if made is None:
         return ""
-    now = [" ".join(str(d.get("text", "")).split()) for sh in seg.get("shots", []) for d in sh.get("dialogue", [])]
-    if sorted(made) == sorted(now):
+    gone, new = _apart(made, storyboard_lines(seg))
+    dubbed = [str(ln.get("text") or "") for ln in (entry or {}).get("lines") or [] if ln.get("audio")]
+    for text in dubbed:                                      # the storyboard's new words are what the recording says
+        hit = next((y for y in new if sounds(y) == sounds(text)), None)
+        if hit is not None:
+            new.remove(hit)
+            if gone:
+                gone.pop(0)
+    if not gone and not new:
         return ""
-    gone = [t for t in made if t not in now]
-    new = [t for t in now if t not in made]
     return ("the storyboard's lines are not the ones the accepted take was made with"
             + (f" - in the take: {' / '.join(gone)[:120]}" if gone else "") + (f" - in the storyboard now: {' / '.join(new)[:120]}" if new else "")
-            + ". Subtitles come from the storyboard: put the line back as it is spoken, or rebuild the segment "
-              "(build_prompts.py --only) and make its take again")
+            + ". A subtitle shows the storyboard's words once its edit-list entry is rebuilt: put the line back as it is spoken, "
+              "or rebuild the segment (build_prompts.py --only) and make its take again; if the clip does speak the line as "
+              "the storyboard has it now (you listened), record that: observe_take.py <the accepted clip> --episode <storyboard> "
+              "--segment <id> --lines-ok")
+
+
+def subtitle_text_notes(entry: dict, seg: dict, episode: Path) -> list[tuple[str, str]]:
+    """What the subtitles of one edit-list entry will show, against what its clip speaks and what the storyboard says
+    now. The text of a subtitle is the entry's own copy of the line (`lines[].text`), taken from the storyboard when
+    the entry is built - so the three can come apart:
+      ('STOP', ...)  the entry shows the storyboard's words and the take was made to speak others (the line was edited
+                     after the take was made, the entry rebuilt since): the film would show words nobody says
+      ('WARN', ...)  the storyboard's line reads otherwise now and the entry still has what the take speaks - the edit
+                     has not reached the subtitles; or the entry's text is neither (changed in the edit list by hand)
+      ('note', ...)  the same words by sound, spelled differently in the storyboard now
+    A line with its own recording (`audio`) is left out: the recording speaks it. [] when the take's lines cannot be
+    read (a clip made elsewhere)."""
+    made = lines_of_take(seg, episode)
+    if made is None:
+        return []
+    now = storyboard_lines(seg)
+    heard = isinstance((seg.get("accepted_take") or {}).get("lines"), list)       # confirmed by ear (--lines-ok)
+    prompted = (lines_of_take(seg, episode, confirmed=False) or []) if heard else []
+    shown = [(" ".join(str(ln.get("text") or "").split()), bool(ln.get("audio"))) for ln in entry.get("lines") or []]
+    again = f"make_edl.py ... --pick {entry.get('id')}={entry.get('video')}, then retime_subtitles.py"
+    out: list[tuple[str, str]] = []
+    left_made, left_now = list(made), list(now)
+    unheard, _ = _apart(made, [x for x, _d in shown])          # lines of the take that no subtitle of this entry shows
+    kept = []                                                # shown, spoken by the take, and no longer in the storyboard
+    for text, dubbed in shown:
+        spoken = next((y for y in left_made if sounds(y) == sounds(text)), None)
+        board = next((y for y in left_now if sounds(y) == sounds(text)), None)
+        if board is not None:
+            left_now.remove(board)
+        if spoken is not None:
+            left_made.remove(spoken)
+        if dubbed:
+            continue
+        if spoken is not None:
+            if board is None:
+                kept.append(text)
+            elif board != text:
+                out.append(("note", f"the storyboard spells this line \"{board[:60]}\" now, the subtitle shows \"{text[:60]}\" (the same "
+                                    f"words by sound). Rebuild the entry to take the new spelling: {again}"))
+            continue
+        if board is not None:
+            out.append(("STOP", f"the subtitle shows \"{text[:60]}\" - the storyboard's line as it is now - and the clip was made to "
+                                f"speak " + (" / ".join(f'"{m[:60]}"' for m in unheard) or "other words")
+                        + ": the film would show words nobody says. Make the take again with the new line (build_prompts.py "
+                          "--only, new drafts with their own --tag), or put the storyboard's line back and rebuild this entry "
+                          "(make_edl.py ... --pick); if the clip does speak the new words, record it: observe_take.py <the "
+                          "accepted clip> --episode <storyboard> --segment <id> --lines-ok"))
+        elif any(sounds(y) == sounds(text) for y in prompted):
+            # the words of the take's prompt, in an entry built before the clip was heard to say something else
+            out.append(("WARN", f"the subtitle shows \"{text[:60]}\" - the words of the take's prompt - and the clip was confirmed "
+                                f"to speak " + (" / ".join(f'"{m[:60]}"' for m in unheard) or "other words")
+                        + f" (observe_take.py --lines-ok): this entry was built before that. Rebuild it: {again}"))
+        else:
+            out.append(("WARN", f"the subtitle text \"{text[:60]}\" is neither what the take was made to speak ("
+                                + (" / ".join(f'"{m[:40]}"' for m in made) or "no line") + ") nor the storyboard's line: it was "
+                                "changed in the edit list. Subtitles are written from the edit list, so this is what the film "
+                                "shows - write the same words into the storyboard if they are meant to stay"))
+    if left_now and kept:                                    # edited in the storyboard, the entry still as the take speaks
+        out.append(("WARN", "the storyboard's line reads " + " / ".join(f'"{b[:60]}"' for b in left_now) + " now; this entry was "
+                            "built before that and its subtitle still shows " + " / ".join(f'"{x[:60]}"' for x in kept)
+                            + ", which is what the clip speaks. The change is not in the film: project_status.py names the ways on "
+                              "(make the take again, or put the line back)"))
+    elif left_now and not any(level != "note" for level, _ in out):
+        out.append(("WARN", "the storyboard has " + " / ".join(f'"{b[:60]}"' for b in left_now) + ", and no subtitle of this entry "
+                            f"shows it (a line written after the entry was built). Rebuild the entry: {again}"))
+    return out
+
+
+def storyboard_of(edl: dict, edl_path: Path) -> tuple[dict | None, Path | None]:
+    """The storyboard an edit list was made from (its `episode`), read; (None, None) when it cannot be found."""
+    named = edl.get("episode")
+    places = [Path(named)] if named else []
+    places += [Path(edl_path).parent / Path(named).name] if named else []
+    places += [Path("episodes") / f"{edl.get('name', '')}.json"]
+    for cand in places:
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            return raw, cand
+    return None, None
+
+
+def subtitles_against_script(edl: dict, edl_path: Path) -> list[tuple[str, str, str]]:
+    """subtitle_text_notes for every entry of an edit list: [(level, segment id, sentence)]. [] when the storyboard
+    cannot be read."""
+    raw, ep_path = storyboard_of(edl, edl_path)
+    if raw is None:
+        return []
+    by_id = {s.get("id"): s for s in raw.get("segments", [])}
+    out = []
+    for entry in edl.get("segments", []):
+        seg = by_id.get(entry.get("id"))
+        if seg is None or not str(seg.get("status") or "").startswith("accepted"):
+            continue
+        out += [(level, str(entry.get("id")), why) for level, why in subtitle_text_notes(entry, seg, ep_path)]
+    return out
 
 
 def accepted_clip(acc: dict, episode: Path) -> Path | None:
@@ -464,17 +724,7 @@ def edit_against_storyboard(edl: dict, edl_path: Path) -> list[str]:
     whose clip is not the accepted take nor a clean second pass of it. An edit list made before the takes were
     accepted (a rough cut) carries no warning of its own; this looks again. [] when the storyboard cannot be read or
     no segment of it has an accepted take (an episode made without observe_take.py)."""
-    named = edl.get("episode")
-    places = [Path(named)] if named else []
-    places += [Path(edl_path).parent / Path(named).name] if named else []
-    places += [Path("episodes") / f"{edl.get('name', '')}.json"]
-    raw, ep_path = None, None
-    for cand in places:
-        try:
-            raw, ep_path = json.loads(cand.read_text(encoding="utf-8")), cand
-            break
-        except (OSError, json.JSONDecodeError):
-            continue
+    raw, ep_path = storyboard_of(edl, edl_path)
     if not isinstance(raw, dict) or not any((s.get("accepted_take") or {}).get("path") for s in raw.get("segments", [])):
         return []
     by_id = {s.get("id"): s for s in raw.get("segments", [])}

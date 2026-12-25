@@ -214,6 +214,16 @@ def main():
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
     fps, plan, total_frames = edl_lib.timeline(edl)
     frame = 1.0 / fps
+    # two edit lists of one episode (16:9 and 9:16) have their own subtitle files: one written over the other's is found
+    # out only when the other film is mixed again
+    copied = edl_lib.borrowed_name(edl, edl_path)
+    # a copy that make_edl.py has not been run on still carries the other list's record: that record is not its own
+    theirs = edl_lib.owned_elsewhere({} if copied else edl, edl_path, [a.out + ".srt", a.out + ".ass"])
+    if theirs and not a.no_write_back:
+        own = Path(a.out).with_name(edl_lib.list_name(edl_path))
+        sys.exit(f"{a.out}.srt / .ass are the subtitle files of another edit list ({theirs} names them). Written from "
+                 f"{edl_path}, they would replace that film's subtitles. Nothing was written - give this edit list its own "
+                 f"files: --out {own.as_posix()}" + (f"\n({copied})" if copied else ""))
     cues, review = [], 0
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -329,6 +339,12 @@ def main():
     note = signals.subtitle_font_note(a.font, any("\u4e00" <= ch <= "\u9fff" for c in cues for ch in c["text"]))
     if note:
         print("WARN ", note)
+    if copied:
+        print("WARN ", copied)
+    # the words: a subtitle shows this edit list's copy of a line - is that what the clip speaks, and what the storyboard says?
+    import takes as take_records
+    for level, sid, why in take_records.subtitles_against_script(edl, edl_path):
+        print(("note " if level == "note" else "WARN ") + f" {sid}: {why}")
     if fh > fw or margins is not None:
         print(f"layout for {fw}x{fh}: {lay['zh']} px type, a line holds {lay['cap']} characters, the line sits {lay['mv_en']} px above "
               f"the bottom edge, {lay['left']} px in from the left and {lay['right']} px from the right"
