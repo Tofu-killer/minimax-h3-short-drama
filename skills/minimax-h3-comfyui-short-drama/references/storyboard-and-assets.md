@@ -125,6 +125,25 @@ schema 必填：`id`, `duration`, `scene_id`, `character_ids`, `shots[]`（景�
 - 它查不了的：切镜有没有带来新信息、运镜有没有动机、视线接不接得上——这些留给 `assets/agent-prompts/03-rhythm-audit.md` 的审计提示词和人。
 - 上游还有哪些检查没搬过来、为什么：`docs/13-github-survey/17-h3-drama-kit-rest-2026-12-25.md`。
 
+## 5d. 写法的机检建议（同一条命令里 `wording -` 开头的行）
+
+别的流水线发现「写了这个词，画出来是另一回事」的几样。同样都是建议，不改变退出码；不加 `--rhythm` 不出现。读的是每一镜的 `action` 和 `performance`（人影和进出门两条还读 `framing` / `camera`）。
+
+| 它说什么 | 什么时候出现 | 怎么改 |
+|----------|--------------|--------|
+| `"cheeks flush" - a colour named on skin` | 皮肤部位（脸、脸颊、耳朵、脖子、喉咙、额头）后面跟着发红 / 发白的说法（`flush`、`blush`、`burns`、`turns red / pale`），`flushed cheeks`、`pale face` 这类搭配，`the colour drains from her face`，或者一个人 `goes pale / turns red`（he / she / they、`{占位符}`、角色表里的名字之后才算——`the screen turns white` 不算；彩色的光照在脸上不算） | 写脸或身体做了什么（咬住下唇、垂下眼、攥紧手），最多写 `a faint warm pink`（带这个说法就不提示） |
+| `"eyes light up" - eyes that light up or shine` | `eyes` 后面 30 个字符内有 `light up`、`brighten`、`glow`、`gleam`、`shine`、`sparkle`，或 `a spark / light in her eyes`；`eyes on the glowing screen` 这种「发光的是别的东西」不算 | 写脸上看得见的变化：`the corners of his eyes crinkle`、`her eyes widen` |
+| `"Two hooded figures" - people who are in no list of this segment` | 这一段只绑了 0–1 个角色，镜头文字里却有 `two / three / four / several / multiple` + 人影类的词（`figures`、`silhouettes`、`strangers`、`intruders`、`guards`、`men`、`women`），或 `a stranger / an intruder / a hooded figure / a masked man` | 要出现在画面里的人就登记成角色、配图；不登记的留在画外（墙上的影子、门外的声音） |
+| `3 fast actions in one shot (fall, kick, slip)` | 一镜的 `action` 里有三个以上不同的快动作词（`slip`、`slide`、`trip`、`fall`、`lunge`、`stumble`、`fly`、`scatter`、`catch`、`spin`、`throw`、`kick`、`fling`） | 一镜一个动作，其余各开一镜 |
+| `"walks into the room" - the shot does not say which way that is for the camera` | 人走进 / 走出 / 穿过门、电梯、车、房间、走廊，而这一镜的景别、运镜、动作里都没有相对机位的方向 | 写 `away from the camera`、`toward the camera` 或 `seen from behind` |
+
+依据和边界：
+
+- **五条全部来自 `egguy886/h3-drama-kit`（MIT）给自己的分镜做编译前检查的规则**（`templates/project/plans/defect_rules.py`、`plans/pw.py`），是那位作者在云端竖屏短剧（一部现代都市、一部古装武打）上看片返工攒出来的。**本仓库没有在 H3 上验证过其中任何一条**，每一行提示里都写着 `not measured here`。
+- 他那边写了后果的只有两条：皮肤发红「会画成皮炎红斑」；没挂角色图却写了人影，「H3 会凭空造黑衣人」。另外三条在他的规则里只有改法，没有写不改会怎样。
+- 正则只认英文、只认上面列的那些词，漏报多于误报；读到一行觉得不适用（比如妆面本来就该苍白），不用改。
+- 上游还有十几条更窄的规则没有做成机检，列在 `pitfalls.md`「写法级的缺陷词」里；读的记录在 `docs/13-github-survey/19-h3-drama-kit-example-project-2026-12-25.md`。
+
 ## 6. 风格包
 
 - 电影质感 / 漫剧两套风格句与反例见 `../assets/style-cinematic.md`、`../assets/style-manga.md`（来自仓库 `templates/`）。

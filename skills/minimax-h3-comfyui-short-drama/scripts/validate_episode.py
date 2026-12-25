@@ -20,7 +20,7 @@ import argparse, sys
 from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
-from storyboard import (StoryboardError, load_episode, validate_episode, rhythm_warnings, camera_advice,  # noqa: E402
+from storyboard import (StoryboardError, load_episode, validate_episode, rhythm_warnings, camera_advice, wording_advice,  # noqa: E402
                         frames_for_seconds, frame_name_problems)
 
 
@@ -45,8 +45,10 @@ def main():
                     help="also audit pacing by arithmetic (overloaded segments, even shot lengths, three shots of one size "
                          "in a row, lines too long for their shot, a slow opening) and how the camera is written (two moves in "
                          "one shot, a move in a shot too short for it, a push in from an extreme close-up, slow motion with a "
-                         "line, wording a camera cannot film, two segments of one scene meeting at the same shot size) - "
-                         "advice, never an error")
+                         "line, wording a camera cannot film, two segments of one scene meeting at the same shot size) and "
+                         "words that another H3 pipeline found to come out as something else (a colour named on skin, eyes that "
+                         "light up, people who are in no list, three fast actions in a shot, a way through a door without its "
+                         "direction) - advice, never an error")
     a = ap.parse_args()
     try:
         ep = load_episode(a.episode)
@@ -150,7 +152,8 @@ def main():
     errors = [p for p in problems if ": WARN " not in p]
     rhythm = rhythm_warnings(ep) if a.rhythm else []
     camera = camera_advice(ep) if a.rhythm else []
-    warnings += ["rhythm - " + w for w in rhythm] + ["camera - " + w for w in camera]
+    wording = wording_advice(ep) if a.rhythm else []
+    warnings += ["rhythm - " + w for w in rhythm] + ["camera - " + w for w in camera] + ["wording - " + w for w in wording]
     if warnings:
         print(f"{len(warnings)} warning(s):")
         for w in warnings:
@@ -159,6 +162,8 @@ def main():
         print("rhythm check: no findings")
     if a.rhythm and not camera:
         print("camera check: no findings")
+    if a.rhythm and not wording:
+        print("wording check: no findings")
     gen = sum(frames_for_seconds(s.duration) for s in ep.segments) / 24.0
     holds = sum(1 for s in ep.segments if s.shots and s.shots[-1].end_hold)
     cut = gen - holds * 1.0 - len(ep.segments) * 2 / 24.0

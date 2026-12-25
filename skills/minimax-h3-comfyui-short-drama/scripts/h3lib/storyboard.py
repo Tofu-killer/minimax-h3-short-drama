@@ -956,6 +956,76 @@ def camera_advice(ep: "Episode") -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------- words that come out as something else
+
+_SKIN = r"(?:cheeks?|face|neck|ears?|earlobes?|throat|forehead|skin)"
+_SKIN_COLOUR = re.compile(
+    rf"\b{_SKIN}\b[^.;,]{{0,24}}?\b(?:flush(?:es|ed|ing)?|blush(?:es|ed|ing)?|redden(?:s|ed|ing)?|burn(?:s|ing)?|"
+    rf"(?:turn|go|grow|drain)(?:s|es|ing)? (?:bright |deep |dark |a deep |a bright )?(?:red|crimson|scarlet|pink|white|pale|gr[ae]y|ashen))\b"
+    rf"|\b(?:flushed|blushing|reddened|rosy|crimson|scarlet|pale|pallid|ashen|bloodless)\s+{_SKIN}\b"
+    rf"|\bblush(?:es|ed|ing)?\b"
+    rf"|\bcolou?r (?:drains?|draining|leaves|leaving) (?:from |out of )?(?:his|her|their|the) (?:face|cheeks)\b|\bdrained of colou?r\b", re.I)
+_GOES_PALE = r"(?:go|goes|going|turn|turns|turning) (?:white|pale|ashen|gr[ae]y|red|crimson|scarlet)\b"      # after a person, see below
+_SKIN_FINE = re.compile(r"\ba shade pinker\b|\bfaint warm pink\b", re.I)
+_EYES_LIGHT = re.compile(r"\beyes?\b[^.;]{0,30}?\b(?:brighten(?:s|ed|ing)?|lights? up|lit up|glow(?:s|ed|ing)?|gleam(?:s|ed|ing)?|shin(?:e|es|ing)|"
+                         r"sparkl(?:e|es|ed|ing))\b|\b(?:light|spark|gleam|glint|fire)\s+in\s+(?:his|her|their)\s+eyes\b", re.I)
+_EYES_ON = re.compile(r"\bon (?:the|a|an|his|her|their)\b", re.I)                 # "her eyes on the glowing screen": the screen glows
+_UNLISTED_MANY = re.compile(r"\b(?:two|three|four|several|multiple)\s+(?:[\w-]+\s+){0,2}?"
+                            r"(?:silhouettes?|figures?|strangers?|intruders?|guards?|men|women)\b(?!['\u2019])", re.I)
+_UNLISTED_ONE = re.compile(r"\b(?:a|an|one|another)\s+(?:[\w-]+\s+){0,2}?(?:stranger|intruder)\b"
+                           r"|\b(?:a|an|one|another)\s+(?:[\w-]+\s+)?(?:hooded|masked|black-clad|shadowy|unknown)\s+(?:[\w-]+\s+)?(?:silhouette|figure|man|woman)\b", re.I)
+_FAST_ACTS = re.compile(r"\b(slip|slide|trip|fall|lunge|stumble|fl(?:y|ie)|scatter|catch|spin|throw|kick|fling)(?:s|es)?\b", re.I)
+_GOES_THROUGH = re.compile(r"\b(?:walk|step|stride|run|rush|hurr(?:y|ie)|go|come|slip|duck|back|climb|disappear|vanish|exit|enter|"
+                           r"burst|storm|stagger|stumble|carr(?:y|ie)|drag)(?:s|es|ed|ing)?\b[^.;]{0,30}?\b(?:into|out of|through)\b"
+                           r"[^.;]{0,40}?\b(?:elevator|lift|door|doorway|car|room|corridor|hallway|hall|gate)\b", re.I)
+_CAMERA_SIDE = re.compile(r"\btowards? the camera\b|\baway from the camera\b|\bfrom behind\b|\bback to the camera\b|\bfacing the camera\b"
+                          r"|\bseen from\b|\bcamera (?:inside|behind|in front|outside)\b|\bover the shoulder\b", re.I)
+
+
+def wording_advice(ep: "Episode") -> list[str]:
+    """Words in a shot's action, performance or framing that another H3 pipeline (egguy886/h3-drama-kit: the rules it
+    compiles its own storyboards against, plans/defect_rules.py and plans/pw.py) found to come out as something else.
+    Every item is advice. None of it was measured in this repository - each line says so - and the pictures those
+    rules come from are vertical cloud renders of two series; read a line, look at your own drafts, then decide."""
+    out: list[str] = []
+    source = "a rule of another H3 pipeline (h3-drama-kit), not measured here"
+    # "the screen turns white" is no person: "goes pale" counts after he / she / they, a {placeholder} or a name of the cast
+    people = sorted({re.escape(n) for c in ep.characters for n in (c.name, c.name_en) if n} | {"he", "she", "they"}, key=len, reverse=True)
+    goes_pale = re.compile(rf"(?:\b(?:{'|'.join(people)})|\}}) {_GOES_PALE}", re.I)
+    for seg in ep.segments:
+        bound = len(seg.character_ids)
+        for sh in seg.shots:
+            where = f"segment {seg.id} shot {sh.index}"
+            seen = " ".join(x or "" for x in (sh.action, sh.performance))
+            m = min((x for x in (_SKIN_COLOUR.search(seen), goes_pale.search(seen)) if x), key=lambda x: x.start(), default=None)
+            if m and not _SKIN_FINE.search(seen):
+                out.append(f"{where}: \"{m.group(0).strip().lstrip('} ')}\" - a colour named on skin: that pipeline saw reddening painted on "
+                           f"as a rash-like patch ({source}); write what the face or the body does, or at most "
+                           f"\"a faint warm pink\"")
+            m = _EYES_LIGHT.search(seen)
+            if m and not _EYES_ON.search(m.group(0)):
+                out.append(f"{where}: \"{m.group(0).strip()}\" - eyes that light up or shine: a wording that pipeline replaces "
+                           f"({source}); write what is seen on the face (\"the corners of his eyes crinkle\", \"her eyes widen\")")
+            written = " ".join(x or "" for x in (sh.framing, sh.action, sh.performance))
+            m = _UNLISTED_MANY.search(written) if bound <= 1 else None
+            if not m and (bound == 0 or bound == 1):
+                m = _UNLISTED_ONE.search(written)
+            if m:
+                out.append(f"{where}: \"{m.group(0).strip()}\" - people who are in no list of this segment (it binds "
+                           f"{bound} character{'' if bound == 1 else 's'}) have no reference to be drawn from: that pipeline saw "
+                           f"the model make such people up ({source}). Give them a character entry and a picture, or keep them out "
+                           f"of the frame (a shadow across the wall, a voice from outside)")
+            acts = sorted({a.lower().replace("flie", "fly") for a in _FAST_ACTS.findall(sh.action or "")})
+            if len(acts) >= 3:
+                out.append(f"{where}: {len(acts)} fast actions in one shot ({', '.join(acts)}) - one action to a shot "
+                           f"({source}). Give each its own shot")
+            m = _GOES_THROUGH.search(sh.action or "")
+            if m and not _CAMERA_SIDE.search(" ".join(x or "" for x in (sh.framing, sh.camera, sh.action))):
+                out.append(f"{where}: \"{m.group(0).strip()}\" - the shot does not say which way that is for the camera; write "
+                           f"\"away from the camera\", \"toward the camera\" or \"seen from behind\" ({source})")
+    return out
+
+
 def frames_for_seconds(seconds: float) -> int:
     """Frame count on the model's 17k+5 grid at 24 fps (rounded up)."""
     n = int(round(seconds * 24))

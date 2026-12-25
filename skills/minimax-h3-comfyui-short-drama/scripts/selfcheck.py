@@ -2542,6 +2542,62 @@ def main():
         except Exception as e:  # noqa: BLE001
             record("validate_episode.py --rhythm (how the camera is written)", "FAIL", f"{type(e).__name__}: {e}")
 
+        # words that come out as something else: each one the audit names is found where it was put, and the sentences
+        # written beside them on purpose - coloured light on a face, eyes on a glowing screen, two people who are both in
+        # the segment's list, a way through a door with its direction, two fast actions - are left alone
+        try:
+            def said_of(i, start, action, **more):
+                return dict({"index": i, "start": start, "framing": "a medium shot of the room", "camera": "The camera holds a static shot.",
+                             "action": action}, **more)
+
+            def part(sid, people, shots):
+                return {"id": sid, "duration": 4 * len(shots), "scene_id": "room", "character_ids": people,
+                        "soundscape": "A steady hum fills the room.", "continuity": "Hero stands by the window.",
+                        "end_state": "Hero stands by the window, facing the door.", "shots": shots}
+            worded = json.loads(json.dumps(ep))
+            worded["characters"].append({"id": "anna", "name": "Anna", "identity_phrase": "a short woman in a red scarf",
+                                         "reference_images": ["bible/face.png"]})
+            worded["segments"] = [
+                part("w01", ["hero"], [said_of(1, 0, "Hero reads the letter by the window; his cheeks flush and his eyes light up at the last line."),
+                                       said_of(2, 4.0, "Two hooded figures wait behind him at the far wall, hands at their sides."),
+                                       said_of(3, 8.0, "Hero folds the letter, walks into the room and stops at the table.")]),
+                part("w02", ["hero", "anna"], [said_of(1, 0, "Anna slips on the wet floor, falls against the table and kicks the chair away."),
+                                               said_of(2, 4.0, "Anna goes pale and takes one step back to the window."),
+                                               said_of(3, 8.0, "Hero looks at the broken chair and then at her.",
+                                                       performance="The colour drains from his face.")]),
+                part("n01", ["hero"], [said_of(1, 0, "Red light from the sign outside washes over Hero's face while he waits at the window."),
+                                       said_of(2, 4.0, "Hero keeps his eyes on the glowing screen of the phone in his hand, thumb still."),
+                                       said_of(3, 8.0, "Hero walks into the room, away from the camera, and stops at the table.")]),
+                part("n02", ["hero", "anna"], [said_of(1, 0, "Two figures stand at the window, Hero on the left and Anna on the right."),
+                                               said_of(2, 4.0, "Anna trips on the step and falls to her knees beside the table."),
+                                               said_of(3, 8.0, "Anna's cheeks flush a faint warm pink as she looks down; the lamp behind her turns red.")])]
+            (work / "ep_wording.json").write_text(json.dumps(worded, ensure_ascii=False, indent=1), encoding="utf-8")
+            r = run([sys.executable, str(HERE / "validate_episode.py"), "ep_wording.json", "--rhythm"], work)
+            lines = [ln.split("wording - ", 1)[1] for ln in r.stdout.splitlines() if " ~ wording - " in ln]
+            want = ('segment w01 shot 1: "cheeks flush" - a colour named on skin',
+                    'segment w01 shot 1: "eyes light up" - eyes that light up or shine',
+                    'segment w01 shot 2: "Two hooded figures" - people who are in no list of this segment (it binds 1 character)',
+                    'segment w01 shot 3: "walks into the room" - the shot does not say which way that is for the camera',
+                    "segment w02 shot 1: 3 fast actions in one shot (fall, kick, slip)",
+                    'segment w02 shot 2: "Anna goes pale" - a colour named on skin',
+                    'segment w02 shot 3: "colour drains from his face" - a colour named on skin')
+            missed = [w for w in want if not any(ln.startswith(w) for ln in lines)]
+            extra = [ln[:70] for ln in lines if not any(ln.startswith(w) for w in want)]
+            unsourced = [ln[:50] for ln in lines if "not measured here" not in ln]
+            plain = run([sys.executable, str(HERE / "validate_episode.py"), "ep_wording.json"], work)
+            calm = run([sys.executable, str(HERE / "validate_episode.py"), "ep.json", "--rhythm"], work)
+            good = not missed and not extra and not unsourced and "wording" not in plain.stdout \
+                and "wording check: no findings" in calm.stdout and "wording check" not in r.stdout and r.returncode == plain.returncode
+            record("validate_episode.py --rhythm (words that come out as something else: a colour named on skin, eyes that light up, "
+                   "people who are in no list, three fast actions in a shot, a way through a door without its direction - and "
+                   "coloured light on a face, eyes on a glowing screen, two listed people, a stated direction, two actions are left "
+                   "alone; every line names where the rule comes from)", "PASS" if good else "FAIL",
+                   "" if good else f"not reported {missed}, reported without cause {extra}, without the source {unsourced}; without "
+                                   f"--rhythm: {[ln[:60] for ln in plain.stdout.splitlines() if 'wording' in ln]}; the base storyboard: "
+                                   f"{[ln[:60] for ln in calm.stdout.splitlines() if 'wording' in ln]}; exit {r.returncode} / {plain.returncode}")
+        except Exception as e:  # noqa: BLE001
+            record("validate_episode.py --rhythm (words that come out as something else)", "FAIL", f"{type(e).__name__}: {e}")
+
         # the setup check reads a server's own answers: an old CUDA build, a loading flag, a node pack that is not installed,
         # a model file that is missing or sits one folder too deep must each be named
         try:
