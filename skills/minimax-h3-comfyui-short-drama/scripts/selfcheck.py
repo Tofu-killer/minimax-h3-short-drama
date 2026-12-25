@@ -588,10 +588,13 @@ def main():
                 (seg / "s03_7/run.json").write_text(json.dumps(rec), encoding="utf-8")
                 r_same, r_less = run(sig_refine + lora, work), run(sig_refine, work)
                 before = made_with.replace("[--anchor]", "[1207]").replace("[--lora 1]", "[2201]")       # as a take made before listed them
-                (seg / "s03_7/run.json").write_text(json.dumps(dict(rec, first_pass=before)), encoding="utf-8")
+                (seg / "s03_7/run.json").write_text(json.dumps(dict(rec, first_pass=before, overrides=["--lora h3-realism-people-t2v-i2v-r2v:0.5"])),
+                                                    encoding="utf-8")
                 r_before = run(sig_refine + lora, work)
                 for n in ("h3_video_00001_.latent", "h3_audio_00001_.latent"):
                     (seg / "s03_7" / n).write_bytes(b"selfcheck")
+                r_kept_before = run(sig_refine + lora + ["--from-latent", str(seg / "s03_7")], work)
+                (seg / "s03_7/run.json").write_text(json.dumps(rec), encoding="utf-8")
                 r_kept = run(sig_refine + lora + ["--from-latent", str(seg / "s03_7")], work)
                 r_kept_less = run(sig_refine + ["--from-latent", str(seg / "s03_7")], work)
                 if not (sent and "[--anchor]: pins a picture at frame 0" in made_with and "[--lora 1]: h3-realism-people-t2v-i2v-r2v.safetensors @ 0.5" in made_with
@@ -600,7 +603,7 @@ def main():
                                 for r in (r_same, r_before))
                         and "will NOT repeat that take" in r_less.stdout and "that take: LoraLoaderModelOnly [--lora 1]" in r_less.stdout
                         and "the same --anchor and --lora" in r_less.stdout
-                        and "continues the take in s03_7" in r_kept.stdout and "it was sampled with" not in r_kept.stdout
+                        and all("continues the take in s03_7" in r.stdout and "it was sampled with" not in r.stdout for r in (r_kept, r_kept_before))
                         and "it was sampled with --lora h3-realism-people-t2v-i2v-r2v.safetensors @ 0.5 and this run has none" in r_kept_less.stdout
                         and "(--lora h3-realism-people-t2v-i2v-r2v.safetensors:0.5)" in r_kept_less.stdout):
                     notes.append(f"a draft and its second pass, --anchor and --lora on both: {r_same.stdout.strip()[-200:]} | "

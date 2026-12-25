@@ -294,7 +294,7 @@ def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Pat
         # the second pass works on this take: the LoRAs it was sampled with (and, when its first pass is run again from
         # the seed, the frames --anchor pinned); the file quality is the one the project's second passes are written at
         same = "".join(option(o) for o in made_rec.get("overrides") or [] if str(o).startswith("--lora "))
-        pinned = any(x.startswith("MiniMaxH3AddGuide [--anchor]") for x in take_records.comparable_settings(str(made_rec.get("first_pass") or "")))
+        pinned = any(x.startswith("MiniMaxH3AddGuide [--anchor]") for x in take_records.comparable_settings(made_rec))
         crf = "".join(option(o) for o in (way["refine"][3] if "refine" in way else []) if o.startswith("--crf "))
         if not refine_sets:                  # a draft that is not 1344x768: the workflow's own 1920x1088 target is not for it
             made = re.search(r"(\d+)x(\d+), \d+ frames", str(made_rec.get("first_pass")))

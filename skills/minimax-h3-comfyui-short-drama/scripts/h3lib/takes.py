@@ -113,18 +113,43 @@ def what_changed(rec: dict, media_json: Path, take_folder: Optional[Path] = None
     return out
 
 
-def comparable_settings(first_pass: str) -> list:
-    """A take's first-pass lines (`first_pass` of its run.json) as they are compared with another take's. Records made
-    before 2026-12-25 list the nodes --anchor and --lora add by their ids, which are other numbers in a draft workflow
-    than in its refine workflow: here they are named the way the lines name them now."""
+def comparable_settings(rec: dict) -> list:
+    """A take's first-pass lines (`first_pass` of its run.json) as they are compared with another take's. The nodes
+    --anchor and --lora add are named by the option, `[--anchor]` and `[--lora N]`: their ids are other numbers in a
+    draft workflow than in its refine workflow. Records made before the lines did that (before 2026-12-25) list them
+    by id: a pinned frame's guide node, and each LoRA the record holds among its overrides as typed, are renamed here.
+    A LoRA node the workflow itself carries keeps its id."""
+    typed = ["%s @ %s" % lora_spec(str(o).split(" ", 1)[1]) for o in rec.get("overrides") or [] if str(o).startswith("--lora ")]
     out, n = [], 0
-    for line in (first_pass or "").split("; "):
+    for line in str(rec.get("first_pass") or "").split("; "):
         line = re.sub(r"^MiniMaxH3AddGuide \[\d{4,}\]", "MiniMaxH3AddGuide [--anchor]", line)
-        if re.match(r"LoraLoaderModelOnly \[\d{4,}\]", line):
+        m = re.match(r"(\S+) \[\d{4,}\]: (.+)", line)
+        if m and n < len(typed) and m.group(2) == typed[n]:
             n += 1
-            line = re.sub(r"\[\d+\]", f"[--lora {n}]", line, count=1)
+            line = f"{m.group(1)} [--lora {n}]: {m.group(2)}"
         out.append(line)
     return out
+
+
+def lora_spec(spec: str) -> tuple:
+    """`FILE[:STRENGTH]` as --lora takes it -> (file name as ComfyUI lists it, strength). The strength is 1.0 unless
+    given; a name without an extension gets `.safetensors`; a colon that is no strength belongs to the name."""
+    name, sep, strength = str(spec).rpartition(":")
+    try:
+        strength = float(strength) if sep and strength.strip() else 1.0
+    except ValueError:
+        name, strength = str(spec), 1.0
+    name = (name if sep else str(spec)).strip()
+    if name and "." not in Path(name).name:
+        name += ".safetensors"
+    return name, strength
+
+
+def extra_loras(rec: dict) -> list:
+    """The LoRAs --lora put on the model for this take, as ['file @ strength', ...] in the order given. Read from the
+    take's first-pass lines, which name them `[--lora N]`; a take made on the one day before the lines did (2026-12-24)
+    has them only among its overrides, as typed. A LoRA node of the workflow itself is never counted."""
+    return [m.group(1) for m in (re.match(r"\S+ \[--lora \d+\]: (.+)", line) for line in comparable_settings(rec)) if m]
 
 
 def take_record(take: Path) -> Optional[dict]:
@@ -448,7 +473,7 @@ def provenance(seg: dict, clip: Path, episode: Path) -> tuple[str, str]:
                 or "_refine" in made_in
             if not second:                                   # same prompt and seed, no second pass: the same settings too?
                 base = accepted_record(acc, episode) or {}
-                mine, theirs = comparable_settings(str(rec.get("first_pass") or "")), comparable_settings(str(base.get("first_pass") or ""))
+                mine, theirs = comparable_settings(rec), comparable_settings(base)
                 if rec.get("first_pass") and base.get("first_pass") and mine != theirs:
                     other = [x for x in mine if x not in theirs]
                     return "WARN", (f"{made_in} has the prompt, the references and the seed of the accepted take ({was}) but was made "

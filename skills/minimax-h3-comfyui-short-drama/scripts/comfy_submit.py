@@ -576,16 +576,9 @@ def add_loras(wf: dict, specs: list[str]) -> list[str]:
     readers = [(v, name) for v in wf.values() for name, link in v.get("inputs", {}).items() if link == src]
     last = src
     for nid, spec in zip(new_ids(wf, len(specs)), specs):
-        name, sep, strength = spec.rpartition(":")
-        try:
-            strength = float(strength) if sep else 1.0
-        except ValueError:                               # the colon belongs to the name
-            name, strength = spec, 1.0
-        name = (name if sep else spec).strip()
+        name, strength = take_records.lora_spec(spec)
         if not name:
             die(f"--lora {spec!r}: give the file name as ComfyUI lists it, optionally with a strength - NAME.safetensors:0.6")
-        if "." not in Path(name).name:
-            name += ".safetensors"
         if not math.isfinite(strength) or abs(strength) > 4:
             die(f"--lora {spec!r}: strength {strength:g} is out of range (the usual range is 0.3 to 1.0)")
         wf[nid] = {"class_type": "LoraLoaderModelOnly", "_meta": {"title": EXTRA_LORA + name},
@@ -829,14 +822,6 @@ def settings_summary(wf: dict) -> list[str]:
 
 
 SECOND_PASS = (H3_HIRES, "MMH3SplitUpscale", "H3LatentUpscaleLBH", "MinimaxH3LatentUpscaler", "ManualSigmas")
-
-
-comparable = take_records.comparable_settings      # first-pass lines in the form they are compared in
-
-
-def extra_loras_of(first_pass: str) -> list[str]:
-    """The LoRAs --lora put on the model, as a take's first-pass lines list them: ['name @ strength', ...]."""
-    return [m.group(1) for m in (re.match(r"\S+ \[--lora \d+\]: (.+)", line) for line in comparable(first_pass)) if m]
 
 
 def first_pass_signature(wf: dict) -> str:
@@ -1190,7 +1175,7 @@ def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str
             return f"; {rj.parent.name} has the same seed (made by an earlier version of this script: prompt and references cannot be compared)"
         if r["inputs_sha"] == inputs_sha:
             theirs = r.get("first_pass")
-            mine, other = comparable(first_pass), comparable(str(theirs or ""))
+            mine, other = take_records.comparable_settings({"first_pass": first_pass}), take_records.comparable_settings(r)
             if theirs and first_pass and mine != other:
                 gone = [x for x in other if x not in mine]
                 added = [x for x in mine if x not in other]
@@ -1283,7 +1268,7 @@ def kept_latent_note(folder: Path, inputs_sha: str, frames: int = 0, first_pass:
     if frames and r.get("frames") and int(r["frames"]) != int(frames):
         wrong.append(f"it is {r['frames']} frames long and the H3 node is now set to {frames} - the latent keeps its own length, "
                      f"the conditioning would be built for the other")
-    had, has = extra_loras_of(str(r.get("first_pass") or "")), extra_loras_of(first_pass)
+    had, has = take_records.extra_loras(r), take_records.extra_loras({"first_pass": first_pass})
     if r.get("first_pass") and first_pass and sorted(had) != sorted(has):
         wrong.append(f"it was sampled with {('--lora ' + ', '.join(had)) if had else 'no --lora'} and this run has "
                      f"{('--lora ' + ', '.join(has)) if has else 'none'} - the second pass would rework it with another model than "
