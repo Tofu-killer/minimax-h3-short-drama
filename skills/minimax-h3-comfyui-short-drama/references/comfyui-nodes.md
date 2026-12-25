@@ -1,6 +1,6 @@
 # ComfyUI 节点速查：原生 MiniMax H3 节点 + 社区节点怎么接
 
-> 原生部分依据 ComfyUI `comfy_extras/` 各发布版源码逐 tag 比对（v0.37.2 → v0.46.2，2026-11-21 核对）；0.37.2 的输入名、必填 / 可选、默认值另和一台真实 0.37.2 的 `/object_info` 逐项对过（2026-11-23）。表里带 `?` 的输入是可选的；括号里的「界面名」是在节点搜索框里要搜的名字。社区节点的精读见 `docs/13-github-survey/01–07`。
+> 原生部分依据 ComfyUI `comfy_extras/` 各发布版源码逐 tag 比对（v0.37.2 → v0.46.2，2026-11-21 核对；v0.47 → v0.50 的增量 2026-12-25 核对）；0.37.2 的输入名、必填 / 可选、默认值另和一台真实 0.37.2 的 `/object_info` 逐项对过（2026-11-23）。表里带 `?` 的输入是可选的；括号里的「界面名」是在节点搜索框里要搜的名字。社区节点的精读见 `docs/13-github-survey/01–07`。
 
 ## 1. 原生节点（`model/conditioning/minimax`）
 
@@ -18,7 +18,7 @@
 | `MiniMaxH3LatentUpscaleWithModel` | latent upscale model（LBH 系列权重）, samples, width 2560, height 1440 | 只放大视频 latent，音频原样透传；做「草稿→精修二采」的第一步 |
 | `PH3ImageConditioning`（≥ 0.44）/ `MiniMaxH3ImageConditioning`（≥ 0.45） | prompt, width/height(0=自动), image_1..9 | 单帧出图分支：P-H3-Image（在 fl2va 上挂 LoRA）与 MiniMax-H3-Image（独立 33B 图像模型）。0.37.2 没有这两个节点，用 Fizgig Still / Contact Sheet，或升级 ComfyUI；见 `image-stage.md` |
 | 采样 | `KSamplerSelect` → `BasicScheduler(simple, steps, denoise)` → `SamplerCustomAdvanced` | 挂 Turbo 用 `euler`（LoRA 作者 lightx2v 的示例工作流和说明用的是它），不挂 LoRA 的 20 步用 Comfy 官方模板的 `res_multistep`；`cfg` 固定 1.0 |
-| 输出 | `VAEDecode` + `VAEDecodeAudio` → `CreateVideo(fps 24)` → `SaveVideo` | `CreateVideo` 的 `fps` **默认值是 30**，自己搭的图要填 24（官方模板里已经是 24）；API 里 `SaveVideo` 的输入写作 `"format": "auto", "format.codec": "auto", "codec": "auto"` |
+| 输出 | `VAEDecode` + `VAEDecodeAudio` → `CreateVideo(fps 24)` → `SaveVideo` | `CreateVideo` 的 `fps` **默认值是 30**，自己搭的图要填 24（官方模板里已经是 24）；API 里 `SaveVideo` 的输入写作 `"format": "auto", "format.codec": "auto", "codec": "auto"`。**`auto` 存出来的 mp4 压得不轻**：0.37.2 在 `auto` 下不给编码器传质量参数，libx264 按自己的默认值 CRF 23 编码；0.39.0 起 `auto` 才等于 CRF 18（逐 tag 看的 `comfy_api/latest/_input_impl/video_types.py`）。要进成片的片段提交时加 `comfy_submit.py --crf 16`：它把这三项设成 `"format.codec": "h264"`、`"format.codec.encoding": "re-encode"`、`"format.codec.encoding.crf": 16`——选项带出来的输入就是这样用点连着写的，服务器只读「选了的选项带出来的」那几个，写了 `…crf` 却没选 `re-encode` 时不报错、直接丢掉（用 0.37.2 自己的参数展开代码跑过；连着服务器时脚本的预检会拦）。草稿的 mp4 只用来看和选，精修从存下的 latent 走（`quality-pipeline.md` §2） |
 
 **提示词在节点里怎么被读**（`comfy/text_encoders/minimax.py`，v0.37.2 与 v0.46.2 一致）：文本编码器是 Qwen3-VL-32B（取第 50 层隐状态），**不套对话模板**，直接读原文。Ref2VA 的呈现顺序是：按接线顺序每张参考图前自动加一段 `<Picture i>: ` + 图像 token，每段参考音频加 `<Audio j>: `（音频本身不进编码器），参考视频加 `<Video k>: ` 和按 2 帧一组的 `<T.T seconds>` + 图像 token，**最后才是你的提示词**；FL2VA 是 `<Picture 1>: ` 首帧、`<Picture 2>: ` 尾帧、再接提示词。所以提示词里的 `<Picture N>` / `<Audio N>` 必须和接线顺序一一对应（`comfy_submit.py --media` 按 `.media.json` 的顺序接线并在预览里列出）。`<d>` 与 `</d>` 在分词器里各是一个专用 token（另有 `<|cutoff|>`、`<|lyrics_start|>` / `<|lyrics_end|>`、`<|caption_start|>` / `<|caption_end|>`）——台词标签必须原样写。本地节点对提示词**没有长度上限**（超出分词器单批才会报 `exceeds the supported prompt length`，实际碰不到）；7000 字符是云端 API 的限制。
 
@@ -28,13 +28,15 @@
 
 **Ref2VA 不要照 FL2VA 经验把 `shift_video` 改 6**：整条全黑（manju-studio 实测）；Ref2VA 用 12 / 3 或按 LoRA 说明。
 
-### 原生节点从哪个版本开始有（逐 tag 源码核对，2026-11-21；当前最新 v0.46.2）
+### 原生节点从哪个版本开始有（逐 tag 源码核对：到 0.46.2 的部分 2026-11-21，0.47–0.50 的部分 2026-12-25；当前最新 v0.50.0，2026-12-22 发布）
 
 | ComfyUI 版本 | 新增的 H3 相关原生节点 |
 |------|------|
 | **0.37.2**（本 skill 的基线） | `EmptyMiniMaxH3LatentAV`、`MiniMaxH3ImageToVideo`、`MiniMaxH3ReferenceToVideo`、`MiniMaxH3AddGuide`、`MiniMaxH3SigmaShift`、`MiniMaxH3FunControlNetApply`；通用：`FrameInterpolationModelLoader` / `FrameInterpolate`（FILM / RIFE 插帧）、SeedVR2 全套、`ContextWindowsManual` |
 | **0.44.0** | `MiniMaxH3ContextWindows`（官方滑窗长视频：context_length 124、context_overlap 39、fuse pyramid、freenoise 开、`split_conds_to_windows` 每窗一条提示词）、`MiniMaxH3LatentUpscaleWithModel`、`PH3ImageConditioning` |
 | **0.45.0** | `MiniMaxH3ImageConditioning`、`RelayVSRConditioning`（像素超分 ×2 / ×4） |
+| **0.48.0** | `MiniMaxH3ContextWindows` 多了两个可选输入：`sequential_steps`（默认 0 = 每一步都各窗联合采样；填 N = 前 N 步逐窗采样，每一窗从上一窗的结尾接着走，之后再联合收尾——节点说明：让长的文生视频镜头保持连续，并取代 FreeNoise）和 `carry_frames`（默认 5，必须是 17n + 5：逐窗阶段每一窗保持不动的上一窗尾帧数，填到不小于重叠就是保住整个重叠）。`BlockSparseAttention` 多了 `spark-attn` 方法，`sink_conditioning` 多了 `text_and_audio`（0.37.2 有 `sol-attn` / `sla` / `vsa` 三种方法和 `exact_kv` / `exact_kv_and_rows` / `off`）。0.47.0 没有新的 H3 节点 |
+| **0.50.0** | `ForecastCache`（界面名 Forecast Cache）：按前几步的走势外推、跳过一部分步，默认 `reuse_threshold 0.2`、`start_percent 0.15`、`end_percent 0.9`、`max_skip 2`（它自己的说明：外推超过两步会把视频里运动的部分抹糊）——又一种有损的跳步缓存，规矩同 EasyCache。同一版开始，**不带 `/api` 前缀的接口地址被标为弃用**（每个地址打印一次 `[DEPRECATION WARNING] … was called without the /api prefix`，并预告移除）；本 skill 的脚本一律用 `/api/...`，0.37.2 上同样有效（它的每个接口本来就同时注册在 `/api` 下）。0.49.0 没有新的 H3 节点 |
 
 **权重文件从哪个版本开始能加载**（同样是逐 tag 对着 `comfy/sd.py`、`comfy/quant_ops.py`、`comfy/model_detection.py` 查的，2026-11-23；这类文件在旧版本上不是「缺节点」，而是加载时报错或者悄悄出坏图）：
 
@@ -47,7 +49,7 @@
 | **0.44.0** | Sol-H3-VAE（`minimax_h3_sol_vae_*`，24 层整段解码器） | `WARNING: No VAE weights detected, VAE not initalized.`（实际试过） |
 
 - 0.37.2 上没有 `MiniMaxH3LatentUpscaleWithModel` 时用社区节点 `LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler`；FunControl 在 0.37.2 已是原生，不必装社区版。
-- **要不要升级**：升到 ≥ 0.45 能拿到官方滑窗、原生 latent 放大、两个出图节点和 RelayVSR，以及上表那几种更小、更快的权重（6 bit 底模省 5 GB 显存，Sol 解码器省解码时间——各自的数字见 `local-stack-and-acceleration.md` §2 与 `model-and-modes.md`）；升级前逐个核对已装节点的版本窗口（Spark-H3 跳过 0.41、只支持 0.38.x–0.40.x 与 0.42.x–0.44.x；Motion-Context 启动时会自检并拒绝不匹配的核心；FeiHou 流式块不与 kitchen 同用），并先整目录备份或另装一份便携版做 A/B，不要在唯一能出片的环境上直接升。
+- **要不要升级**：升到 ≥ 0.45 能拿到官方滑窗（≥ 0.48 的滑窗还多了逐窗接续的采样方式，见 `continuity-long-video.md` §3）、原生 latent 放大、两个出图节点和 RelayVSR，以及上表那几种更小、更快的权重（6 bit 底模省 5 GB 显存，Sol 解码器省解码时间——各自的数字见 `local-stack-and-acceleration.md` §2 与 `model-and-modes.md`）；升级前逐个核对已装节点的版本窗口（Spark-H3 跳过 0.41、只支持 0.38.x–0.40.x 与 0.42.x–0.44.x；Motion-Context 启动时会自检并拒绝不匹配的核心；FeiHou 流式块不与 kitchen 同用），并先整目录备份或另装一份便携版做 A/B，不要在唯一能出片的环境上直接升。
 
 **latent 的实际形状**（2026-11-23，在真实的 0.37.2 上用真实的 H3 视频 / 音频 VAE 实测）：
 
@@ -68,7 +70,7 @@
 
 ## 2. 官方模板默认值（0.37.2 自带的模板包 0.11.69；2026-11-23 在真实的 0.37.2 前端里导出 API 后读出的实际值）
 
-0.37.2 自带这些 H3 模板：`video_minimax_h3_t2v / _i2v / _r2v / _multiframe_reference / _i2v_continuation / _fun_controlnet_union`、`video_fastvideo_fasth3_t2v / _i2v`；出图有 `image_qwen_image_2_1_t2i`、`image_qwen_image_2_1_image_edit`、`image_qwen_image_edit_2511(_int8)`、`image_z_image_turbo(_int8)`。它们用到的节点 0.37.2 全都有。GitHub 上更新的模板（例如带提示词扩写分支的 Qwen 2.1 文生图、`image_minimax_h3_t2i`）和自带的不完全一样，以模板面板里的为准。
+0.37.2 自带这些 H3 模板：`video_minimax_h3_t2v / _i2v / _r2v / _multiframe_reference / _i2v_continuation / _fun_controlnet_union`、`video_fastvideo_fasth3_t2v / _i2v`；出图有 `image_qwen_image_2_1_t2i`、`image_qwen_image_2_1_image_edit`、`image_qwen_image_edit_2511(_int8)`、`image_z_image_turbo(_int8)`。它们用到的节点 0.37.2 全都有。GitHub 上更新的模板（例如带提示词扩写分支的 Qwen 2.1 文生图、`image_minimax_h3_t2i`）和自带的不完全一样，以模板面板里的为准。`video_minimax_h3_t2v / _i2v / _r2v` 三个在 GitHub 上于 2026-12-23 重写过（Turbo、滑窗、放大各一个开关；滑窗和放大用的节点 0.44 起才有，滑窗的两个新输入要 0.48），还新增了视频换人的 `video_minimax_h3_character_swap`（`beyond-h3.md` §0b）——都不在 0.37.2 自带的模板包里，下表说的是自带的这一版。
 
 | 模板（面板里的名字 / 文件名） | 权重 | 开关里的 LoRA | 默认设置（开关关着） | 采样链 |
 |------|------|------|------|-----------|

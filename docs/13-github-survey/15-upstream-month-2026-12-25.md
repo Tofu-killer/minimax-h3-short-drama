@@ -1,0 +1,100 @@
+# 15 · 上游这一个月：ComfyUI 0.47–0.50、新的官方模板、一批新权重和节点（2026-11-24 → 12-25）
+
+上一篇（`14-index-triage-2026-11-23.md`）之后一个月，把本目录跟踪的上游重新过了一遍：ComfyUI 核心（v0.46.2 → v0.50.0，四个版本）、官方模板仓库、MiniMax 官方生态索引和社区索引（各新增条目）、HuggingFace 上新出的 H3 权重与 LoRA，以及 skill 依赖的几个节点包。
+
+**怎么读**：写「源码核对」的，是把对应版本的 ComfyUI 源码取下来逐项看过的（0.37.2 与 0.50.0 两棵完整的源码树，中间版本按 tag 取单个文件）；写「文件头核对」的，是只读了 HuggingFace 上权重文件头部的张量名、形状和元数据，没有下载整个文件；其余是读模型卡、README 和节点定义。写「执行了源码」的，是把 0.37.2 源码树里的某一个模块单独拿出来运行（不启动 ComfyUI、不装 PyTorch）。**这一轮没有运行任何模型，也没有启动过真实的 ComfyUI**——原来那套真实的 0.37.2 测试环境随容器重置丢了，要它才能验证的事项列在文末「等测试环境」。
+
+## 结论
+
+- **用户的 0.37.2 上什么都不用改。** 这个月的新东西要么需要更新的 ComfyUI，要么是可选的 A/B 项；skill 的默认做法（Ref2VA `pruned` int8 + lightx2v Turbo 8 步 v1.1 + Sage，1344×768，硬切）没有被任何一条推翻。
+- **两条和现有流程直接有关的事实**：① 0.37.2 的 `SaveVideo` 在 `auto` 下用的是 libx264 的默认质量 **CRF 23**（0.39.0 起才是 18）——take 的 mp4 比想象的压得狠，所以「保留 latent、精修从 latent 走」这条规矩比原来以为的更要紧，要进成片的片段现在可以加 `--crf 16` 按高质量保存（见「这一轮脚本里加了什么」）；② ComfyUI 0.50.0 开始对**不带 `/api` 前缀**的接口地址打印弃用警告并预告移除——skill 的脚本这一轮已全部改成带前缀的写法（0.37.2 同样支持）。
+- **一条 Windows 上的排查线索**：显存刚好占满时，DynamicVRAM 会让某一步停几分钟（显卡占用 100%、功耗只有约 100 W、共享显存里有几百 MB）；启动参数 `--vram-headroom 1` 能避免，`--reserve-vram` 不能。0.37.2 有这个参数。
+- **值得在 4090 上各出一条对比、但不改默认的**：lightx2v 的 Turbo Fusion（三个加速 LoRA 的合并版）、Singularity V3 的 LoRA 提取版（动作和观感更好、参考一致性更差）、RAMP（按参考逐个调强度）。
+- **升级 ComfyUI 的理由又多了两条**（仍然不急）：0.48 起官方滑窗有了「逐窗接续」的采样方式（`sequential_steps`），0.44 起官方模板自带两段式放大。升级前的检查照 `local-stack-and-acceleration.md` §6。
+
+## 这一轮带回来的事实
+
+| 事实 | 依据 | 去向 |
+|------|------|------|
+| 0.37.2 的 `SaveVideo`（`format` / `codec` 都是 `auto`）不给编码器传质量参数，libx264 按默认的 CRF 23 编码；0.39.0 起 `auto` 才等于 CRF 18（H.264）/ 24（AV1）。0.37.2 的节点已经有显式选项：`format` → `codec` → `encoding = re-encode` → `crf`（默认 23，0–51） | 源码核对：0.37.2 `comfy_api/latest/_input_impl/video_types.py` 的 `video_encoder_options` 只在 `crf is not None` 时才设；逐 tag 看 0.38.2 仍如此、0.39.0 起有 `if crf is None: crf = 24 if AV1 else 18`；`comfy_extras/nodes_video.py` 的 `SaveVideo` 定义 | `quality-pipeline.md` §2、`comfyui-nodes.md` §1 的输出一行、`pitfalls.md` A 与 B2、`first-run-checklist.md` 第 2a 项。脚本加了 `--crf`（下一节） |
+| 0.50.0 起，不带 `/api` 前缀调用接口会打印一次 `[DEPRECATION WARNING] {方法} {路径} was called without the /api prefix. Unprefixed API routes are deprecated and will be removed; use /api{路径} instead.`（`/` 和 `/ws` 不受影响）。0.37.2 里每个接口本来就同时注册在 `/api` 下（网页界面自己用的就是带前缀的） | 源码核对：0.50.0 `server.py` 的中间件与 `tests-unit/server_test/test_unprefixed_route_warning.py`；0.37.2 `server.py` 的 `api_routes.route(route.method, "/api" + route.path)`，`/prompt`、`/history`、`/queue`、`/view`、`/upload/image`、`/object_info`、`/system_stats`、`/free`、`/interrupt` 都在其中 | 已改：`comfy_submit.py`、`check_setup.py` 全部走 `/api/...`；`selfcheck.py` 新增一项，用一个只应答 `/api/...` 的替身服务器把「问配置 → 上传 → 提交 → 等待 → 取回 → 补取 → 释放」整套走一遍。真实服务器上的复验见文末 |
+| Windows 上显存占满时 DynamicVRAM 可能让某一步停几分钟：显卡占用 100%、功耗约 100 W、几百 MB 进了共享显存；`--vram-headroom 1` 四次里四次避免，`--reserve-vram` 不行 | `WASasquatch/ramp-comfyui` README 的原话（作者的 4090）；0.37.2 `comfy/cli_args.py` 第 175 行有 `--vram-headroom`（「给 DynamicVRAM 额外留出的空闲显存，GB」） | `local-stack-and-acceleration.md` §5 第 5 条、`pitfalls.md` B2 |
+| 官方滑窗 `MiniMaxH3ContextWindows` 在 0.48.0 多了两个输入：`sequential_steps`（默认 0；前 N 步逐窗采样，每一窗从上一窗的结尾接着走，之后再联合收尾；说明里写它让长的文生视频镜头保持连续，并且取代 FreeNoise）和 `carry_frames`（默认 5，步进 17；逐窗阶段每一窗保持不动的上一窗尾帧数，必须是 17n + 5） | 源码核对：逐 tag，0.47.0 没有、0.48.0 起有；0.50.0 `comfy_extras/nodes_context_windows.py` 的输入定义 | `comfyui-nodes.md` 版本表、`continuity-long-video.md` §3、`beyond-h3.md` §1 的长镜头一行 |
+| 0.50.0 新增 `ForecastCache`（界面名 Forecast Cache）：按前几步的走势外推、跳过一部分步。默认 `reuse_threshold 0.2`、`start_percent 0.15`、`end_percent 0.9`、`max_skip 2`；它自己的说明写着「外推超过两步会把视频里运动的部分抹糊」 | 源码核对：0.50.0 `comfy_extras/nodes_easycache.py`；0.49.0 没有 | 又一种有损的跳步缓存，按现有规矩处理：不进精修档、不上续接链、不和别的缓存叠（`local-stack-and-acceleration.md` §3） |
+| 0.48.0 的 `BlockSparseAttention` 多了 `spark-attn` 方法，`sink_conditioning` 多了 `text_and_audio`（文本和音频那几行保持精确）；`sol-attn` / `sla` / `vsa` 三种方法 0.37.2 本来就有。同一版加了启动参数 `--max-concurrent-workflows N`（默认 1，即不并发） | 源码核对：逐 tag | `comfyui-nodes.md` 版本表。稀疏注意力仍是有损项，只用于抽卡 |
+| 官方三个 H3 模板在 12-23 重写：Turbo、滑窗、放大各一个开关；默认仍是 20 步 `res_multistep` / `simple`、不挂 LoRA、0.4 MP。放大分支 = 原生 `MiniMaxH3LatentUpscaleWithModel`（1.5 倍）+ 第二个采样器只跑调度的**后一半**（`SplitSigmas`，步数 // 2）——shift 12 下后一半从 σ ≈ 0.92 起，是近乎重新生成，和本流程「σ 0.45 保住中选片段」不是一回事 | 读模板 JSON（`Comfy-Org/workflow_templates` 的 `video_minimax_h3_{r2v,i2v,t2v}.json`，与一个月前的版本对比） | `quality-pipeline.md` §0 表与 §4。用到的节点 0.44.0 起才有，0.37.2 自带的旧模板不变 |
+| 新的官方模板 `video_minimax_h3_character_swap`：Ref2VA + 一张人像（`<Picture 1>`）+ 一段参考视频（`<Video 1>`，定动作和时序）+ 换人 LoRA；**声音是新生成的**（参考视频的音轨没有接）。模板自己的提示：尺寸和时长照 24 fps 的源视频来；`<Video 1>` 用一个连续镜头；服装只能二选一（跟视频或跟人像）；4–15 s | 读模板 JSON 及其说明 | `beyond-h3.md` §0b。附带工作流要等测试环境 |
+| lightx2v 的 Turbo Fusion 给 `pruned` 底模单独出了一套文件：普通版的 51 个时间调制层按不带 `pruned` 的底模存（`lora_A [32, 2688]`），`pruned/` 目录下的版本是 `lora_A [32, 8]` 加偏置差，元数据里写着它对应的底模文件及其 sha256——和本 skill `models.json` 里那个 Ref2VA 底模的 sha256 **一字不差** | 文件头核对（两种文件各读了头部）；0.37.2 的 LoRA 加载代码认 `lora_A` / `lora_B` / `alpha` 和 `diff_b` 这几种键 | `local-stack-and-acceleration.md` §2、§7：在用户的底模上只能用 `pruned/` 下的文件，否则会像 FL2V v1.2 那样被跳过 51 个模块 |
+| 24 GB 卡上不挂 Turbo 的 20 步有了一个别人实测的数：RTX PRO 4000（24 GB）、`fl2va_pruned_int8` + nvfp4 文本编码器、20 步 `res_multistep`、1344×768 × 5.2 s：整条 10.8 分钟（含加载），显存峰值 23.6 GiB，内存峰值 28.0 GiB。同一张卡上接着做社区的 2K 重生成（2560×1440 × 5.2 s）也跑通了，记录为 18.3 分钟、显存峰值 23.9 GiB。RTX 5090 跑不量化的 bf16 权重（完整版还是 `pruned` 版数据里没有标）：768p × 8 s 14.2–14.7 分钟、15 s 37.9 分钟，内存峰值 77–87 GiB；作者另写「完整模型内存峰值 112–115 GB，64 GB 的机器失败」 | `roangws/local-ai-video-gpu-benchmark` 的 `data/results.csv` 和脚本（每种配置只跑一次；24 GB 那一行是文生视频，5090 的几行是图生视频；表里 24 GB 有一行标成 768p 的 18.3 分钟，数字和 2K 那一行完全相同，按 2K 理解） | `local-stack-and-acceleration.md` §4 基准表 |
+
+## ComfyUI 核心：0.46.2 之后的四个版本
+
+| 版本（日期） | 和 H3 有关的变化 | 0.37.2 上 |
+|------|------|------|
+| 0.47.0（11-30） | 没有新的 H3 节点 | — |
+| 0.48.0（12-09） | `MiniMaxH3ContextWindows` 加 `sequential_steps` / `carry_frames`；`BlockSparseAttention` 加 `spark-attn` 与 `text_and_audio`；`--max-concurrent-workflows` | 没有滑窗节点；稀疏注意力只有原来三种方法 |
+| 0.49.0（12-14） | CUDA graphs（面向 LTXAV / Qwen Image 2.1 / Krea2，不含 H3）、ACE Music V1 Flash、无缝平铺 | — |
+| 0.50.0（12-22） | `ForecastCache`；不带 `/api` 的接口地址开始报弃用警告 | 没有这个缓存节点；`/api/...` 在 0.37.2 上同样可用 |
+
+顺带核对的几处 0.37.2 现状（写文档时要用）：`ResolutionSelector`、`BlockSparseAttention`、`EasyCache`、`MiniMaxH3ReferenceToVideo`（含 `ref_videos`）、`MiniMaxH3AddGuide`、`LatentUpscaleModelLoader` 都有；`MiniMaxH3LatentUpscaleWithModel`、`MiniMaxH3ContextWindows` 没有；`--vram-headroom`、`--reserve-vram` 都有。
+
+## 新的权重与 LoRA
+
+许可证一栏写「社区许可」的是 MiniMax H3 Community License（地区限制与商用条款见 `model-and-modes.md`）。
+
+| 名称（HuggingFace） | 是什么 | 文件 | 许可 | 判断 |
+|------|------|------|------|------|
+| `lightx2v/Minimax-H3-Turbo-Fusion`（11-24） | 一个 Ref2VA 加速 LoRA = LightX2V 最新的 Ref2VA 蒸馏 ×1.0 + Pika Ref2VA Flex ×0.4 + Larry Turbo v4 EMA ×0.4；4 步和 8 步各一套；Euler、shift 12 / 3；模型卡写明不要再叠它的三个成分 | `pruned/minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors` 5,220,193,444 字节（sha256 `8208de8c…`）；`…_8step_v1.0_lite_r32_pruned_comfyui` 818,925,468 字节（`425d1c1c…`）；4 步版同样两个（`86449d1d…`、`fc088567…`）。不带 `pruned` 的文件只配不剪枝的底模 | 社区许可 | **试用**：和现在的 8 步 v1.1 同 seed 各出一条再说。它是蒸馏 LoRA，和 Turbo 二选一；成分里有 Larry v4（续接链上纹理 +261% 的那个）→ 不上续接链。`lite r32` 自述保留 98.41% / 97.80% 的谱能量——那是权重上的数，不是画面上的 |
+| `lightx2v/Minimax-h3-Turbo` | 文件清单没有变化；skill 默认的 Ref2V 8 步 v1.1 768p（`e56863a7…`）仍是最新的 Ref2V 8 步 | — | 社区许可 | 不变 |
+| `DataifyResearch/Minimax-h3_Singularity_V3`（12-20） | 整模：以 Ref2VA 为主干，第 25–49 层换成 FL2VA 的线性层，再加训练（打斗、运镜、表演、HDR 观感） | `pruned` int8 20,967,647,456 字节（`3aa181e6…`）；另有 int8 34.0 GB、bf16 66.3 GB | 社区许可 | **观望**。作者自己的对比（6 组、由一个多模态模型打分）：总分 3.22 对 3.06；动作 +0.58、观感 +0.50、声音 +0.42、贴提示词 +0.25，但**参考一致性 −0.42、时序稳定 −0.33**——短剧最依赖的两项变差了。只考虑用在不靠参考守脸的动作镜头上 |
+| `WAS/Minimax-h3_Singularity_v3_lora` | 把上面那个整模相对底模的训练差提取成 LoRA，挂在现有的 int8 Ref2VA 上（只改各层线性层和文本精炼器，`pruned` 与否通用；作者在 Comfy-Org 的 int8 权重上测过，测试配置正是 1344×768、124 帧、lightx2v Ref2V Turbo 8 步 euler） | `minimax_h3_singularity_v3_lora_r16_bf16.safetensors` 155,133,616 字节（`cfbf31d3…`）单独用，强度 1.0；或 `…_b0-24_lora_bf16`（`3fa98888…`）+ `…_refiner_lora_bf16`（`d2e54053…`）一起用 | 社区许可 | **试用（比换整模便宜）**：不是蒸馏 LoRA，可以挂在 Turbo 之后；作者写明「挂了它的 Ref2VA 是带着 V3 训练成果的 Ref2VA，不是 V3 本身」（FL2VA 那部分替换不是低秩的，LoRA 带不走）。同样先看参考一致性 |
+| `akatz-ai/MiniMax-H3-Character-Swap-LoRA` V1.5 | 视频换人：照参考视频的动作和时序，把人换成一张人像里的角色 | `h3_character_swap_v1.5.safetensors` 155,110,792 字节（`8f2c3c3e…`） | 社区许可 | **试用**。官方模板已收录（见上）。作者自己测过的配方（模型卡 + 示例工作流）：`ref2va_pruned_int8_convrot` + 本 LoRA 1.0 + **FL2V** 8 步 v1.0 768p 的 Turbo 1.0、8 步、CFG 1、`er_sde` / `normal`、shift 12 / 3；自述「身份、时序、表情、遮挡和切镜仍会漂」。作者自己的工具在导出时保留源视频的原声；官方模板不接原声、声音重新生成 |
+| `akatz-ai/MiniMax-H3-Person-Remover-LoRA` | 把画面里的人抹掉（绿色遮罩），需要它的 H3 Relay 2.0 节点和 SAM 3.1、一张干净的首帧 | — | 社区许可 | 跳过：依赖的节点包只在 Linux 上验证过 |
+| `ModelsLab/MiniMax-H3-Turbo-RL` | 三个 1.4 GB 的加速 LoRA（`…turbo_v4_rl_s3 / s5 / s6_step33`），没有说明文档 | — | — | 跳过：没有文档 |
+| `HyRo34/Minimax-H3-Temporal-Latent-Upscaler` v3、`BobMcoy/MinimaxH3_Temporal_Upscaler4x` | 时间方向的 latent 放大（把快动作的糊解开 / 补帧） | — | **CC BY-NC 4.0** | 跳过：非商用许可，且要 ComfyUI ≥ 0.48 |
+| `kentskooking/MiniMax-H3-Motion-LoRAs` | Anim2D Motion V1：给 FL2VA 的二维动画运动 LoRA；在 int8 底模上要用作者自己的旁路加载节点 | — | MIT | 观望：FL2VA 专用，漫剧首帧段可以试 |
+| `Comfy-Org/MiniMax-H3` 的 `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors` | 官方仓库里的 latent 放大权重（新模板用的就是它） | 690,592,992 字节（`4f57821f…`） | 社区许可 | 记一笔。文件头核对：和 skill 现在用的 LBH fp16 版（`043e5a48…`）是同一个网络——322 个张量的名字和形状完全相同，只是一个存成 bf16、一个存成 fp16（数值没有逐个比）。`H3 Hires Fix` 的下拉框列的是 `latent_upscale_models/` 下的所有文件，所以它会出现在里面；实际加载没有试过，默认不换 |
+
+## 新的节点包与项目
+
+| 仓库 | 是什么 | 许可 | 判断 |
+|------|--------|------|------|
+| `WASasquatch/ramp-comfyui`（12-14，要 ComfyUI ≥ 0.35） | **按参考逐个调注意力强度**：`RAMP Reference (H3)` 按标签点名一个参考（`<Picture 1>`、`<Video 2>`、`<Audio 1>`），`strength` 0–16（0 = 当它不存在，1 = 原样，结果逐位相同），另有 `late_strength`、`binding`、`body`（latent / vision / both）、`clip_start` / `clip_end`、`mask`；`Apply RAMP (H3)` 接在模型加载和采样器之间。作者的 4090 上，带锚的一步在 int8 注意力 + Sage 下慢约 25% | MIT | **试用**：正对着「某一张参考压不住 / 压过头」这类问题（比如脸守不住、场景图抢了人物）。0.37.2 满足版本要求；没有执行过 |
+| `akatz-ai/h3-relay` 2.0（12-19） | 长视频接力工具，改成建立在核心循环节点上；历史 18 帧、窗口 124 | — | 不变：作者只在 Linux + 4090 上验证过，Windows 未验证 |
+| `yaoliliu/BetterRef` | 给原生 H3-Image 的参考图加角色遮罩 | Apache-2.0 | 跳过：要 0.45 起的出图节点 |
+| `alisson-anjos/ComfyUI-H3-Text-Encoders` | 用适配器让更小的语言模型顶替 H3 的 32B 文本编码器（自述余弦相似度约 98%） | GPL-3.0 | 跳过：条件有损，而 4090 上文本编码每个提示词只做一次，省不了多少 |
+| `javawock7618/ComfyUI-H3-Context-Chain`、`-H3-Edit`、`-H3-Refiner`、`-H3-Bridge`、`-jvXnodes` | 一组大而全的界面节点：逐窗接续的长视频、SAM 3.1 遮罩编辑、脸和手的局部精修（去噪 0.20 / 0.22）、A→B 过渡 / 延长 / 重拍。两条可借鉴的经验：低去噪的那几遍把 `shift_video` 压到 ≤ 5.0 以免暗场出颗粒；长镜头先整段出一遍、再分窗精修（约 15 s 以内） | GPL-3.0 | 观望：单个节点包办一切，不适合脚本驱动；经验只记在这里，没有验证 |
+| `Alex240z/ComfyUI-H3-ReTime` | 改片段的时间节奏 | — | 只记一笔 |
+| `Ercelcan/Comfyui-H3Anim` | 用 H3 出游戏精灵图序列 | — | 与短剧无关 |
+| `knoic/ComfyUI-H3-MaskAcceleration` | 只在遮罩区域内计算以加速局部重画 | 无许可证 | 跳过 |
+| `LucianoCirino/h3-side-by-side-chain` | 并排对比链 | 无许可证 | 跳过 |
+| `QuantFunc/ComfyUI-QuantFunc` | 闭源推理引擎，7 天试用 | 闭源 | 跳过 |
+| `roangws/local-ai-video-gpu-benchmark` | 多种显卡上的本地视频模型基准（含 H3 的 24 GB / 32 GB / 48 GB / 96 GB 数据） | — | 数据已进基准表 |
+| `kijai/ComfyUI-KJNodes` 1.5.6 | 只新增一个和 H3 无关的节点 | — | 不变；Sage 两节点照旧 |
+
+另有几个成人内容方向的模型合并，不在本流程范围内，没有读。
+
+## 一个月里没有变化的
+
+`MiniMax-AI/MiniMax-H3`、`MiniMax-AI/awesome-minimax-h3-integration`（除新增条目外）、`ModelTC/Minimax-H3-Turbo`、`tazmannner/ComfyUI-H3-ResCascade`、`LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler`、`nkxx188/ComfyUI-MiniMaxH3-Easy`、`seesee75-commits/ComfyUI-MiniMaxH3-Director`、`HM-RunningHub/ComfyUI_RH_MinMaxH3`。
+
+没有读的（判断价值低）：VideoHelperSuite 的一次安全加固提交、ACE Music V1 Flash 的细节、i2v / t2v 两个模板除开关之外的细节。
+
+## 这一轮脚本里加了什么
+
+| 改动 | 为什么 | 怎么验证的 |
+|------|--------|------------|
+| `comfy_submit.py`、`check_setup.py` 的所有请求走 `/api/...`；`--server` 末尾带 `/` 或 `/api` 都认 | 0.50.0 起不带前缀的地址被弃用 | 源码核对（0.37.2 每个接口都注册在 `/api` 下）；自检里的替身服务器只应答 `/api/...`，整套提交流程在它上面走通；把前缀去掉重跑，这一项如期失败 |
+| `comfy_submit.py --lora 文件名[:强度]`（可重复） | 附带的工作流只有 Turbo 一个 LoRA 位，风格 / 角色 LoRA 和这个月的 Singularity 提取版没法用脚本加 | 自检：新节点接在底模加载节点之后，原来读底模的三处都改读它；Turbo 关掉时它还在；强度之和超过 1.3、又挂了一个蒸馏 LoRA 时各有一条 advice。没有在真实服务器上执行 |
+| 预览认得 Turbo Fusion：`pruned` 底模配了不带 `pruned` 的文件（或反过来）会指出；不再把它误报成「544p 档的 LoRA」 | 文件名里没有 `768p`，原来的判断会误报；配错时 51 个模块被跳过 | 文件头核对 + 自检三例 |
+| `--set` 能写选项带出来的输入（`92.format.codec.encoding.crf`）；连着服务器时预检按节点定义检查这类输入：选项值写错、带出来的必填项没给、写了没人读的名字 | 这类输入写错时 ComfyUI 不报错：值写错 → 整个子选项悄悄退回 `auto`；名字没人读 → 直接丢掉 | **执行了源码**：把 0.37.2 的 `comfy_api/latest/_io.py` 单独加载，对 `SaveVideo` 的定义跑了它自己的展开函数（`get_finalized_class_inputs` / `build_nested_inputs`），六种写法各看了服务器会读哪些输入、节点最后拿到什么；0.50.0 的同一段代码结果相同（只多一个 `mov` 容器）。自检里替身服务器报的 `SaveVideo` 定义和这段代码产出的逐项相同 |
+| `comfy_submit.py --crf N`：把保存节点设成 H.264 重编码、质量 N（默认不设 = 原来的行为） | 0.37.2 默认按 CRF 23 存片段 | 上一行的展开结果：节点拿到 `{'codec': 'h264', 'encoding': {'encoding': 're-encode', 'crf': 16}}`；另用本机的 PyAV 照 0.37.2 的写法编码同一组帧：不传质量参数与 CRF 23 的文件一样大，`"16.0"` 这种写法编码器接受、文件明显变大。**真实的 ComfyUI 上没有写出过文件**，所以默认不开，首次上机清单加了第 2a 项让用户先用无模型的连通测试试一次 |
+
+## 等测试环境的事项
+
+下面四件都要一台真实的 ComfyUI 0.37.2 才能做完；在那之前 skill 的默认行为没有变（新加的选项不写就不生效）。
+
+1. **`/api` 前缀的真实复验**。现在的依据是 0.37.2 源码里的路由注册，加上自检里的替身服务器；没有再对着真实的 0.37.2 跑一遍连通测试。
+2. **`--crf` 在真实服务器上写一次文件**，然后决定精修工作流要不要默认就按 CRF 16 保存（和装配时 `mix_episode.py` 用的一致）。现在它是可选项：键名和取值用 0.37.2 自己的代码展开过、编码器选项用 PyAV 试过，缺的只是真实服务器上从提交到出文件的这一遍。
+3. **视频换人的附带工作流**（Ref2VA + 参考视频 + 换人 LoRA V1.5，只用核心节点）。
+4. **第八次独立测试**（中断后续做的场景），以及这一轮所有脚本改动在真实服务器上的回归。

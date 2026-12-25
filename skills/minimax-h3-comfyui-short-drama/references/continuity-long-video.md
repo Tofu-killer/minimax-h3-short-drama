@@ -36,7 +36,8 @@
 4. **分镜图钉关键帧的长镜头（FL2VA）：Herrgott v1.4** —— `masked_context_frames 39`、`duration_mode = Net New Content`、`audio_tail_carryover = Full Previous Tail`、每段带新的 Last Frame 作画质重置。它会装 PackedLayout wrapper，不与 tritant / LongMedia 同装。
 5. **一体化导演台：seesee75-commits/ComfyUI-MiniMaxH3-Director（GPL-3.0，ComfyUI ≥ 0.37）** —— 原生 Loop 把任意时长切成 ~10 s render part，22 帧画面钉 + 24 帧音频钉，16 GB 卡实测 1280×704。附带测量规则见 §4。
 6. **单节点日常：nkxx188/ComfyUI-MiniMaxH3-Easy（MIT）** —— `@Image1/@Video1/@Audio1` 引用、`#` 对白块、`---` 分段，Context Segments 四种模式（Motion Context / RGB Guide / Soft AV / Hard AV）全走核心 `minimax_keyframes`。
-7. 不建议：Multishot `context_pin`（要求 MC 0.3.1，与 0.37 不兼容）、Continuum / LongMedia（过重、全局 patch）、T8 Long Video（EXP）、h3-relay（仅 Linux）、tritant 默认 4 步（改 8 步 v1.1 再用）、larryvrh turbo v4（续接链纹理 +261%，见 §4）。
+6b. **升级到 ComfyUI ≥ 0.44 之后才有的原生办法：核心节点 `MiniMaxH3ContextWindows`**（0.37.2 没有；本流程没有执行过）。它管的是「一个镜头比 15 s 长」：同一次采样里把长镜头分成互相重叠的窗口（官方模板的默认值 `context_length 124`、`context_overlap 39`、`fuse_method pyramid`、FreeNoise 开），窗口之间边采样边融合，没有存 latent、钉头这些步骤——和上面几条「段与段之间续接」不是一回事，上面的硬规则（§4）也不是给它量的。≥ 0.48 多了两个输入：`sequential_steps`（默认 0；填 N = 前 N 步逐窗采样，每一窗从上一窗的结尾接着走，之后再各窗联合收尾。节点说明：让长的文生视频镜头保持连续，并取代 FreeNoise）和 `carry_frames`（默认 5，必须是 17n + 5：逐窗阶段每一窗保持不动的上一窗尾帧数）。官方模板里写的三条调法：显存紧 `context_length` 试 107；接缝明显 `context_overlap` 试 56；动作不连贯 `sequential_steps` 试 1。估时：块数 = ⌈(总帧 − 重叠) / (窗口 − 重叠)⌉，重叠区算两遍。升级后第一次用，先拿一个无对白的长镜头单独计时、逐个看接缝处，再决定要不要代替上面的续接路线。
+7. 不建议：Multishot `context_pin`（要求 MC 0.3.1，与 0.37 不兼容）、Continuum / LongMedia（过重、全局 patch）、T8 Long Video（EXP）、h3-relay（2.0 仍然只在 Linux 上验证过）、tritant 默认 4 步（改 8 步 v1.1 再用）、larryvrh turbo v4（续接链纹理 +261%，见 §4）。
 8. 试用级：fuzzballb 方案（39 帧冻结续接 + 每段存 latent/cond + 单独超分工作流 σ 0.6316 起 2 步、续接处 78 帧交叉淡化 + SFace 小脸重绘）是目前最完整的开源「无限长」实现，但 0 星新仓库。
 
 ## 4. 续接链的硬规则（有测量数据）
@@ -56,11 +57,11 @@
 - 高清后局部回修：以上次成功结果初始化、denoise 0.4、两端各锁 2 个视频潜步、音频 `noise_mask 0`；潜步 [7,13) 的改动会影响像素帧 18–55。
 - 链 > 5 镜时做成片外全局拉平（luma + contrast 归一化或 LUT 匹配到第 1 镜），不要逐镜校正（修不到回传的 latent）。
 - 皮肤斑点/纯色背景斑纹：单变量排查 → 基线硬遮罩 → 22 vs 39 → `video_context_denoise 0/0.03/0.06` → 只在续接段挂 `Imagineer13/H3-Anti-Burn-LoRA` → 再组合。
-- **烧焦有数字**（6 段链第 6 段纹理能量）：REF2VA int8 + lightx2v ref2v 8-step v1.1 = 1.19（几乎不烧）；FastH3 omniref = 2.04；**Larry turbo v4 = +261%（最烂，禁用于续接）**。`Imagineer13/H3-Anti-Burn-LoRA` 只挂第 2 段起，`LoraLoaderModelOnly` 0.5 起步，不合并进 int8；`context_noise` 可把 2.04 压到 1.75。
+- **烧焦有数字**（6 段链第 6 段纹理能量）：REF2VA int8 + lightx2v ref2v 8-step v1.1 = 1.19（几乎不烧）；FastH3 omniref = 2.04；**Larry turbo v4 = +261%（最烂，禁用于续接）**。2026-12 的 `lightx2v/Minimax-H3-Turbo-Fusion` 里合并了 Larry v4（×0.4）：没有人在续接链上量过它，按「含 Larry v4」处理，续接链上不用。`Imagineer13/H3-Anti-Burn-LoRA` 只挂第 2 段起，`LoraLoaderModelOnly` 0.5 起步，不合并进 int8；`context_noise` 可把 2.04 压到 1.75。
 - I2V 尾帧接力链用 `anchor_mode=inpaint`（复制 + 遮罩保护）而不是 keyframe（接缝帧间跳变 5.4–6.8× → 1.5–1.7×），上下文 5 帧而不是 22；换人 / 换装续接对上下文做锥形加噪 22/0.45/0.10/3 消色彩残留，加噪结果不回喂。
 - 遮罩硬边界造成前 2–3 帧暗亮震荡：锁前 7 个 latent 单元，其后 3 个单元遮罩 0.25→0.50→0.75（gradient mask）。
 - 同一 ComfyUI 里只装一个会替换 `PackedLayout.__init__` / `MiniMaxH3.extra_conds` 的包（AIMixer 段间引导、tritant、Herrgott、LongMedia、旧 MC、kat3ri Extend 互斥；kat3ri 会让整个会话接缝偏色）。
-- 续接链上**禁用一切步间缓存**（`H3MiniMaxCache` / EasyCache / BlockCache）：冻结前缀下缓存忽略上下文，接缝帧差 28 vs 9（同 seed）。续接 / 长镜头**关 SLA 稀疏注意力**（70% 稀疏让窗框倾斜、阳台闪现）。
+- 续接链上**禁用一切步间缓存**（`H3MiniMaxCache` / EasyCache / BlockCache / ComfyUI ≥ 0.50 自带的 ForecastCache）：冻结前缀下缓存忽略上下文，接缝帧差 28 vs 9（同 seed）。续接 / 长镜头**关 SLA 稀疏注意力**（70% 稀疏让窗框倾斜、阳台闪现）。
 - 续接链上不同时开 Spectrum、Turbo LoRA、稀疏注意力；先全关跑基线再逐个开。
 
 ## 5. 续接段提示词写法

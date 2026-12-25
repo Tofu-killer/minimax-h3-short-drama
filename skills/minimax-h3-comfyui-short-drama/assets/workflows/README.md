@@ -92,6 +92,8 @@ python <skill>/scripts/comfy_submit.py $W/acestep15_music.api.json --set "94.tag
 | | 采样器 | `--set 123.sampler_name=res_multistep` |
 | | 画布（快速预览） | `--set 136.width=864 --set 136.height=480` |
 | | LoRA 强度 | `--set 145.strength_model=0.75` |
+| 任何带底模加载节点的工作流 | 再挂一个 LoRA（风格、角色、动作），不改图 | `--lora <ComfyUI 里列出的文件名>:<强度>`，可以写多次；接在底模后面，Turbo 开关和精修都带着它（`references/lora-and-style.md` §3）。换掉 Turbo 本身用 `--set 145.lora_name=…` |
+| 任何出视频的工作流 | 片段按更高的质量保存 | `--crf 16`（要进成片的片段都加；ComfyUI 0.37.2 不设时按 CRF 23 存。第一次用先照 `assets/first-run-checklist.md` 第 2a 项试一下） |
 | | 参考图按原图大小进模型（20 步定稿时） | `--set 136.ref_image_size=max`（默认 `match`：每张参考图合计约 2,000 token；`max` 多几倍、更慢） |
 | `h3_ref2va*_refine`、`h3_fl2va*_refine` | 二采强度 / 尺寸 | `--set 300.sigma_start=0.31`、`--set 300.width=… --set 300.height=…` |
 | | 关了 Turbo 之后 | 同时 `--set 300.steps_override=0`（不关时保持 2；预览的 advice 会提醒配错的情况） |

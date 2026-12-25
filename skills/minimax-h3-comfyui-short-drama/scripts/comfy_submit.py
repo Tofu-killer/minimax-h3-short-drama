@@ -27,13 +27,17 @@ segment that has a first frame gets it as <Picture 1> - a reference the prompt n
 how ComfyUI's multiframe reference template treats its first picture. With --anchor the script also pins that
 picture at frame 0 by adding one MiniMaxH3AddGuide node behind the reference node (the template uses that node
 for the keyframes of later shots). Everything else in the workflow - models, LoRA, sampler, resolution - stays as
-you exported it; --set still works on top.
+you exported it; --set still works on top, and --lora FILE[:STRENGTH] puts one more LoRA on the model (a style or
+character LoRA beside the speed-up LoRA) without editing the workflow. --crf N writes the take's mp4 at that H.264
+quality: ComfyUI 0.37.2 writes at CRF 23 unless told, which is softer than what was sampled - use 16 for the takes
+that go into the cut.
 
 Overrides
   --set <node_id>.<input>=<value> / --set-title "<title>".<input>=<value>
     value `@path` reads a text file (prompts) or, for media (image / audio / video inputs or media file
     extensions), uploads the file to ComfyUI's input folder and substitutes the returned name.
     Other values are parsed as JSON when possible (numbers / booleans).
+    An input under a choice is named with dots, as in the API format: --set 92.format.codec.encoding.crf=16.
   --batch N queues N runs with seed+i on every node that has a literal `seed` or `noise_seed` input (KSampler-style
   nodes, or RandomNoise / SamplerCustom as in the official H3 templates; a seed wired from a Primitive node is set
   on that node), each saved under
@@ -53,7 +57,7 @@ Re-running the same command is safe
   * every take gets a fingerprint (the final workflow + the content of every uploaded file). A take that
     already finished with the same fingerprint is skipped.
   * the prompt id is written to <take>/handle.json the moment the server accepts the job. If this script
-    is interrupted, run the same command again: it looks the job up (/history, then /queue) and collects
+    is interrupted, run the same command again: it looks the job up (/api/history, then /api/queue) and collects
     or waits for it instead of submitting a second time. Only a job the server no longer knows is resubmitted.
   * results of an earlier, different run in the same take folder are moved to <take>/_prev_<id>/, not overwritten.
 
@@ -110,12 +114,28 @@ def _is_local(server: str) -> bool:
         (host.startswith("172.") and host.split(".")[1].isdigit() and 16 <= int(host.split(".")[1]) <= 31)
 
 
-def http(server, path, data=None, headers=None, method=None, timeout=120):
+API = "/api"
+
+
+def api_url(server: str, path: str) -> str:
+    """Every ComfyUI that can run H3 serves each route under /api as well (its own web page calls them that way);
+    from 0.50.0 the spelling without the prefix logs a deprecation warning before it is removed. --server may be
+    given with a trailing slash, or with /api already on it."""
+    base = server.rstrip("/")
+    if base.endswith(API):
+        base = base[:-len(API)]
+    return base + API + path
+
+
+def _opener(server: str):
     """A ComfyUI on this machine or the LAN is reached directly: a system proxy (common on machines that
     need one for HuggingFace / GitHub) would otherwise swallow requests to 127.0.0.1."""
-    req = urllib.request.Request(server + path, data=data, headers=headers or {}, method=method)
-    opener = _DIRECT.open if _is_local(server) else urllib.request.urlopen
-    with opener(req, timeout=timeout) as r:
+    return _DIRECT.open if _is_local(server) else urllib.request.urlopen
+
+
+def http(server, path, data=None, headers=None, method=None, timeout=120):
+    req = urllib.request.Request(api_url(server, path), data=data, headers=headers or {}, method=method)
+    with _opener(server)(req, timeout=timeout) as r:
         return r.read()
 
 
@@ -140,7 +160,7 @@ def on_server(server: str, name: str) -> bool | None:
     sub, _, base = name.rpartition("/")
     query = urllib.parse.urlencode({"filename": base, "type": "input", **({"subfolder": sub} if sub else {})})
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"{server}/view?{query}", method="GET"), timeout=20) as r:
+        with _opener(server)(urllib.request.Request(api_url(server, f"/view?{query}"), method="GET"), timeout=20) as r:
             r.read(1)
             return r.status == 200
     except urllib.error.HTTPError:
@@ -187,11 +207,24 @@ def find_by_title(wf: dict, title: str) -> str:
 SET_TARGETS: list[tuple[str, str, bool]] = []     # (node id, input name, was the input already in the workflow file)
 
 
+def split_target(wf: dict, target: str, by_title: bool) -> tuple[str, str]:
+    """`node.input` -> (node, input). The input may itself hold dots - the inputs under a choice are written that way
+    (`format.codec.encoding.crf` on SaveVideo, `ref_images.ref_image_0`). A node id never holds one; a title may."""
+    if not by_title:
+        node, _, inp = target.partition(".")
+        return node.strip('"'), inp
+    titles = {v.get("_meta", {}).get("title") for v in wf.values()}
+    for i in sorted((i for i, ch in enumerate(target) if ch == "."), reverse=True):      # the longest title that exists
+        if target[:i].strip('"') in titles:
+            return target[:i].strip('"'), target[i + 1:]
+    node, _, inp = target.rpartition(".")
+    return node.strip('"'), inp
+
+
 def apply_sets(wf, sets, server, media, do_upload, by_title=False):
     for s in sets:
         target, _, raw = s.partition("=")
-        node, _, inp = target.rpartition(".")
-        node = node.strip('"')
+        node, inp = split_target(wf, target, by_title)
         nid = find_by_title(wf, node) if by_title else node
         if nid not in wf:
             die(f"node {nid} not in workflow")
@@ -523,6 +556,72 @@ def from_latent(wf: dict, folder: Path, server: str, media: dict, do_upload: boo
     return f"first pass is not sampled again: the latent comes from {folder} ({files['video'].name}, {files['audio'].name})"
 
 
+def add_loras(wf: dict, specs: list[str]) -> list[str]:
+    """--lora FILE[:STRENGTH]: one more LoRA on the model, next to whatever the workflow loads already (a style or
+    character LoRA beside the speed-up LoRA). Each is wired straight after the diffusion model loader, so every
+    branch reads it: with the speed-up LoRA switched on or off, in the first pass and in the refine. LoRA patches
+    add up on the weights, so the place in the chain does not change the result."""
+    if not specs:
+        return []
+    loaders = [k for k, v in wf.items() if isinstance(v.get("inputs", {}).get("unet_name"), str)]
+    if len(loaders) != 1:
+        die("--lora needs exactly one diffusion model loader (a node with `unet_name`) to attach to; this workflow has "
+            + (f"{len(loaders)}: nodes {', '.join(loaders)}" if loaders else "none")
+            + " - add the LoRA in the ComfyUI window (a LoraLoaderModelOnly on the model) and export the workflow again")
+    src, lines = [loaders[0], 0], []
+    readers = [(v, name) for v in wf.values() for name, link in v.get("inputs", {}).items() if link == src]
+    last = src
+    for nid, spec in zip(new_ids(wf, len(specs)), specs):
+        name, sep, strength = spec.rpartition(":")
+        try:
+            strength = float(strength) if sep else 1.0
+        except ValueError:                               # the colon belongs to the name
+            name, strength = spec, 1.0
+        name = (name if sep else spec).strip()
+        if not name:
+            die(f"--lora {spec!r}: give the file name as ComfyUI lists it, optionally with a strength - NAME.safetensors:0.6")
+        if "." not in Path(name).name:
+            name += ".safetensors"
+        if not math.isfinite(strength) or abs(strength) > 4:
+            die(f"--lora {spec!r}: strength {strength:g} is out of range (the usual range is 0.3 to 1.0)")
+        wf[nid] = {"class_type": "LoraLoaderModelOnly", "_meta": {"title": f"extra LoRA: {name}"},
+                   "inputs": {"lora_name": name, "strength_model": strength, "model": last}}
+        last = [nid, 0]
+        lines.append(f"one more LoRA on the model: {name} @ {strength:g} (node {nid}, right after "
+                     f"{wf[loaders[0]].get('class_type')} [{loaders[0]}])")
+    for v, name in readers:
+        v["inputs"][name] = last
+    return lines
+
+
+def save_quality(wf: dict, crf: float | None) -> list[str]:
+    """--crf N: the mp4 of each take is written with H.264 at this quality. When nothing is asked for, ComfyUI 0.37.2
+    writes at the encoder's own default, CRF 23 (from 0.39.0 its default is 18): grain, dark gradients and fine texture
+    come out softer than what was sampled, and every later step starts from that file. The inputs are the ones
+    SaveVideo's choices lead to (format.codec -> encoding -> crf); the preflight compares them with the node's
+    definition on the server that will run the job."""
+    if crf is None:
+        return []
+    if not 0 <= crf <= 51:
+        die(f"--crf {crf:g}: the H.264 range is 0 to 51 - lower is better and larger; 16 to 18 for takes that go into the cut")
+    savers = [k for k, v in wf.items() if v.get("class_type") == "SaveVideo"]
+    if not savers:
+        die("--crf sets the quality of the mp4 a video workflow writes, and this workflow has no SaveVideo node")
+    lines = []
+    for nid in savers:
+        inputs = wf[nid]["inputs"]
+        by_hand = sorted(inp for n, inp, _e in SET_TARGETS if n == nid and inp.startswith("format"))
+        if by_hand:
+            die(f"--crf and --set {nid}.{by_hand[0]} both set how node {nid} writes the file - give one of the two")
+        if inputs.get("format") == "webm":
+            die(f"--crf: node {nid} writes WebM, which has no H.264 - set its `format` to mp4 or auto first")
+        inputs.update({"format.codec": "h264", "format.codec.encoding": "re-encode",
+                       "format.codec.encoding.crf": int(crf) if float(crf).is_integer() else crf})
+        SET_TARGETS.append((nid, "format.codec.encoding.crf", False))        # so that the preflight checks them like a --set
+        lines.append(f"takes written as H.264 at CRF {crf:g} (node {nid}; without it ComfyUI 0.37.2 writes at 23, 0.39.0 and later at 18)")
+    return lines
+
+
 def literal(wf: dict, value, depth: int = 0):
     """A value as the server will see it, where that can be told without running the graph: a literal stays as it
     is; a link is followed through the nodes the official templates use to feed settings - Primitive* (its `value`),
@@ -747,6 +846,9 @@ TURBO_SHIFT = {("fl2v", 4, "1.0", True): 6.0, ("fl2v", 8, "1.0", True): 6.0, ("f
                ("fl2v", 4, "0.1", False): 12.0, ("fl2v", 8, "1.0", False): 12.0, ("ref2v", 4, "0.1", False): 12.0}
 
 
+FUSION = "turbo_fusion"      # lightx2v/Minimax-H3-Turbo-Fusion: one adapter merged from three; run at the default shift 12 / 3
+
+
 def turbo_shift(lora_name: str) -> float | None:
     m = re.search(r"minimax_h3_(fl2v|ref2v)_turbo_(\d+)step_v(\d+\.\d+)(_768p)?", lora_name.lower())
     return TURBO_SHIFT.get((m.group(1), int(m.group(2)), m.group(3), bool(m.group(4)))) if m else None
@@ -839,6 +941,15 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
                        f"form: ComfyUI skips those 51 with an error line each and applies the other 208. Either load the unpruned "
                        f"minimax_h3_fl2va_int8_convrot (34 GB) with this LoRA, or stay on the pruned weights with "
                        f"minimax_h3_fl2v_turbo_8step_v1.0_768p (all 208 layers fit; shift 6 / 3)")
+        if FUSION in low and unet:           # lightx2v Turbo Fusion comes converted twice, once per kind of weights (file headers, 2026-12-25)
+            for_pruned, on_pruned = "pruned" in low, "pruned" in unet.lower()
+            if on_pruned and not for_pruned:
+                out.append(f"{name} is the Turbo Fusion file for the unpruned weights: 51 of its 259 modules are AdaLN layers that "
+                           f"the pruned weights ({unet}) store in another form - ComfyUI skips those 51 with an error line each. "
+                           f"Use the file of the same name ending in `_pruned_comfyui` (the `pruned/` folder of the repository)")
+            elif for_pruned and not on_pruned:
+                out.append(f"{name} is the Turbo Fusion file converted for the pruned weights and {unet} is not pruned: its AdaLN "
+                           f"layers do not fit these weights - use the file without `_pruned` in its name")
     lora_nodes = {k: literals(wf, v.get("inputs", {})).get("lora_name") for k, v in wf.items() if "lora_name" in v.get("inputs", {})}
     for k, name in lora_nodes.items():                           # two distillation LoRAs in one chain
         if name not in distilled:
@@ -846,6 +957,12 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
         above = [lora_nodes[u] for u in upstream(wf, wf[k]["inputs"].get("model")) if lora_nodes.get(u) in distilled]
         if above:
             out.append(f"{name} is loaded on top of {above[0]}: two distillation LoRAs in one chain over-distil - keep one per chain")
+    beside = [(name, literals(wf, wf[k].get("inputs", {})).get("strength_model")) for k, name in lora_nodes.items()
+              if isinstance(name, str) and name not in distilled]
+    total = sum(abs(x) for _, x in beside if isinstance(x, (int, float)) and not isinstance(x, bool))
+    if distilled and len(beside) > 1 and total > 1.3 + 1e-9:
+        out.append(f"the LoRAs beside the speed-up LoRA add up to strength {total:g} ({', '.join(n for n, _ in beside)}): above "
+                   f"about 1.3 in total, small objects have come out transparent or doubled in others' tests - lower them")
     classes = {v.get("class_type") for v in wf.values()}
     if "MiniMaxLowVRAMAttention" in classes and classes & {"PathchSageAttentionKJ", "MiniMaxH3MemoryEfficientSageAttentionPatch"}:
         out.append("MiniMaxLowVRAMAttention and a Sage attention patch are both in the model chain: this pairing has been measured at "
@@ -861,7 +978,7 @@ def advice(wf: dict, ratio: str | None) -> list[str]:
     for name in distilled:
         low = name.lower()
         if "minimax_h3" in low and "turbo" in low:
-            if px >= 1344 * 768 * 0.9 and "768p" not in low:
+            if px >= 1344 * 768 * 0.9 and "768p" not in low and FUSION not in low:      # Fusion names carry no resolution tier
                 out.append(f"{name} is the 544p-tier Turbo LoRA and the canvas is {canvas['width']}x{canvas['height']}: at 768p use the "
                            f"file with `_768p_` in its name (slower and softer otherwise)")
             want = 4 if "4step" in low else 8 if "8step" in low else None
@@ -1199,6 +1316,54 @@ def combo_choices(spec):
     return None
 
 
+DYNAMIC_COMBO = "COMFY_DYNAMICCOMBO_V3"
+
+
+def nested_problems(where: str, name: str, spec, inputs: dict) -> list[str]:
+    """A choice that brings further inputs with it (SaveVideo: format -> codec -> encoding -> crf). In the API format
+    they are written flat - `format`, `format.codec`, `format.codec.encoding`, `format.codec.encoding.crf` - and the
+    server reads only the ones the choices made lead to: anything else under that name is dropped without a word,
+    and the job runs with the default (a CRF that was never applied). Asked only about inputs this command line set."""
+    out: list[str] = []
+    plain = isinstance(spec, (list, tuple)) and spec and (isinstance(spec[0], list) or spec[0] in ("COMBO", "INT", "FLOAT", "STRING", "BOOLEAN"))
+    if plain:                                             # an older SaveVideo, or a dot typed into an ordinary input's name
+        return [f"{where}: {key} is read by nothing - on this server `{name}` is an ordinary input that brings no further "
+                f"inputs with it. ComfyUI drops such an input without a word" for key in inputs if key.startswith(name + ".")]
+    seen: dict[str, tuple[object, list[str]]] = {}        # path of a choice -> (what is chosen, the inputs it brings)
+
+    def walk(path: str, sp) -> None:
+        if not (isinstance(sp, (list, tuple)) and len(sp) > 1 and sp[0] == DYNAMIC_COMBO and isinstance(sp[1], dict)):
+            return
+        options = [o for o in sp[1].get("options") or [] if isinstance(o, dict)]
+        chosen = inputs.get(path)
+        if chosen is None or isinstance(chosen, (list, dict)):
+            return
+        hit = next((o for o in options if o.get("key") == chosen), None)
+        if hit is None:
+            seen[path] = (chosen, [])
+            out.append(f"{where}: {path} = {chosen!r} is not one of its choices {[o.get('key') for o in options]}")
+            return
+        below = hit.get("inputs") or {}
+        seen[path] = (chosen, [f"{path}.{x}" for kind in ("required", "optional") for x in (below.get(kind) or {})])
+        for kind in ("required", "optional"):
+            for sub, sub_spec in (below.get(kind) or {}).items():
+                if kind == "required" and f"{path}.{sub}" not in inputs:
+                    out.append(f"{where}: {path} = {chosen!r} needs the input {path}.{sub} as well - add --set <node>.{path}.{sub}=...")
+                walk(f"{path}.{sub}", sub_spec)
+
+    walk(name, spec)
+    valid = {name} | {x for _c, names in seen.values() for x in names}
+    for key in inputs:
+        if not key.startswith(name + ".") or key in valid or not seen:
+            continue
+        parent = max((x for x in seen if key.startswith(x + ".")), key=len, default=name)
+        chosen, offers = seen.get(parent, (inputs.get(parent), []))
+        out.append(f"{where}: {key} is read by nothing - {parent} = {chosen!r} brings "
+                   + (f"only {', '.join(offers)}" if offers else "no further inputs")
+                   + ". ComfyUI drops such an input without a word and runs with the default")
+    return out
+
+
 def h3_node_problems(where: str, cls: str, inputs: dict) -> list[str]:
     """What can be said about one MiniMax H3 node without asking a server: reference keys, labels, frame grid, sizes."""
     errors: list[str] = []
@@ -1320,8 +1485,9 @@ def live_nodes(wf: dict, info: dict) -> set[str] | None:
 def preflight(server: str, wf: dict, media: dict) -> list[str]:
     info = get_json(server, "/object_info")
     if not isinstance(info, dict) or not info:
-        return [f"could not read {server}/object_info - is ComfyUI running?"]
+        return [f"could not read {api_url(server, '/object_info')} - is ComfyUI running?"]
     errors = []
+    touched = {(n, inp.split(".")[0]) for n, inp, _existed in SET_TARGETS}
     # ComfyUI wants every node's class to exist, but looks at the inputs only of output nodes and what feeds them:
     # what --media disconnected (a template's own example pictures, the formula that computed the length) is ignored
     live = live_nodes(wf, info)
@@ -1362,6 +1528,9 @@ def preflight(server: str, wf: dict, media: dict) -> list[str]:
                 same = [c for c in choices if str(c) == str(val)]        # e.g. 22 where the node lists "22"
                 errors.append(f"{where}: {name} = {val!r} is not one of the node's choices {list(choices)[:8]}"
                               + (f" - it has to be written as the text {same[0]!r} (in JSON: \"{same[0]}\")" if same else ""))
+        for name in list(req) + list(opt):          # only what this command line set: the file is taken as it was exported
+            if (nid, name) in touched:
+                errors += nested_problems(where, name, req.get(name) or opt.get(name), inputs)
         errors += h3_node_problems(where, cls, inputs)
     for nid, inp, _existed in SET_TARGETS:
         cls = wf.get(nid, {}).get("class_type")
@@ -1716,6 +1885,14 @@ def main():
     ap.add_argument("--server", default="http://127.0.0.1:8188")
     ap.add_argument("--set", action="append", default=[], help="node_id.input=value (value may be @file)")
     ap.add_argument("--set-title", action="append", default=[], help='"Node title".input=value')
+    ap.add_argument("--lora", action="append", default=[], metavar="FILE[:STRENGTH]",
+                    help="one more LoRA on the model, beside whatever the workflow loads already (a style or character LoRA "
+                         "next to the speed-up LoRA): the file name as ComfyUI lists it, strength 1.0 unless given - "
+                         "--lora h3-realism-people-t2v-i2v-r2v.safetensors:0.5. Repeatable. To swap the speed-up LoRA itself, "
+                         "--set its lora_name instead")
+    ap.add_argument("--crf", type=float, metavar="N",
+                    help="write each take's mp4 with H.264 at this quality (lower = better and larger; 16 for takes that go "
+                         "into the cut). Without it ComfyUI 0.37.2 writes at CRF 23, and 0.39.0 and later at 18")
     ap.add_argument("--batch", type=int, default=1, help="number of seeds to queue (抽卡)")
     ap.add_argument("--seed", type=int, help="first seed; default keeps the workflow's seed")
     ap.add_argument("--out", help="folder for the takes; default with --media: takes/<name of the prompts folder>/<segment>")
@@ -1724,7 +1901,7 @@ def main():
     ap.add_argument("--poll", type=float, default=20.0,
                     help="seconds between status polls (polling mid-sample stalls the sampler 18-43 s, keep >= 20)")
     ap.add_argument("--timeout", type=float, default=7200.0, help="seconds to wait for one take")
-    ap.add_argument("--free-every", type=int, default=0, help="POST /free (unload models, free memory) after every N runs; 0 = never")
+    ap.add_argument("--free-every", type=int, default=0, help="POST /api/free (unload models, free memory) after every N runs; 0 = never")
     ap.add_argument("--no-preflight", action="store_true")
     ap.add_argument("--preflight-only", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="print the batch (what is new / resumable / already done) and stop")
@@ -1770,6 +1947,8 @@ def main():
             wiring = apply_media(wf, Path(a.media), a.server, media, do_upload=not offline, node_id=a.h3_node, anchor=a.anchor)
         apply_sets(wf, a.set, a.server, media, do_upload=not offline)
         apply_sets(wf, a.set_title, a.server, media, do_upload=not offline, by_title=True)
+        wiring += add_loras(wf, a.lora)
+        wiring += save_quality(wf, a.crf)
         if a.from_latent:                            # before the frame pictures are compared with the canvas
             line = adopt_kept_canvas(wf, Path(a.from_latent), a.h3_node)
             if line:
@@ -1826,6 +2005,7 @@ def main():
         return
 
     out = Path(a.out)
+    extra = [f"--lora {x}" for x in a.lora] + ([f"--crf {a.crf:g}"] if a.crf is not None else [])     # as typed, for the records
     plan = []
     for i in range(a.batch):
         seed = base_seed + i
@@ -1975,7 +2155,7 @@ def main():
             # what the take is made from is known before it runs: it goes into the handle too, so that the result can be
             # collected later from the take folder alone (--collect) and still get its full record
             base = {"seed": seed, "fingerprint": fp, "steps": steps, "workflow": str(a.workflow), "comfyui_version": version,
-                    "overrides": a.set + a.set_title, "media_sha256": media, "inputs_sha": inputs_sha, "frames": frames, "pixels": pixels,
+                    "overrides": a.set + a.set_title + extra, "media_sha256": media, "inputs_sha": inputs_sha, "frames": frames, "pixels": pixels,
                     "first_pass": first_pass_signature(view)}
             if any(str(v.get("class_type", "")).startswith(SECOND_PASS[:4]) for v in view.values()):
                 base["second_pass"] = True                  # a refine: enlarged and sampled again after the first pass
@@ -1988,7 +2168,7 @@ def main():
                 base["media_json"] = str(meta_in.get("copied_from") or a.media)
                 if meta_in.get("opens_from"):
                     base["opens_from"] = meta_in["opens_from"]
-            log_row = {"tag": a.tag, "workflow": Path(a.workflow).name, "overrides": " ".join(a.set + a.set_title),
+            log_row = {"tag": a.tag, "workflow": Path(a.workflow).name, "overrides": " ".join(a.set + a.set_title + extra),
                        "frames": frames, "pixels": pixels, "settings": "; ".join(settings_summary(view))} if a.log else None
             if pid is None:
                 archive_previous(dest)

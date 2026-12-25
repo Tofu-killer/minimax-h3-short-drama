@@ -71,7 +71,7 @@ qc_dialogue.py（逐 take 台词把关）→ 精修 → make_edl.py → retime_s
 
 许可陷阱：MMAudio、F5-TTS 权重 CC-BY-NC；Fish S2-Pro 为 Research License；Fish Audio Drama 3 表演最强但 int4 也要 22 GB、商用限年收入 < 50 万美元——不在本机跑。
 
-**显存纪律**：音频模型（5–17 GB）不能和 H3 同驻。TTS / 变声 / 分离 / 改嘴开始前先让 ComfyUI `/free`，整批做完再回去生成；`faster-whisper` 默认跑 CPU 就是为了不抢显存。
+**显存纪律**：音频模型（5–17 GB）不能和 H3 同驻。TTS / 变声 / 分离 / 改嘴开始前先让 ComfyUI `/api/free`（`comfy_submit.py --free-every 1` 会在每个任务后发），整批做完再回去生成；`faster-whisper` 默认跑 CPU 就是为了不抢显存。
 
 ## 6. 没验证的（样片阶段各做一次 A/B）
 

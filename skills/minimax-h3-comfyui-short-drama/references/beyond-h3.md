@@ -8,7 +8,7 @@
 
 ## 0b. 换模型之前：H3 自己还有几种修法（社区节点；读文档和源码整理，**都没有在这套流程里执行过**）
 
-下面几样都留在 H3 里，用的是同一份权重、同一条 take 的 latent，所以不用去适配另一个模型的画风和声音。前四样来自 `WASasquatch/was-node-suite-comfyui`（装机量很大的节点包，2026-11-19 的版本里有三十多个 H3 节点；它自己没有必装依赖，README 写的要求是 ComfyUI ≥ 0.14），第五样是论文项目 `code-video-model/CodeVideoModel` 的做法。
+下面几样都留在 H3 里，用的是同一份权重、同一条 take 的 latent，所以不用去适配另一个模型的画风和声音。前四样来自 `WASasquatch/was-node-suite-comfyui`（装机量很大的节点包，2026-11-19 的版本里有三十多个 H3 节点；它自己没有必装依赖，README 写的要求是 ComfyUI ≥ 0.14），第五样是论文项目 `code-video-model/CodeVideoModel` 的做法，后两样是 2026-12 新出的：`WASasquatch/ramp-comfyui`（MIT，README 写的要求是 ComfyUI ≥ 0.35）和官方新模板 `video_minimax_h3_character_swap` 用的换人 LoRA。
 
 | 问题 | 留在 H3 里的做法 | 节点与关键参数 | 备注 |
 |------|------------------|----------------|------|
@@ -17,6 +17,8 @@
 | 快动作糊成一片 | 把快的部分放慢 → 重画 → 恢复原来的时序 | `H3 De-RoPE Stretch`（`strength 0.5`，采样步数 = 一采步数 × 这个值：8 步的片子用 4 步）→ 采样 → `H3 De-RoPE Refine` → `H3 De-RoPE Recover` | 只动运动最快的那部分帧，平静的片段原样通过 |
 | 长段或二采显存不够 | 注意力按头、按 token 分块算 | `H3 Low VRAM`：`head_chunks 4`（56 个头每次算 14 个）、`query_chunks 4`、`token_slice 8192`；作者写明结果相同、只是更省 | 和 KJNodes 的 `MiniMax H3 Low VRAM Attention` / `Chunk FeedForward` 是同一类做法，二选一 |
 | 运镜和走位要照预演来 | 一段布局视频（白模、Three.js、手机拍的走位）只在**前 1/4 的步数**里当参考，之后去掉 | 两个 `MiniMaxH3ReferenceToVideo`：A 接外观参考图 + `ref_videos.ref_video_0`（`LoadVideo` → `GetVideoComponents` 的帧，24 fps、2–15 s），B 只接外观参考图；`ConditioningSetTimestepRange` 把 A 限在 0–0.25、B 限在 0.25–1，`ConditioningCombine` 合起来接引导器 | 原项目是 20 步里前 5 步带布局视频（960×544、5 s、shift 12 / 3），提示词用自然语言；早期的步数定构图和运动，后面的步数定质感，所以白模的灰色外观不会带进成片。这种接法在真实的 0.37.2 上通过了服务器校验，并用微型随机权重模型实际执行到出片（带一段参考视频的条件、分时段的两路条件都跑得通；真模型下的效果没有看过）；`--media` 不认两个条件节点，要手工搭 |
+| 某一张参考压不住或压过头（脸守不住、场景图抢了人物、布局视频管得太死） | 给每个参考单独设注意力强度 | `RAMP Reference (H3)`：`reference` + `index` 按提示词里的标签点名（`<Picture 1>`、`<Video 2>`、`<Audio 1>`）；`strength` 0 = 当它不存在、1.0 = 原样、大于 1 加强（作者的图里到 4.0 画面仍连贯，过了 16 动作开始坏）；`late_strength` = 最后一步的强度，中间线性过渡（布局视频前重后轻就用它）；几个参考用 `ramp` 串起来 → `Apply RAMP (H3)` 接在模型加载和采样器之间（`scale share`；`full_at` 角色图 0.25、参考视频 1.0）。条件节点照常搭，不用改 | 所有强度都是 1.0 的那些步直接走模型自己的注意力，结果和不装时逐位相同（包里有这条测试）。强度只管「看多少」，不管模型从参考里读什么。作者的 4090 上带锚的一步慢约 25%（int8 注意力 + Sage，896×512 × 73 帧）。接在 LoRA 开关之后、导出一份再用 |
+| 动作要照一段现成的视频来、人换成自己的角色（舞蹈、打斗、复刻走位） | 参考视频管动作和节奏，一张人像管「换成谁」，外加一个专门的 LoRA | `MiniMaxH3ReferenceToVideo`：`ref_videos.ref_video_0` 接源视频的帧（`LoadVideo` → `GetVideoComponents`）、`ref_images` 接替换角色的清晰人像；`LoraLoaderModelOnly` 挂 `h3_character_swap_v1.5.safetensors` 1.0（HF `akatz-ai/MiniMax-H3-Character-Swap-LoRA`，155 MB）。官方模板的要求：画布和时长照 24 fps 的源视频设；源视频是**一个连续镜头**；衣服只认一个来源（视频里的或人像里的）；4–15 s。LoRA 作者自己测过的配方：`ref2va_pruned_int8` + 本 LoRA 1.0 + **FL2V** 8 步 v1.0 768p 的 Turbo 1.0、8 步、CFG 1、`er_sde` / `normal`、shift 12 / 3 | **声音是重新生成的**，源视频的原声不带过来（LoRA 作者自己的工具是导出时把原声贴回去）——有台词的段要么先音后画，要么后期换回原声。作者自述「身份、源时序、表情、遮挡和切镜仍会漂」。官方模板里的滑窗和放大节点要 ComfyUI ≥ 0.48，0.37.2 上打不开，要照上面的接法自己搭；作者的配方把 FL2V 的 Turbo 挂在 Ref2VA 底模上，`comfy_submit.py` 的预览会对这一点给出 advice（它不知道这是换人的配方）。**还没有附带的工作流**，等测试环境恢复后补 |
 
 同一个节点包里还有：一个节点管多段的导演台（`MiniMax H3 Conditioning` + 时间线窗口，九种段间接法，其中有「硬切但声音延续」和「硬切、从上一段抽几帧当演员参考」）、把编码好的参考存成文件反复用（RefMod）、从第 N 段重跑（`H3 Save Clip` / `H3 Load Clip`）、分瓦片精修任意长度的片子（`H3 Tiles`、`H3 Upscale Video`）、只给声音挂 LoRA（`H3 Sound LoRA`）。本流程的脚本不依赖它们；用了其中哪一样，先在一段 5 s 的片子上验证再用到正片。
 
@@ -27,7 +29,7 @@
 | 快速动作 / 打斗 / 舞蹈 | **Wan-Animate-2**（驱动视频决定动作；`WanAnimate2ToVideo`，模板 `video_wan_animate2`） | SCAIL-2（`WanSCAILToVideo`，动画 / 换人）；无驱动视频时 Wan 2.2 I2V 20 步 | 角色参考用同一张角色卡；驱动视频自拍或取素材并重采到 16–24 fps、景别与参考图一致；`wan_animate_2_int8_convrot`，832×480，81 帧一段，lcm 6 步，CFG 1，shift 5；text_1 只写「人物外观 + 背景」，动作写 text_2；续接接 `continue_motion` 与 `video_frame_offset` | 480p–720p 要超分；无声、无对白，音效后配 |
 | 明确运镜（推拉摇、环绕） | **Wan 2.2 Fun Camera**：H3 首帧 + `WanCameraEmbedding` 预设（Static / Pan 四向 / Zoom In·Out / 顺逆时针 + speed）→ `WanCameraImageToVideo`，`wan2.2_fun_camera_{high,low}_noise_14B_fp8_scaled` | ATI / WanMove 画轨迹；LTX-2 19B 运镜 LoRA | 一镜一个预设；4 步蒸馏会损失动态，运镜镜头优先 20 步档 | 16 fps、5 s、无声 |
 | 特效（能量、粒子、变身） | **Wan-Alpha**（模板 `video_wan2.1_alpha_t2v_14B`，RGBA 透明层）后期叠到 H3 画面 | VACE 遮罩重绘；Bernini-R 带参考编辑 | 特效与表演分层：H3 管人物与声音，特效层单独生成 | 多一步合成 |
-| 长镜头 > 15 s | 有对白：核心 `MiniMaxH3ContextWindows`（≥ 0.44；124 / 39 / pyramid）与现有 Motion-Context 路线 A/B；再测 LTX-2.5（单次到 20 s） | 无对白：Wan 2.2 + SVI 2.0 Pro（每段 81 帧、换种子、锚点固定为首帧） | 分块估时：块数 = ⌈(总帧 − 重叠) / (窗口 − 重叠)⌉，重叠区算两遍；带参考 / 引导的窗口几乎不漂，纯 I2V 分块会漂 | LTX 中文对白未验证；SVI 易慢动作 |
+| 长镜头 > 15 s | 有对白：核心 `MiniMaxH3ContextWindows`（≥ 0.44；124 / 39 / pyramid；≥ 0.48 还有逐窗接续的 `sequential_steps`，见 `continuity-long-video.md` §3 第 6b 条）与现有 Motion-Context 路线 A/B；再测 LTX-2.5（单次到 20 s） | 无对白：Wan 2.2 + SVI 2.0 Pro（每段 81 帧、换种子、锚点固定为首帧） | 分块估时：块数 = ⌈(总帧 − 重叠) / (窗口 − 重叠)⌉，重叠区算两遍；带参考 / 引导的窗口几乎不漂，纯 I2V 分块会漂 | LTX 中文对白未验证；SVI 易慢动作 |
 | 精确口型 / 现成配音 | **InfiniteTalk**（`WanInfiniteTalkToVideo`：length 81、motion_frame_count 9、6 步、CFG 1、25 fps、`wav2vec2-chinese-base_fp16`；配音先做人声分离）；对已出的 H3 片段补口型用 kijai 的 V2V 版（4 步、shift 11、start_step 2） | LTX-2.5 A2V（冻结音频 latent、成片直接封装原波形）；Wan 2.2 S2V；H3 自己的音频锁节点（见 `quality-pipeline.md`） | 双人镜画遮罩各接一路音频；每多 3.24 s 接一个 Extend 组 | 480p 起步需超分；V2V 的运镜与原片不完全一致 |
 | 换装 / 换道具 / 去穿帮 | **Bernini-R** rv2v（`BerniniConditioning`，关 Turbo 跑 40 步） | VACE 遮罩重绘；LanPaint（H3 自身局部重绘） | 只改问题区域，不重抽整段 | 81 帧一段 |
 | 段缝跳变、不想重生成 | **VACE Joiner**（`stuttlepress/ComfyUI-Wan-VACE-Video-Joiner`，MIT）：在任意来源的两段之间重生成过渡帧 | 硬切 + 剪辑单里的 `l_cut`（现方案，`mix_episode.py`） | 片段先降到 16 fps、分辨率取 16 的倍数，过渡帧生成后插帧回 24 fps，接 KJNodes `ColorMatch` | 过渡段无原生音频，音频照旧交叉淡化 |
@@ -50,7 +52,7 @@
 - **拼表式参考的版式**（LTX Ingredients）：黑底或白底、一个元素一个面板、不放文字、重要元素面板更大。
 - **终处理链用核心节点**：插帧 `FrameInterpolationModelLoader` + `FrameInterpolate`（`film_net_fp16` 或 `rife_v4.26`，放 `models/frame_interpolation/`，HF `Comfy-Org/Frame-Interpolation`（旧名 `frame_interpolation` 会跳转过来））；像素超分 RelayVSR ×2（`relayvsr_x2_lightx2v_int8_convrot` + `relayvsr_flash_vae_x2_fp32`，1 步、CFG 1，需 ComfyUI ≥ 0.45，×2 与 ×4 权重不混用）；无对白的漫剧 / 远景镜头可用 Wan 2.2 低噪 4 步 denoise 0.25 精修。
 - **识别短语的生成模板**（Animate-2 官方）：让 LLM 只写「人物外观描述 + 背景描述」，不写动作。
-- **排错**：文本编码后卸载编码器再采样；最后一步 OOM 先换分块解码；`POST /free` 返回空 body 属正常；`torch.compile` 首跑显存暴涨时清 `C:\Users\<用户>\.triton` 与 `AppData\Local\Temp\torchinductor_<用户>`。
+- **排错**：文本编码后卸载编码器再采样；最后一步 OOM 先换分块解码；`POST /api/free` 返回空 body 属正常；`torch.compile` 首跑显存暴涨时清 `C:\Users\<用户>\.triton` 与 `AppData\Local\Temp\torchinductor_<用户>`。
 
 ## 4. 云端模型何时值得花钱
 

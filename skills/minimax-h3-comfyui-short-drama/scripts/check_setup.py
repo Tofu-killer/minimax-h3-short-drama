@@ -4,7 +4,7 @@
     python check_setup.py                                        # the server at http://127.0.0.1:8188
     python check_setup.py --server http://127.0.0.1:8188 --json logs/setup.json
 
-It reads /system_stats and /object_info and reports
+It reads /api/system_stats and /api/object_info and reports
   * ComfyUI, Python and PyTorch versions, the start-up flags, the GPU and its memory, system memory
   * settings that cost speed before a single job is queued: a PyTorch build older than CUDA 13 (the fast int8
     kernels are not used), start-up flags that change how models are loaded, package versions ComfyUI asked for
@@ -27,6 +27,7 @@ import json
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -67,9 +68,23 @@ def _utf8_console() -> None:
             pass
 
 
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_local(server: str) -> bool:
+    host = (urllib.parse.urlparse(server).hostname or "").lower()
+    return host in ("localhost", "::1") or host.startswith(("127.", "10.", "192.168.")) or \
+        (host.startswith("172.") and host.split(".")[1].isdigit() and 16 <= int(host.split(".")[1]) <= 31)
+
+
 def get_json(server: str, path: str, timeout: float = 60.0):
+    """Routes are asked under /api (served by every ComfyUI that can run H3; from 0.50.0 the spelling without the
+    prefix is deprecated). A server on this machine or the LAN is reached directly, past any system proxy."""
+    base = server.rstrip("/")
+    base = base[:-4] if base.endswith("/api") else base
+    opener = _DIRECT.open if _is_local(server) else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(server.rstrip("/") + path, timeout=timeout) as r:
+        with opener(base + "/api" + path, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, ConnectionError, OSError):
         return None
@@ -174,7 +189,7 @@ def main():
 
     info = get_json(a.server, "/object_info", timeout=120)
     if not isinstance(info, dict) or not info:
-        print("could not read /object_info from the server - is it still starting?")
+        print("could not read /api/object_info from the server - is it still starting?")
         sys.exit(2)
     manifest = {}
     try:

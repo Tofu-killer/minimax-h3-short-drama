@@ -7,6 +7,8 @@
 | 症状 | 最常见原因 | 修法 |
 |------|-----------|------|
 | 控制台刷 51 行 `ERROR lora diffusion_model.blocks.N.adaln_proj.linear.weight shape '[96768, 8]' is invalid for input of size 260112384`（最后一行是 `final_layer`；任务照常跑完，不会中断） | FL2V 8 步 **v1.2** 的 LoRA 挂在了 `pruned` 底模上：它多改的 51 个时间调制层在 `pruned` 底模里是另一种存法，被逐个跳过，只有 208 个模块生效 | 换成 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16` + shift 6 / 3（附带的 `h3_fl2va*.api.json`）；正常时控制台是一行 `… 208 patches attached`、没有 `ERROR lora` |
+| 同样的 51 行 `ERROR lora … adaln_proj …`，挂的是 Turbo Fusion | 用了不带 `pruned` 的那套 Fusion 文件：它的时间调制层是按完整底模存的，`pruned` 底模上对不上，被逐个跳过 | 换成仓库 `pruned/` 目录里同名、以 `_pruned_comfyui` 结尾的文件（`local-stack-and-acceleration.md` §2）；`comfy_submit.py` 的预览会提前指出这种配错 |
+| 存下来的片段比采样出来的软一层：颗粒被抹平、暗部渐变出色带，放大或调色之后更明显 | ComfyUI 0.37.2 的 `SaveVideo` 在 `auto` 下用编码器自己的默认质量（H.264 CRF 23）；0.39.0 起默认才是 18。成片阶段 `mix_episode.py` 用的是 CRF 16，损失出在片段这一步 | 要进成片的片段提交时加 `--crf 16`（`comfy_submit.py`，文件大约大 2–4 倍）；已经出好的片段不用重采：精修从留下的 latent 起步（`quality-pipeline.md` §2），不经过这个 mp4 |
 | 背景横向拖影、颗粒 | 4 步 Turbo + 大动态；544p LoRA 跑 768p；shift 和 LoRA 的版本不配（FL2V v1.0 的 768p 版要 6/3，v1.2 和 Ref2V 用默认的 12/3） | 改 8 步 `_768p_` 版 LoRA，shift 按 `comfyui-nodes.md` §1 的版本表；`comfy_submit.py` 的预览会指出不配的情况；大动态镜头拆短 |
 | 皮肤塑料/油腻、笑容夸张 | 步数 > 8 或 LoRA 强度 > 1；Ref2VA 多参考；表情词抽象 | 强度 0.8–0.95；表情写具体（`confident half-smile, lips closed`）；二采去油或 Ref-Patch |
 | 双眼发光、面部变形 | 多参考图职责冲突；参考图小脸；长段 15 s | 一职责一图；脸占画面 ≥ 1/3 的正面图；段压到 ≤ 10 s |
@@ -38,6 +40,8 @@
 | 症状 | 原因 | 修法 |
 |------|------|------|
 | 某几步突然慢 3–17× | 4090 单段 > 328 帧（345 帧触发） | 段长 ≤ 328 帧；1280 宽改 1216 |
+| 某一步突然停几分钟又自己恢复：GPU 占用 100%、功耗只有约 100 W，任务管理器的「共享 GPU 内存」多出几百 MB | Windows 上显存刚好占满时 DynamicVRAM 的停顿（`WASasquatch/ramp-comfyui` 作者在 4090 上的记录：一次 4 分钟，一次 18 分钟） | 启动 ComfyUI 时加 `--vram-headroom 1`（他四次里四次没再出现；`--reserve-vram` 不管用）。本流程没有复现过，试完把结果记进 `logs/machine-notes.md` |
+| 给 `SaveVideo` 设了 CRF，文件大小没变 | 只写了 `format.codec.encoding.crf`，没有同时把 `format.codec` 设成 `h264`、`format.codec.encoding` 设成 `re-encode`：服务器只读「选项带出来的」那几个输入，其余不报错直接丢掉 | 用 `--crf N`（三项一起设）；自己用 `--set` 写时，连着服务器的预检会报 `… is read by nothing` |
 | VAE 解码出格子 | tile > 256 | 保持 256 |
 | 右 / 下边缘色条 | 二采 latent 宽高为奇数 | 像素 32 倍数且 latent 偶数 |
 | 重噪二采花屏 | stock `AddNoise` 对 CONST 流二次缩放 | rockerBOO `MiniMaxH3AddNoise` |
@@ -49,11 +53,11 @@
 
 ## C. 组合禁忌（不要同时做）
 
-- 两个蒸馏 LoRA（Turbo + PDD / FastH3 / Hyperflow / DMAD）叠加 → 过蒸馏。
+- 两个蒸馏 LoRA（Turbo + PDD / FastH3 / Hyperflow / DMAD）叠加 → 过蒸馏。Turbo Fusion 本身是 lightx2v Turbo + Pika Flex + Larry v4 合并出来的，再叠其中任何一个也算。
 - VDN / PDD 的量化权重 + 另一个加速 LoRA → 这些权重已折叠蒸馏。
 - SageAttention + `MiniMaxLowVRAMAttention`。
 - 原生 `ModelAttentionBackend(comfy kitchen)` + FeiHou 流式块模式。
-- 精修档开 Spectrum / BlockSparse / FirstBlockCache / TE-Speed 等有损加速。
+- 精修档开 Spectrum / BlockSparse / FirstBlockCache / ForecastCache / TE-Speed 等有损加速；两种跳步缓存同开。
 - 一个镜头内多个运镜；一个镜头内两人说话；一段内给角色换装。
 - Image-VAE（单帧图专用）用于视频解码。
 - 删除节点来「关掉」功能（后面想用找不回）→ 用旁路 / Fast Groups Bypasser。

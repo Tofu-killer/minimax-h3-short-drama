@@ -50,6 +50,7 @@ EXTERNAL = {
     "--cache-lru", "--cache-classic", "--cache-ram", "--disable-async-offload", "--front-end-version", "--enable-manager",
     "--output-directory", "--input-directory", "--user-directory", "--extra-model-paths-config", "--verbose", "--dont-print-server",
     "--disable-xformers", "--use-quad-cross-attention", "--mmap-torch-files", "--disable-mmap", "--supports-fp8-compute",
+    "--vram-headroom",
     # pip / uv / git / npx / huggingface / other tools
     "--skill", "--index-url", "--extra-index-url", "--local-dir", "--depth", "--filter", "--upgrade", "--no-deps", "--pre", "--target",
     "--model_filename", "--output_dir", "--output_format", "--include", "--exclude", "--resume-download", "--no-cache-dir",
@@ -186,6 +187,9 @@ def check_sets() -> None:
             line = text.count("\n", 0, m.start()) + 1
             if nid not in ids:
                 bad.append(f"{doc.relative_to(SKILL)}:{line}: --set {nid}.{inp}: no shipped workflow has a node {nid}")
+            elif "." in inp and any(inp.split(".")[0] in have for have in ids[nid].values()):
+                continue          # an input under a choice (92.format.codec.encoding.crf): the choice itself is in the file;
+                                  # which names it leads to is the server's definition - selfcheck.py holds SaveVideo's
             elif not any(inp in have for have in ids[nid].values()) and inp.split(".")[0] not in OPTIONAL_INPUTS:
                 have = sorted(set().union(*ids[nid].values()))
                 bad.append(f"{doc.relative_to(SKILL)}:{line}: --set {nid}.{inp}: node {nid} has no input `{inp}` in any shipped workflow "

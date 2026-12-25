@@ -33,13 +33,14 @@
 `UNETLoader(int8_convrot)` → `LoraLoaderModelOnly(lightx2v *_turbo_8step_v1.1*_comfyui_bf16, 1.0)` → KJ `PathchSageAttentionKJ(auto)`（KJNodes 里这个节点名本身就拼成 Pathch，搜节点时照这个拼） → KJ `MiniMaxH3MemoryEfficientSageAttentionPatch` → `MiniMaxH3SigmaShift` → Guider。先全关跑一次基线，再逐个开，一次只改一个变量。同 seed 同参数重跑会命中 ComfyUI 结果缓存秒出，计时与对比用 seed+1。
 
 - **int8_convrot 底模上挂 LoRA**：官方模板用 ComfyUI 自带的 `LoraLoaderModelOnly`，第一次照它来就行。「合并进权重，还是运行时另挂一条分支（bypass）」是社区节点才有的选项：Larryvrh `ComfyUI-MiniMax-H3-Turbo` 的 `low_vram` 开关（开 = 合并）、cicalooo `ComfyUI-H3-PowerLoraStack` 的 `quantized_layers=auto`（运行时低秩分支；多 LoRA 时视频风格 LoRA 的 audio 模态缩到 0–0.25）。两边的说法相反——一说合并往返会注入约 1.5% 的权重噪声、而 H3 LoRA 的改动量只有 0.01–0.08%，所以运行时分支更锐；另一位在 3090 上测到合并快 25%、近景皮肤更干净。装了这类节点就两种各跑一次、seed+1 对比，以自己机器的结果为准；没装就不用管。装 LoRA 后日志里要能看到 `… 208 patches attached.`（看不到、或者数字不是 208，说明 LoRA 没挂全；这一行只在默认的 DynamicVRAM 加载路径下打印，条件见 `comfyui-nodes.md` §1「LoRA 和底模对不对得上」）。
-- 8 步 Turbo 上叠风格 / 运镜 LoRA，**额外 LoRA 强度之和 ≤ 1.3**（0.6+0.3+0.4 实心；0.8+0.5+0.6 小物件透明重影）。
+- 8 步 Turbo 上叠风格 / 运镜 LoRA，**额外 LoRA 强度之和 ≤ 1.3**（0.6+0.3+0.4 实心；0.8+0.5+0.6 小物件透明重影）。附带的工作流只有 Turbo 一个 LoRA 位，再加别的 LoRA 不用改图：`comfy_submit.py … --lora <文件名>:<强度>`（可以写多次），脚本把它接在底模加载节点后面，Turbo 开着关着、一采和二采都带着它；预览里多一行 `one more LoRA on the model: …`，强度加起来超过 1.3 会有一条 advice。要换掉 Turbo 本身则是 `--set 145.lora_name=…`。
 
 ## 2. 推荐组合（RTX 4090 24 GB，Ref2VA 短剧）
 
 ### 草稿档（两档：快速预览 ≤ 2–3 min / 条；同构图草稿预计 5–10 min / 条，没有实测）
 - 权重：`ref2va_pruned_int8_convrot`（或 fl2va）+ `qwen3vl_32b_minimax_h3_nvfp4_awq` + int8 视频 VAE + fp32 音频 VAE
 - LoRA：`minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16` 强度 1.0（抽卡可降 `ref2v_turbo_4step_v1.0_768p`；声音不稳降 0.75）
+- 可选对比（2026-12 的新文件，**没有在这套流程里跑过**）：`lightx2v/Minimax-H3-Turbo-Fusion`——把 LightX2V 最新的 Ref2VA 蒸馏（×1.0）、Pika Ref2VA Flex（×0.4）、Larry Turbo v4 EMA（×0.4）合并成的一个 LoRA，有 4 步和 8 步两套，Euler、shift 12 / 3。在 `pruned` 底模上**只能用它 `pruned/` 目录里的文件**：`minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors`（5.2 GB）或 `…_8step_v1.0_lite_r32_pruned_comfyui.safetensors`（0.8 GB，作者说它保留了完整版 97.8% 的谱能量——权重上的数，不是画面上的）。文件头里写着它对应的底模及其 sha256，和本流程的 Ref2VA 底模是同一个；不带 `pruned` 的那套有 51 个时间调制层对不上，会像 FL2V v1.2 那样被逐个跳过（预览会提醒）。用法是**换掉** Turbo，不是叠上去：`--set 145.lora_name=<那个文件名>`。它里面有 Larry v4，续接链上不用（`continuity-long-video.md` §4）。要不要换，拿同一段、同一个 seed 和 8 步 v1.1 各出一条，比脸、口型和纹理再定。
 - 采样：8 步，`euler` + `simple`（Turbo LoRA 作者 lightx2v 的示例工作流和说明用的就是它；Comfy 官方模板的 `res_multistep` + `simple` 也能跑，想换就拿同一段、seed+1 比一次），CFG 1.0（用 `BasicGuider`，本来就没有 CFG 分支）；shift：12 / 3 是模型默认值，Ref2V 的 LoRA 用它，接不接 `MiniMaxH3SigmaShift` 一样；FL2V 的 v1.0 768p 版（本流程 FL2V 的默认）要用这个节点改成 6 / 3，那时**调度器的 `model` 也要接它的输出**（各版本的值见 `comfyui-nodes.md` §1）
 - 注意力：KJ Sage 两节点；**不接** `MiniMaxLowVRAMAttention`（与 Sage 同开实测第一步 693 s——这是用户机器上当时那版 KJNodes 的结果；2026-11-23 的 KJNodes 源码里它的说明是「不改变计算、输出与不加时一致」，并且写明遇到 mem-eff Sage 的补丁会与之配合；更新 KJNodes 之后想用它省显存，先单独拿同一段比一次再决定）；工作流里只留这一个注意力补丁，不再接 kitchen / BlockSparse 的注意力节点（启动参数 `--use-ck-attention` 是另一回事，见文末「出图与出视频分实例」；它和 KJ Sage 同开时谁生效以日志为准，配好后用同 seed 各跑一次计时）；省显存改 KJ `MiniMaxChunkFeedForward` 或 star7 分块（`chunk_tokens 8192 / mlp 4096 / qkv 4096`）
 - 分辨率与 LoRA，两档各有用途：
@@ -83,8 +84,8 @@
 
 ## 3. 明确不要叠加
 
-- 任何两种蒸馏：lightx2v Turbo × PDD × HyperFlow × VDN turbo adapter × larryvrh。
-- Spectrum × EasyCache / LazyCache / T8 BlockCache / FirstBlockCache；任何 BlockCache × 核心 Block Sparse Attention；FirstBlockCache × 其它 double_block 替换。
+- 任何两种蒸馏：lightx2v Turbo × PDD × HyperFlow × VDN turbo adapter × larryvrh × Turbo Fusion（它本身就是 lightx2v + Pika Flex + Larry v4 合并出来的，再叠其中任何一个等于叠了两遍）。
+- Spectrum × EasyCache / LazyCache / T8 BlockCache / FirstBlockCache / ForecastCache（ComfyUI ≥ 0.50 自带的又一种跳步缓存，默认最多连跳 2 步；同样不进精修档、不上续接链）；任何 BlockCache × 核心 Block Sparse Attention；FirstBlockCache × 其它 double_block 替换。
 - Kablex Ref2VA-VSA × Sage / Sol / 任何 attention override（抛错）。
 - Veda × 核心 Model Sparse Attention；Veda 放在 KJ MemEff Sage 之前（收不到调用）。
 - Spark-H3 × 第二个 attention 补丁；Spark-H3 × ComfyUI 0.37 / 0.41。
@@ -114,6 +115,8 @@
 | GB10 int8（chiphoton） | Larry v4 6 步 vs 20 步 res_multistep | — | 端到端 2.2×，I2V 首帧 SSIM 0.8215 vs 0.8245（几乎无差） |
 | L4 24 GB（kuhung 的 Colab 记录，2026-11-12） | int8_convrot（cu130）+ Turbo 8 步，`BasicGuider` | 960×544 × 5 s × 8 | 稳态 165 s（第一条含加载 244 s）；同一张卡上 I2V 首条 258 s、首尾帧 273 s |
 | L4 24 GB（同上，旧版流程：CFG 3、20 步） | — | 960×544 × 5 s → 1344×768 × 5 s | 316 s → 875 s（**像素 ×1.98，时间 ×2.77**）；960×544 时去噪阶段显存 21.8 GB、峰值 21.9 GB（可用 22.0 GB） |
+| RTX PRO 4000 24 GB（roangws 的基准，2026-11-28；每种配置只跑一次） | `fl2va_pruned_int8` + nvfp4 文本编码器，**不挂 Turbo 的 20 步** `res_multistep`，文生视频 | 1344×768 × 5.2 s × 20 | 整条 10.8 min（从启动到写完文件，含加载）；显存峰值 23.6 GiB，**内存峰值 28.0 GiB**。同一张卡接着做社区的 2K 重生成（latent 放大到 2560×1440 + 三步高 σ 重采）也跑通了：记录为 18.3 min、显存峰值 23.9 GiB |
+| 5090 32 GB（同上） | 不量化的 bf16 底模（完整版还是 `pruned` 版数据里没有标），20 步，图生视频 | 1344×768 × 8 s / 15 s | 14.2–14.7 min / 37.9 min；内存峰值 77–87 GiB（作者另记：完整的 bf16 模型内存峰值 112–115 GB，64 GB 内存的机器失败）——不量化的权重吃的是系统内存，是另一个量级；24 GB 卡用 `pruned` int8 |
 | 8×B300（NVIDIA Sol-H3） | 4 步蒸馏 + Ulysses | 1344×768 × 10 s | 3.7 s（数据中心，不可比） |
 
 估算：同配置下耗时随 token 数近似线性偏超线性。视频 token 数 = (宽/32) × (高/32) × (5k + 2)，其中帧数 = 17k + 5（实测的 latent 形状，见 `comfyui-nodes.md` §1）：864×480 × 10 s 是 29,160，1344×768 × 10 s 是 72,576（2.49 倍）→ 2.5–3.5 倍时间（上表 L4 那一行是另一台 24 GB 卡上实测的同类放大：像素 ×1.98 对应时间 ×2.77，按同样的指数 2.49 倍像素约是 3.9 倍时间，即 134 s → 8–9 min，落在「5–10 min」这个外推区间的上半段）；二采的 1920×1088 × 10 s 是 146,880，又是一采的 2 倍——这就是 10 s 以上的段整段二采在 24 GB 上吃紧的原因。稀疏注意力的收益随时长增长，5 s 以内几乎无差。
@@ -124,18 +127,18 @@
 2. 还在跑 20 步 + CFG 分支？→ Turbo 8 步，CFG 1
 3. LoRA 版本与分辨率匹配？（544p 版跑 768p 既慢又糊）
 4. Windows：NVIDIA 控制面板关闭「CUDA 系统内存回退」（关闭后放不下会直接 OOM 报错而不是变慢，先确认模型 + 激活能放进 24 GB）；看「共享 GPU 内存」是否被占用
-5. int8 DiT 权重是否 **100% 驻留 GPU**：差几百 MB 未全载，步时从 ~19 s/it 跌到 ~283 s/it；OOM 时降分辨率或减参考图，不要加 reserve；显存溢出到系统内存不报错只变慢：看 `nvidia-smi` **功耗**（util 100% 但功耗只有峰值 1/4 = 在搬数据），不信 `/system_stats`
+5. int8 DiT 权重是否 **100% 驻留 GPU**：差几百 MB 未全载，步时从 ~19 s/it 跌到 ~283 s/it；OOM 时降分辨率或减参考图，不要加 reserve；显存溢出到系统内存不报错只变慢：看 `nvidia-smi` **功耗**（util 100% 但功耗只有峰值 1/4 = 在搬数据），不信 `/api/system_stats`。Windows 上还有一种同样长相的停顿：显存刚好占满时，某一步会停上几分钟（占用 100%、功耗约 100 W、任务管理器的「共享 GPU 内存」里多出几百 MB），之后又恢复——`WASasquatch/ramp-comfyui` 的作者在 4090 上记录到的，他的办法是启动 ComfyUI 时加 `--vram-headroom 1`（让 DynamicVRAM 多留 1 GB 空着；0.37.2 有这个参数），四次里四次没再出现，而 `--reserve-vram` 不管用。本流程没有复现过：遇到「某一步突然停几分钟」先试这个参数，结果记进 `logs/machine-notes.md`
 6. Sage 已生效？（控制台 patch 日志）是否与 LowVRAM 同开？是否启动参数和节点重复 patch？
 7. 冷启动：第一条含 JIT 编译（Triton / Sage）与 34 GB 载入，8–14 min 属正常；任何稀疏 / Sol 节点换分辨率或时长都会重新 JIT
 8. 系统内存 ≥ 64 GB？32 GB 时加 `--disable-pinned-memory`，TE 可放 CPU（约 +27 s/次）
 9. PyTorch 是不是 **CUDA 13（cu130）** 的构建？int8 / nvfp4 的快速核在 comfy-kitchen 的 `cuda` 后端里，这个后端加载的是 CUDA 13 的 cuBLASLt（comfy-kitchen 0.2.35 源码）；官方模型仓库的说明也是「能用 cu130 的 PyTorch 就优先 `int8_convrot`，不能用才退到 `fp8_scaled`」。看 ComfyUI 启动日志里的这一行：`Found comfy_kitchen backend cuda: {'available': True, …}`——是 `False` 的话后面写着原因，int8 权重就走慢路径。同一段日志里还有一行 `Native ops: …, emulated ops: nvfp4, mxfp8`：4090 上这是正常的。NVFP4 的原生运算要显卡的计算能力版本 ≥ 10（RTX 50 系；4090 是 8.9），不够时 ComfyUI 把这种格式记成「模拟」——权重仍按 NVFP4 存着（文本编码器文件还是 15.7 GB），每一层用到时解回计算精度再算（0.37.2 `comfy/model_management.py` 的 `supports_nvfp4_compute`、`comfy/ops.py` 的 `get_disabled_quant_formats`）。所以「NVFP4 的文本编码器要 50 系」的说法只对原生加速成立：它在 4090 上能用，文本编码每个提示词只做一次，慢一点不碍事（一台 V100 上实跑过这个文件，`yilives/minimax-h3-v100-guide`）；`int8_tensorwise` 不在「模拟」之列。官方便携版的默认包（`ComfyUI_windows_portable_nvidia.7z`）自带的就是 cu130；带 `_cu126` 的那个包是给 10 系及更老的显卡的，4090 不要用它。另外：显卡功耗墙拉满
 10. 单段超过 328 帧？**4090 单段帧数上限 328 帧**（19×17+5）：345 帧有 6/7 概率个别 step 停滞 2.5–4.8×、整段慢 3–17×；1280 宽改 **1216** 让 VAE 解码 tile 28→24、总时长 −15%；VAE tile 保持 256（512+ 不更快且 PSNR 40→21 dB 出格子）
-11. 采样期间在轮询 ComfyUI HTTP？每次停 18–43 s，`comfy_submit.py --poll` 设 ≥ 20 s（脚本记的耗时取自 ComfyUI 历史记录里的起止时间戳，不含排队和轮询的等待；`run.json` 里 `seconds` 是执行时间、`wall_seconds` 是从提交到取回）；驱动 ComfyUI 时每 N 个任务 `POST /free {"unload_models":true,"free_memory":true}`（`comfy_submit.py --free-every N`）；`/history` 与 `/queue` 连续 3 次都查不到才判丢失（脚本已内置：受理后先把 `prompt_id` 写进 `<take>/handle.json`，中断后原样重跑会先查这两个接口再决定是否重提）；H3 不与其它 GPU 任务并行；计时读 `/history` 执行时间
+11. 采样期间在轮询 ComfyUI HTTP？每次停 18–43 s，`comfy_submit.py --poll` 设 ≥ 20 s（脚本记的耗时取自 ComfyUI 历史记录里的起止时间戳，不含排队和轮询的等待；`run.json` 里 `seconds` 是执行时间、`wall_seconds` 是从提交到取回）；驱动 ComfyUI 时每 N 个任务 `POST /api/free {"unload_models":true,"free_memory":true}`（`comfy_submit.py --free-every N`）；`/api/history` 与 `/api/queue` 连续 3 次都查不到才判丢失（脚本已内置：受理后先把 `prompt_id` 写进 `<take>/handle.json`，中断后原样重跑会先查这两个接口再决定是否重提）；H3 不与其它 GPU 任务并行；计时读 `/api/history` 执行时间。接口地址一律带 `/api` 前缀：ComfyUI 0.50 起不带前缀的写法会打印弃用警告并将被移除，带前缀的在 0.37.2 上同样有效（脚本已经都这样写；自己另写工具时照此）
 12. 同配置耗时涨到 1.8× 立即重启 ComfyUI（CUDA 崩溃前兆）；杀毒软件只对 ComfyUI 与模型目录加排除项，不要整体关闭
 
 ## 6. 升级 ComfyUI 前检查
 
-Spark-H3 跳过 0.41（要 0.38.x–0.40.x 或 0.42.x–0.44.x）；Spectrum 需 ≥ `e377e263`；Veda ≥ 0.38；HyperFlow 在 0.37 有「Model Initializing」卡住报告（诊断 `--disable-fast-disk`）；FeiHou 流式块模式不与 kitchen 同用；核心 INT8 已进主线（旧 I8Fast 文件要转换）。
+Spark-H3 跳过 0.41（要 0.38.x–0.40.x 或 0.42.x–0.44.x）；Spectrum 需 ≥ `e377e263`；Veda ≥ 0.38；HyperFlow 在 0.37 有「Model Initializing」卡住报告（诊断 `--disable-fast-disk`）；FeiHou 流式块模式不与 kitchen 同用；核心 INT8 已进主线（旧 I8Fast 文件要转换）。升到 0.50 及以后：别的工具或自己写的脚本如果还在调不带 `/api` 前缀的接口，控制台会刷 `[DEPRECATION WARNING]`（本 skill 的脚本不受影响）。
 
 **出图与出视频分实例**：comfy-kitchen ≥ 0.2.36 的 `--use-ck-attention` 会让 Qwen-Image 2.1 在 mask 存活 token > 64 时崩图（社区报告）。如果你的 H3 实例是带这个参数启动的，出图另开一个不带它的 ComfyUI；H3 这边带不带，按 §0b 的办法实测后固定。
 
@@ -143,9 +146,12 @@ Spark-H3 跳过 0.41（要 0.38.x–0.40.x 或 0.42.x–0.44.x）；Spectrum 需
 
 - Comfy-Org/MiniMax-H3：`diffusion_models/minimax_h3_{ref2va,fl2va}_pruned_int8_convrot.safetensors`、`text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`、`vae/minimax_h3_video_vae_int8_convrot.safetensors`（或 `…_fp16`）+ `vae/minimax_h3_audio_vae_fp32.safetensors`；`loras/` 里是官方模板默认挂的三个 LoRA（`fl2v_turbo_4step_v1.0_768p`、`fl2v_turbo_8step_v1.0`、`ref2v_turbo_4step_v0.1`）
 - lightx2v/Minimax-h3-Turbo（文件名都带 `_comfyui_bf16.safetensors` 的才是 ComfyUI 用的）：Ref2V `minimax_h3_ref2v_turbo_8step_v1.1_768p`（草稿档默认）、`…ref2v_turbo_4step_v1.0_768p`、`…ref2v_turbo_4step_v0.1`（544p 档）；FL2V `minimax_h3_fl2v_turbo_8step_v1.0_768p`（默认，配 shift 6 / 3；`v1.2_768p` 更新但配不了 `pruned` 底模，见 `comfyui-nodes.md` §1）、`…fl2v_turbo_4step_v1.3_768p`、`…fl2v_turbo_8step_v1.0`（544p 档）
+- lightx2v/Minimax-H3-Turbo-Fusion（可选对比，见 §2）：只取 `pruned/` 目录下带 `_pruned_comfyui` 的文件——`minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors`（5,220,193,444 字节，sha256 以 `8208de8c` 开头）或 `…_8step_v1.0_lite_r32_pruned_comfyui.safetensors`（818,925,468 字节，`425d1c1c`）；放 `models/loras/`
+- WAS/Minimax-h3_Singularity_v3_lora（可选，动作镜头用，见 `lora-and-style.md` §3）：`minimax_h3_singularity_v3_lora_r16_bf16.safetensors`（155,133,616 字节，sha256 以 `cfbf31d3` 开头）
+- akatz-ai/MiniMax-H3-Character-Swap-LoRA（可选，视频换人，见 `beyond-h3.md` §0b）：`h3_character_swap_v1.5.safetensors`（155,110,792 字节，sha256 以 `8f2c3c3e` 开头）
 - larryvrh/MiniMax-H3-Turbo-Lora：`minimax_h3_turbo_v4_step600_ema.safetensors`（FL2VA 4 步备选，漫剧友好）
 - alibaba-pai/MiniMax-H3-Acc-LoRAs（PDD 8 步；新版 ComfyUI 原生 LoRA-bank 可直接加载，旧版用 Jalen-Brunson 节点或 aptech0081 重打包）
-- LBH-123-AI/Minimax_h3_latent_Upscaler（latent 二采权重：`minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors`，约 0.7 GB，放 `models/latent_upscale_models/`；节点装 GitHub `LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler` 原版，不装 xmarre `-Plus` 分支）
+- LBH-123-AI/Minimax_h3_latent_Upscaler（latent 二采权重：`minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors`，约 0.7 GB，放 `models/latent_upscale_models/`；官方仓库 `Comfy-Org/MiniMax-H3` 的 `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors` 是同一个网络的 bf16 存法——文件头逐个张量对过，名字和形状全同——本流程校验的是 LBH 的 fp16 这一份，不用两个都下；节点装 GitHub `LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler` 原版，不装 xmarre `-Plus` 分支）
 - lihaoyun6/MiniMax-H3-Ref-Patch（FL2VA 仿 Ref2VA）
 - alibaba-pai/MiniMax-H3-Fun-Controlnet-Union（姿态 / 深度 / 边缘控制）
 - Imagineer13/H3-Anti-Burn-LoRA（仅续接链上的皮肤斑点修复）

@@ -23,7 +23,7 @@
 
 ## 2. ComfyUI 本体
 - ComfyUI 版本或 git commit、启动方式（命令行 / 整合包 / 启动器名称）、启动参数
-- 服务是否正在运行：访问 /system_stats 与 /object_info，记录返回的设备信息
+- 服务是否正在运行：访问 /api/system_stats 与 /api/object_info（`scripts/check_setup.py` 读的就是这两个），记录返回的设备信息
 - extra_model_paths.yaml 是否存在，指向哪些额外模型目录
 
 ## 3. H3 相关模型权重
@@ -55,7 +55,7 @@
 - 关键参数默认值：宽高、时长或帧数、帧率、步数、采样器、调度器、CFG、seed、LoRA 及强度、`MiniMaxH3SigmaShift` 的两个值（没有这个节点也写明）、挂了哪个注意力补丁、参考节点有没有接 `vae` 和 `audio_vae`
 - 输出节点与输出目录
 - 依赖的节点包，是否全部已安装
-- 你判断它能否通过 ComfyUI /prompt API 直接调用；若不能，说明缺什么
+- 你判断它能否通过 ComfyUI 的 /api/prompt 接口 直接调用；若不能，说明缺什么
 
 ## 6. 既有产出与资产
 - 输出目录里已有的视频数量、分辩率分布、时长分布、是否带音轨（用 ffprobe 抽样 5 个）

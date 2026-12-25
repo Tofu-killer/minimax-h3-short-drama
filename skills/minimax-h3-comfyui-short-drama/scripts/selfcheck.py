@@ -12,7 +12,9 @@ subtitle) -> export_otio / export_capcut_draft when their packages are installed
 FAIL or SKIP with the reason. Optional packages are reported, not required.
 
 Run it once after installing the skill, and again after changing ffmpeg or Python. It does not test
-ComfyUI, speech recognition itself or face recognition - only that the tool chain works here.
+ComfyUI, speech recognition itself or face recognition - only that the tool chain works here. The scripts'
+side of talking to ComfyUI (ask what it has, upload, queue, wait, fetch, collect) is run against a small
+stand-in server inside this script; the real connection test is step 2 of assets/first-run-checklist.md.
 """
 from __future__ import annotations
 
@@ -72,6 +74,122 @@ def script(name: str, args: list[str], cwd: Path, ok_codes=(0,)) -> tuple[bool, 
     tail = (r.stdout.strip().splitlines() or [""])[-1] if r.returncode in ok_codes else \
         " | ".join((r.stderr.strip() or r.stdout.strip()).splitlines()[-3:])
     return r.returncode in ok_codes, tail[:300]
+
+
+def stand_in_comfyui(video: bytes):
+    """A stand-in for ComfyUI's HTTP interface: just enough of it to take a job and hand a file back, and - like the
+    releases to come - it answers under /api only. -> (server, state); state["seen"] lists every request made."""
+    import http.server
+    import re
+    import threading
+    import time
+    import urllib.parse
+    import uuid
+
+    state: dict = {"seen": [], "uploads": set(), "jobs": {}, "freed": 0}
+    # SaveVideo as ComfyUI 0.37.2 reports it: a choice brings further inputs with it (format -> codec -> encoding -> crf)
+    nothing = {"key": "auto", "inputs": {"required": {}}}
+
+    def encoding(default: float, top: float) -> list:
+        return ["COMFY_DYNAMICCOMBO_V3", {"options": [nothing, {"key": "re-encode", "inputs": {"required": {
+            "crf": ["FLOAT", {"default": default, "min": 0.0, "max": top, "step": 1.0}]}}}]}]
+
+    def codec(names: str) -> list:
+        own = {"h264": {"key": "h264", "inputs": {"required": {}, "optional": {"encoding": encoding(23.0, 51.0)}}},
+               "av1": {"key": "av1", "inputs": {"required": {}, "optional": {"encoding": encoding(30.0, 63.0)}}}}
+        return ["COMFY_DYNAMICCOMBO_V3", {"options": [nothing] + [own[n] for n in names.split()]}]
+
+    container = ["COMFY_DYNAMICCOMBO_V3", {"options": [{"key": k, "inputs": {"required": {"codec": codec(c)}}} for k, c in (
+        ("auto", "h264 av1"), ("mp4", "h264 av1"), ("mkv", "h264 av1"), ("webm", "av1"))]}]
+    spec = {"LoadImage": ({"image": [["example.png"], {"image_upload": True}]}, {}, False),
+            "RepeatImageBatch": ({"image": ["IMAGE"], "amount": ["INT", {"default": 1}]}, {}, False),
+            "CreateVideo": ({"images": ["IMAGE"], "fps": ["FLOAT", {"default": 30.0}]}, {}, False),
+            "SaveVideo": ({"video": ["VIDEO", {}], "filename_prefix": ["STRING", {"default": "video/ComfyUI", "multiline": False}],
+                           "format": container}, {"codec": codec("h264 av1")}, True),
+            "PrimitiveInt": ({"value": ["INT", {"default": 0}]}, {}, False),
+            "RandomNoise": ({"noise_seed": ["INT", {"default": 0}]}, {}, False)}
+    info = {k: {"input": {"required": req, "optional": opt}, "output_node": out, "name": k, "display_name": k}
+            for k, (req, opt, out) in spec.items()}
+    state["object_info"] = info
+    stats = {"system": {"os": "nt", "comfyui_version": "0.37.2", "python_version": "3.12.10", "pytorch_version": "2.10.0+cu130",
+                        "ram_total": 64 * 2**30, "ram_free": 48 * 2**30, "argv": ["ComfyUI\\main.py", "--windows-standalone-build"]},
+             "devices": [{"name": "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", "type": "cuda", "index": 0,
+                          "vram_total": 24 * 2**30, "vram_free": 23 * 2**30}]}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):              # keep the check's output to its own lines
+            pass
+
+        def answer(self, code: int, body, ctype: str = "application/json") -> None:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def route(self, method: str) -> None:
+            url = urllib.parse.urlparse(self.path)
+            state["seen"].append(f"{method} {url.path}")
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if method == "POST" else b""
+            if not url.path.startswith("/api/"):
+                return self.answer(404, {"error": "only /api routes are served"})
+            path, query = url.path[4:], urllib.parse.parse_qs(url.query)
+            if method == "GET" and path == "/system_stats":
+                return self.answer(200, stats)
+            if method == "GET" and path == "/object_info":
+                return self.answer(200, info)
+            if method == "POST" and path == "/upload/image":
+                name = re.search(rb'filename="([^"]+)"', body)
+                if not name:
+                    return self.answer(400, {"error": "no file"})
+                state["uploads"].add(name[1].decode())
+                return self.answer(200, {"name": name[1].decode(), "subfolder": "", "type": "input"})
+            if method == "POST" and path == "/prompt":
+                job = json.loads(body or b"{}")
+                if not isinstance(job.get("prompt"), dict) or not job.get("client_id"):
+                    return self.answer(400, {"error": {"message": "no prompt"}, "node_errors": {}})
+                pid = uuid.uuid4().hex
+                state["jobs"][pid] = {"asked": 0, "start": int(time.time() * 1000), "prompt": job["prompt"]}
+                return self.answer(200, {"prompt_id": pid, "number": len(state["jobs"]), "node_errors": {}})
+            if method == "GET" and path.startswith("/history/"):
+                pid = path.rsplit("/", 1)[1]
+                job = state["jobs"].get(pid)
+                if not job:
+                    return self.answer(200, {})
+                job["asked"] += 1
+                if job["asked"] < 3:                # still running the first two times it is asked about
+                    return self.answer(200, {})
+                save = next((k for k, v in job["prompt"].items() if v.get("class_type") == "SaveVideo"), "5")
+                return self.answer(200, {pid: {
+                    "outputs": {save: {"images": [{"filename": "selftest_00001_.mp4", "subfolder": "video", "type": "output"}], "animated": [True]}},
+                    "status": {"status_str": "success", "completed": True, "messages": [
+                        ["execution_start", {"prompt_id": pid, "timestamp": job["start"]}],
+                        ["execution_success", {"prompt_id": pid, "timestamp": job["start"] + 2500}]]}}})
+            if method == "GET" and path == "/queue":
+                running = [[n, pid, {}, {}, []] for n, (pid, job) in enumerate(state["jobs"].items()) if job["asked"] < 3]
+                return self.answer(200, {"queue_running": running, "queue_pending": []})
+            if method == "GET" and path == "/view":
+                name, kind = (query.get("filename") or [""])[0], (query.get("type") or [""])[0]
+                if kind == "output" and name == "selftest_00001_.mp4":
+                    return self.answer(200, video, "video/mp4")
+                if kind == "input" and name in state["uploads"]:
+                    return self.answer(200, b"picture", "image/png")
+                return self.answer(404, {})
+            if method == "POST" and path == "/free":
+                state["freed"] += 1
+                return self.answer(200, {})
+            return self.answer(404, {"error": "unknown route"})
+
+        def do_GET(self):  # noqa: N802
+            self.route("GET")
+
+        def do_POST(self):  # noqa: N802
+            self.route("POST")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, state
 
 
 def main():
@@ -369,6 +487,41 @@ def main():
                              "--media", media_file, "--dry-run"], work)
                     if r.returncode != 0 or not all(w in r.stdout for w in want) or "advice:" in r.stdout:
                         notes.append(f"{name}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                # another speed-up adapter in the draft workflow: the preview knows which files fit the pruned weights and the canvas
+                swap = [sys.executable, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va.api.json"), "--server", "http://127.0.0.1:9",
+                        "--media", "prompts/s03.media.json", "--dry-run", "--set"]
+                for lora, wants, clean in (
+                        ("minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16", ("544p-tier", "4-step LoRA but the workflow runs 8 steps"), False),
+                        ("minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui", (), True),
+                        ("minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_comfyui", ("_pruned_comfyui",), False)):
+                    r = run(swap + [f"145.lora_name={lora}.safetensors"], work)
+                    said = [x for x in r.stdout.splitlines() if "advice:" in x]
+                    if r.returncode != 0 or not all(any(w in x for x in said) for w in wants) or (clean and said) \
+                            or ("fusion" in lora and any("544p" in x for x in said)):
+                        notes.append(f"advice for {lora}: {' | '.join(said)[-220:] or r.stderr.strip()[-160:]}")
+                # --lora: one more LoRA beside the speed-up LoRA, read by every branch - also with the speed-up LoRA switched off
+                r = run(swap[:-1] + ["--lora", "h3-realism-people-t2v-i2v-r2v:0.5", "--set", "146.value=false", "--write-workflow", "qc/lora.api.json"], work)
+                lw = json.loads((work / "qc/lora.api.json").read_text(encoding="utf-8")) if (work / "qc/lora.api.json").is_file() else {}
+                added = [k for k, v in lw.items() if v.get("class_type") == "LoraLoaderModelOnly" and k != "145"]
+                direct = [k for k, v in lw.items() for x in v.get("inputs", {}).values() if x == ["127", 0] and k not in added]
+                if r.returncode != 0 or len(added) != 1 or direct or lw[added[0]]["inputs"] != {
+                        "lora_name": "h3-realism-people-t2v-i2v-r2v.safetensors", "strength_model": 0.5, "model": ["127", 0]} \
+                        or "h3-realism-people-t2v-i2v-r2v.safetensors @ 0.5" not in r.stdout or "20 steps" not in r.stdout or "turbo_8step" in r.stdout:
+                    notes.append(f"--lora: {(r.stderr.strip() or r.stdout.strip())[-220:]}")
+                r = run(swap[:-1] + ["--lora", "a_style.safetensors:0.8", "--lora", "b_motion.safetensors:0.6"], work)
+                r2 = run(swap[:-1] + ["--lora", "minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors"], work)
+                if "add up to strength 1.4" not in r.stdout or "two distillation LoRAs" not in r2.stdout:
+                    notes.append(f"--lora advice: {r.stdout.strip()[-160:]} | {r2.stdout.strip()[-160:]}")
+                # --crf: the take's mp4 at a chosen H.264 quality - the three inputs SaveVideo's choices lead to
+                r = run(swap[:-1] + ["--crf", "16", "--write-workflow", "qc/crf.api.json"], work)
+                cw = json.loads((work / "qc/crf.api.json").read_text(encoding="utf-8")) if (work / "qc/crf.api.json").is_file() else {}
+                saved = cw.get("92", {}).get("inputs", {})
+                r2 = run(swap[:-1] + ["--crf", "99"], work)
+                r3 = run(swap[:-1] + ["--crf", "16", "--set", "92.format.codec=av1"], work)
+                if r.returncode != 0 or "takes written as H.264 at CRF 16 (node 92" not in r.stdout or r2.returncode != 2 or r3.returncode != 2 \
+                        or [saved.get(k) for k in ("format", "format.codec", "format.codec.encoding", "format.codec.encoding.crf")] \
+                        != ["auto", "h264", "re-encode", 16]:
+                    notes.append(f"--crf: {saved} | {(r.stderr.strip() or r.stdout.strip())[-160:]} | exits {r2.returncode} {r3.returncode}")
                 r = run([sys.executable, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va.api.json"), "--server", "http://127.0.0.1:9",
                          "--media", "prompts/s03.media.json", "--set", "146.value=false", "--dry-run"], work)
                 if r.returncode != 0 or "20 steps" not in r.stdout or "LoraLoaderModelOnly" in r.stdout:
@@ -498,6 +651,85 @@ def main():
                        f"{len(list(flows.glob('*.api.json')))} workflow files" if good else "; ".join(notes + broken)[:300])
             except Exception as e:  # noqa: BLE001
                 record("shipped workflows", "FAIL", f"{type(e).__name__}: {e}")
+
+            # the whole exchange with a server - ask what it has, upload, queue, wait, fetch, free - against a stand-in that,
+            # like the ComfyUI releases to come, answers under /api only (0.50.0 already logs a deprecation warning for the
+            # spelling without the prefix). It is the documented connection test, minus ComfyUI
+            server = None
+            try:
+                video = (work / "selects" / "s01.mp4").read_bytes()
+                server, state = stand_in_comfyui(video)
+                url = f"http://127.0.0.1:{server.server_address[1]}"
+                notes = []
+                r = run([sys.executable, str(HERE / "check_setup.py"), "--server", url + "/"], work)        # a trailing slash is tolerated
+                if r.returncode != 1 or "ComfyUI 0.37.2" not in r.stdout or "connection test (no model)" not in r.stdout:
+                    notes.append(f"check_setup.py: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                cmd = [sys.executable, str(HERE / "comfy_submit.py"), str(flows / "selftest_no_model.api.json"), "--server", url,
+                       "--set", "1.image=@bible/face.png", "--out", "qc/stand_in", "--poll", "0.2", "--free-every", "1"]
+                r = run(cmd, work)
+                took = work / "qc/stand_in/take_1"
+                rec = json.loads((took / "run.json").read_text(encoding="utf-8")) if (took / "run.json").is_file() else {}
+                got = took / "selftest_00001_.mp4"
+                if r.returncode != 0 or rec.get("status") != "success" or rec.get("seconds") != 2.5 \
+                        or not got.is_file() or got.read_bytes() != video or "/free sent" not in r.stdout:
+                    notes.append(f"comfy_submit.py: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-240:]}")
+                jobs = len(state["jobs"])
+                r = run(cmd, work)                                   # the same command again: the take is there, nothing is queued
+                if r.returncode != 0 or len(state["jobs"]) != jobs or "already finished" not in r.stdout:
+                    notes.append(f"the same command again queued a second job: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                # a job queued and never fetched is collected from its folder alone
+                if (took / "handle.json").is_file():
+                    (took / "run.json").unlink(missing_ok=True)
+                    got.unlink(missing_ok=True)
+                    r = run([sys.executable, str(HERE / "comfy_submit.py"), "--collect", "qc/stand_in/take_1", "--poll", "0.2"], work)
+                    if r.returncode != 0 or not got.is_file() or len(state["jobs"]) != jobs:
+                        notes.append(f"--collect: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                # inputs under a choice (SaveVideo: container -> codec -> encoding -> quality) are named with dots; the server
+                # reads only the ones the choices lead to and drops the rest in silence, so the check has to say it
+                crf = ["--set", "5.format=mp4", "--set", "5.format.codec=h264", "--set", "5.format.codec.encoding=re-encode",
+                       "--set", "5.format.codec.encoding.crf=16"]
+                r = run(cmd[:5] + ["--set", "1.image=@bible/face.png", "--out", "qc/stand_in_crf", "--poll", "0.2"] + crf, work)
+                sent = list(state["jobs"].values())[-1]["prompt"].get("5", {}).get("inputs", {}) if len(state["jobs"]) > jobs else {}
+                if r.returncode != 0 or [sent.get(k) for k in ("format", "format.codec", "format.codec.encoding", "format.codec.encoding.crf")] \
+                        != ["mp4", "h264", "re-encode", 16]:
+                    notes.append(f"nested --set: exit {r.returncode}, sent {sent}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                jobs = len(state["jobs"])
+                r = run(cmd[:5] + ["--set", "1.image=@bible/face.png", "--out", "qc/stand_in_bad", "--preflight-only", "--crf", "16"], work)
+                if r.returncode != 0 or "preflight ok" not in r.stdout:
+                    notes.append(f"--crf against the node's definition: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                stale = json.loads((flows / "selftest_no_model.api.json").read_text(encoding="utf-8"))      # the file itself is not judged
+                stale["5"]["inputs"]["format.codec.encoding.crf"] = 16
+                (work / "qc/stale_key.api.json").write_text(json.dumps(stale), encoding="utf-8")
+                r = run([cmd[0], cmd[1], "qc/stale_key.api.json"] + cmd[3:5] + ["--set", "1.image=@bible/face.png", "--out", "qc/stand_in_bad",
+                                                                              "--preflight-only"], work)
+                if r.returncode != 0 or "preflight ok" not in r.stdout:
+                    notes.append(f"a workflow file with an unread input was refused: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                for sets, expect in ((crf[6:], "format.codec.encoding.crf is read by nothing - format.codec = 'auto' brings no further inputs"),
+                                     (crf[2:4] + ["--set", "5.format.codec.encoding=reencode"], "is not one of its choices ['auto', 're-encode']"),
+                                     (crf[:6], "needs the input format.codec.encoding.crf as well"),
+                                     (["--set", "5.format.codec=x264"], "is not one of its choices ['auto', 'h264', 'av1']"),
+                                     (["--set", "3.amount.step=2"], "`amount` is an ordinary input that brings no further inputs"),
+                                     (crf[:2] + ["--set", "5.format.codec.encodng=re-encode"], "format.codec.encodng is read by nothing")):
+                    r = run(cmd[:5] + ["--set", "1.image=@bible/face.png", "--out", "qc/stand_in_bad", "--preflight-only"] + sets, work)
+                    if r.returncode != 2 or expect not in r.stderr or len(state["jobs"]) != jobs:
+                        notes.append(f"nested --set {' '.join(sets)}: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+                bare = sorted({x for x in state["seen"] if not x.split(" ", 1)[1].startswith("/api/")})
+                routes = {x.split(" ", 1)[1].rsplit("/", 1)[0] if "/history/" in x else x.split(" ", 1)[1] for x in state["seen"]}
+                missed = sorted({"/api/system_stats", "/api/object_info", "/api/upload/image", "/api/prompt", "/api/history", "/api/queue",
+                                 "/api/view", "/api/free"} - routes)
+                if bare:
+                    notes.append(f"requests without the /api prefix: {bare[:4]}")
+                if missed:
+                    notes.append(f"routes never asked for: {missed}")
+                record("a job through a stand-in server (ask, upload, queue, wait, fetch, collect, free - every request under /api; "
+                       "inputs under a choice are checked against the node's definition)",
+                       "PASS" if not notes else "FAIL", f"{len(state['seen'])} requests" if not notes else "; ".join(notes)[:600])
+            except Exception as e:  # noqa: BLE001
+                record("a job through a stand-in server", "FAIL", f"{type(e).__name__}: {e}")
+            finally:
+                if server is not None:
+                    server.shutdown()
+                    server.server_close()
 
         # a misspelt field would otherwise be ignored in silence, and a negation is the instruction the model most often draws
         typo = json.loads(json.dumps(ep))

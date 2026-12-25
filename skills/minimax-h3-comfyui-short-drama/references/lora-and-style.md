@@ -31,6 +31,8 @@
 
 风格 LoRA 会和参考图抢控制权：要守住参考（脸、服装）时把风格 LoRA 降到 0.5 左右，并且不挂 Turbo、用原生步数（ComfyUI 官方 H3 教程 R2V 一节）。
 
+**怎么挂**：附带的工作流只有 Turbo 一个 LoRA 位，下表这些不用改图，提交时加 `--lora <ComfyUI 里列出的文件名>:<强度>`（`comfy_submit.py`；可以写多次，不写强度就是 1.0，文件名可以省掉 `.safetensors`）——脚本把它接在底模加载节点后面，Turbo 开着关着、草稿和精修都带着它。预览里会多一行 `one more LoRA on the model: …`；连着服务器时文件名写错预检会报、并给出最接近的名字。同一集里一个角色或一种画风用的 LoRA 和强度要每一段都一样（写进 `project.yaml` 的备注或提交命令的模板里），中途换等于换了画风。Turbo 之外的 LoRA 强度加起来不超过 1.3（`local-stack-and-acceleration.md` §1）。
+
 另有一类不改权重的「提示词 embedding」：HF `Comfy-Org/MiniMax-H3` 的 `embeddings/` 下有 10 个社区做的效果（非官方；按文件名理解：`minimaxh3_bullet_time` 子弹时间、`minimaxh3_kiss_camera` 吻戏运镜、`minimaxh3_spiral_ascent` 螺旋上升、`minimaxh3_four_seasons` 四季转场、`minimaxh3_fire_breath`、`minimaxh3_dark_magic`、`minimaxh3_storm_magic`、`minimaxh3_blooming_flowers`、`minimaxh3_art_is_explosion`、`minimaxh3_truman_show`）。文件放 `ComfyUI/models/embeddings/`，在提示词里写 `embedding:<文件名>` 触发（ComfyUI 官方提示词指南，对应 ComfyUI 的 PR #15697——0.37.2 里有没有这项支持没有核对；本流程没有实测过，`build_prompts.py` 也不会替你写，要用就加在该镜的 `action` 里并先单独试一段）。
 
 | LoRA | 用途 | 强度 |
@@ -39,6 +41,8 @@
 | adf99 Anime Slider | 2D ↔ 写实连续调节（正 2D、负写实） | 小幅 |
 | `fal/MiniMax-H3-Realism-People-LoRA`（HF；旧名 `fal/research-mini-max-h3-realism-people-lora` 已失效，2026-11-23 核对）：`h3-realism-people-t2v-i2v-r2v.safetensors`，0.13 GB，放 `models/loras/` | 写实人物（特写里的脸、皮肤质感、表情；电影质感）。只改注意力层的 104 个模块、rank 32，文件头逐层核对过能挂在 `pruned` 底模上，T2V / I2V / R2V 通用 | 作者给的是 1.0，想轻一点 0.6–0.8；提示词开头加触发词 `r34l1sm`（写在分镜 `style` 的最前面）。和参考图一起用时按表格上面那条规矩从 0.5 试起——风格 LoRA 会和参考抢 |
 | Jojocodex Camera Motion | 运镜缺失时 | 默认 |
+| `WAS/Minimax-h3_Singularity_v3_lora`（HF，2026-12）：`minimax_h3_singularity_v3_lora_r16_bf16.safetensors`，0.16 GB | 不是画风：把社区整模 Singularity V3 相对 Ref2VA 的训练差提取成 LoRA（打斗、运镜、表演、观感）。只改各层的线性层和文本精炼器，`pruned` 底模能挂；提取者的测试配置就是本流程这一套（1344×768、124 帧、Ref2VA `pruned` int8 + lightx2v Ref2V Turbo 8 步 euler）。原整模作者自己的 6 组对比（由一个多模态模型打分）：动作 +0.58、观感 +0.50、贴提示词 +0.25，**参考一致性 −0.42、结构与时序稳定 −0.33**；提取者写明「挂了它的 Ref2VA 不等于 V3」，LoRA 版没有另外的数字 | 1.0，挂在 Turbo 旁边：`--lora minimax_h3_singularity_v3_lora_r16_bf16`。**只用在不靠参考守脸的动作 / 运镜镜头上**，对白近景不挂；用之前同一段、同一个 seed 挂与不挂各出一条，先比脸再比动作。没有在本流程里执行过 |
+| `kentskooking/MiniMax-H3-Motion-LoRAs`（MIT）的 Anim2D Motion V1 | 给 FL2VA 的二维动画运动（漫剧的首帧段） | 没试过；作者写明在 int8 底模上要用他自己的旁路加载节点，`--lora` 的普通加载方式不适用 |
 | `TenStrip/Krea2-H3-Style-Lora` | 仅纯 T2V 有效 | r512 |
 
 ## 4. 角色三视图 / 设定图
