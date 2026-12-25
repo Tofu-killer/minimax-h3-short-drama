@@ -292,6 +292,14 @@ def main():
         sys.exit(2)
 
     boards = {p.stem: read(p) for p in sorted(Path(a.episodes).glob("*.json"))}
+    import storyboard
+    for name, board in list(boards.items()):
+        said = storyboard.raw_problem(board) if board else ""
+        if said:                             # which takes it has accepted cannot be read off it: none of its folders is
+            print(f"WARN  {a.episodes}/{name}.json cannot be read as a storyboard ({said}). Which takes it has accepted is "   # called free
+                  f"not known, so the take folders under {takes}/{name} are in no tier below - run validate_episode.py on "
+                  f"the file, repair it, and run this again")
+            boards[name] = {}
     accepted: dict = {}                  # resolved take folder -> "<segment> in <storyboard>"
     for name, board in boards.items():
         for seg in board.get("segments") or []:

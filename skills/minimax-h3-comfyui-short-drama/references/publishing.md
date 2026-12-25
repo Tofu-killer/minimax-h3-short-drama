@@ -63,7 +63,8 @@ scripts/add_titles.py edit/ep01.edl.json --preview logs/titles                 #
 - **卡片是剪辑单里的一个条目**，不是分镜里的段：总览的「N of N segment(s)」不把它算进去；`make_edl.py` 重建剪辑单时它和 `titles` 都留在原处。定格卡记着它定的是哪一帧——前一段的片段或出点变了，`make_edl.py`、`mix_episode.py`、总览都会说「这张卡定的是旧画面」，照提示重做一次即可。
 - **改了字要重新混**：字是混音时画进去的。总览会说成片「was mixed with other titles than the edit list holds now」。要一份不带字的成片（给平台自己加标题用）：`mix_episode.py … --no-titles --out final/ep01_clean.mp4`——**片头字和卡片上的字不画，卡片这个条目还在**：片尾会留下一段没有字的黑场（或定格）。不想要它就另起一份不带卡片的剪辑单，或先 `add_titles.py … --remove N` 再混。
 - **竖屏版**：竖屏剪辑单（`ep01_9x16`，从横屏那份复制来的）带着同样的 `titles` 和卡片，字的位置自动按竖屏排（上方让开平台顶栏，右侧让开按钮列）；卡片和别的片段一样被裁成竖屏，不用重做。给某一段设了 `focus_x` 的话，它后面那张定格卡也要设成一样的（不一样时会提示），否则进卡片那一下画面会横跳。
-- **导出剪辑工程**：剪映草稿里多一条 `titles` 文字轨，可以在剪映里继续改；OTIO / XML / EDL 里没有文字，只在 V1 上打黄色标记说明每条字的位置和内容。
+- **导出剪辑工程**：剪映草稿里多一条 `titles` 文字轨，可以在剪映里继续改；同一时刻有两条字（片名 0.6–3 s 和第一段的 caption 0–2 s）时各占一条轨（`titles`、`titles_2`…），每条都是它在成片里的完整时长，不会为了挤进一条轨被截短。竖屏草稿里的字和成片一样略偏左（让开右侧的按钮列）。OTIO / XML / EDL 里没有文字，只在 V1 上打黄色标记说明每条字的位置和内容。**改了字之后草稿要重新导出**：草稿是导出那一刻的拷贝，总览会在 `export` 一行写 `a title (its words, time, place or font) changed since it was exported`。
+- **caption 跟着它那一段走**：它的时间是从那一段开头算的，到那一段结束为止——段比 caption 短（1 s 的镜头配默认 2 s 的 caption）时字随镜头一起结束，脚本会说 `a caption ends with its entry`；后面要是一张卡，卡上只有卡自己的字。
 - **字体**：默认和字幕同一个（Windows 是微软雅黑）。**营利的片子注意字体许可**：系统自带字体能不能用于商业发布的视频，要看字体自己的许可，本 skill 没有逐个核对。拿不准就换成开放许可的思源黑体 / Noto Sans CJK（SIL OFL 1.1，GitHub `notofonts/noto-cjk` 或 `adobe-fonts/source-han-sans` 下载安装），然后 `--font "Noto Sans CJK SC"`，字幕同样用 `retime_subtitles.py --font`。**先装字体再点名**：点了一个没装的字体，渲染器不报错、悄悄换成别的——`add_titles.py`、`make_cover.py`、`retime_subtitles.py` 和 `mix_episode.py` 都会为此给一条 `WARN`（`... font "…" is not installed`），看到就先去装。
 
 ## 4. 封面：`make_cover.py`
@@ -120,7 +121,7 @@ scripts/mix_episode.py edit/ep01.edl.json --out final/ep01_en.mp4 --ass subs/ep0
 - **同一份剪辑单混出的第二部成片**（`final/ep01_en.mp4`）总览会跟踪：`also mixed final/ep01_en.mp4 (subtitles subs/ep01.en.ass) - belongs to this cut`，剪辑改了之后它和正片一样被标为过期。
 - **不烧字幕、上传字幕文件**（观众可开关，平台可翻译）：YouTube 收 SubRip（`.srt`），要求「plain UTF-8」「No style info (markup) is recognized」（<https://support.google.com/youtube/answer/2734698>）——`subs/ep01.srt` 和 `subs/ep01.en.srt` 就是这种文件（**当中文字幕上传的 `subs/ep01.srt` 要是不带 `--bilingual` 写的那一份**：带了 `--bilingual`，这个文件每条是中英两行；双语的用另一个前缀，见上一条）。步骤（<https://support.google.com/youtube/answer/2734796>）：YouTube Studio → 左侧 Subtitles → 选视频 → ADD LANGUAGE → Subtitles 下点 ADD → Upload file → With timing → 选文件 → Save；每种语言加一次。这时成片用不带字幕的：`mix_episode.py …` 不传 `--ass`（另存一个文件名）。抖音 / B 站能不能上传字幕文件没查，按烧进画面处理。
 - **竖屏版的英文 / 双语**：对竖屏那份剪辑单做同样的事，前缀用它自己的——`retime_subtitles.py edit/ep01_9x16.edl.json --out subs/ep01_9x16` 同时写出 `subs/ep01_9x16.en.srt / .en.ass`（竖屏的版式），再 `mix_episode.py edit/ep01_9x16.edl.json --out final/ep01_9x16_en.mp4 --ass subs/ep01_9x16.en.ass`；双语同样另用一个前缀（`--out subs/ep01_9x16_bi --bilingual`）。竖屏一行放得下的英文更少（脚本打印这份版式一行多少个字母，超过两行照样警告）：竖屏版的译文要更短。
-- 字号（按 1080p，其他尺寸等比）：只有英文的 `.en.ass` 是 46 px；双语的 `.ass` 里中文 58 px、英文 36 px。
+- 字号（按 1080p，其他尺寸等比）：只有英文的 `.en.ass` 是 46 px；双语的 `.ass` 里中文 58 px、英文 36 px。双语的一句是**一条**字幕（中文在上、英文在下，整块立在下边距上）：英文折成两行时中文那一行跟着上移一行，英文始终在中文下面——以前两种语言各是一条，竖屏里英文一折行就被渲染器挪到中文上面。
 - 英文译文的长度：一行约 42 个字母，超过两行会警告——译短一点，短剧的字幕停留只有一两秒。翻译本身由写分镜的 LLM 做（意译、口语化，不逐字译）。
 
 ## 7. AI 生成内容的标注

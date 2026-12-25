@@ -1908,6 +1908,32 @@ def case_english(root: Path) -> list[str]:
     zh_srt = (root / "subs/ep01.srt").read_text(encoding="utf-8")
     if both.returncode != 0 or "开始吧\nLet us begin." not in zh_srt:
         notes.append(f"--bilingual with English text: exit {both.returncode}, the .srt {zh_srt[:120]!r}")
+    # ... and the English stands UNDER the Chinese line also when it needs two rows, as it often does in a portrait frame
+    # (as two subtitle events the renderer moved it above). Measured on a rendered frame: the rows of the picture that
+    # go dark when the English is made invisible are the English rows.
+    sys.path.insert(0, str(HERE))
+    import retime_subtitles as rs
+    (root / "logs").mkdir(exist_ok=True)
+    cue = [{"text": "一壶热酒再借你的后院一用", "en": "A pot of hot wine, and lend me your backyard for one night.",
+            "start": 0.0, "end": 2.0, "name": "A"}]
+    rs.write_ass(root / "logs/two.ass", cue, 1080, 1920, rs.default_font(), True)
+    two = (root / "logs/two.ass").read_text(encoding="utf-8-sig")
+    (root / "logs/two_zh.ass").write_text(two.replace("{\\rEn}", "{\\rEn\\alpha&HFF&}"), encoding="utf-8-sig")
+
+    def text_rows(name: str) -> set:
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1080x1920:r=24:d=1", "-vf",
+                              f"subtitles=logs/{name}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                             cwd=root, capture_output=True).stdout
+        return {y for y in range(1920) if max(raw[y * 1080:(y + 1) * 1080]) > 128} if len(raw) == 1080 * 1920 else set()
+
+    every, chinese = text_rows("two.ass"), text_rows("two_zh.ass")
+    english = every - chinese
+    events = [ln for ln in two.splitlines() if ln.startswith("Dialogue:")]
+    if len(events) != 1 or "{\\rEn}" not in two or r"\N" not in two.split("{\\rEn}")[-1] or not chinese or not english \
+            or min(english) <= max(chinese):
+        notes.append(f"two languages in a portrait frame, the English on two rows: {len(events)} subtitle event(s) for the cue; "
+                     f"in the picture the Chinese is on rows {min(chinese, default=-1)}-{max(chinese, default=-1)}, the English "
+                     f"on rows {min(english, default=-1)}-{max(english, default=-1)} (it belongs below)")
     run(sub, root)
     # a cut that moved: the second film is named as out of date too
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
@@ -2231,6 +2257,11 @@ def case_broken_storyboard(root: Path) -> list[str]:
               "episode: \"stagings\" is a list of objects", 2),
              ("voice_list", lambda e: e["characters"][0].__setitem__("voice_reference", ["audio/hero.wav"]),
               "character hero: \"voice_reference\" is text, found list", 2),
+             # ... and two that the validator itself ended in a traceback on
+             ("accepted_text", lambda e: e["segments"][0].__setitem__("accepted_take", "takes/x.mp4"),
+              "segment s01: \"accepted_take\" is an object", 2),
+             ("places_text", lambda e: e.__setitem__("stagings", [{"scene_id": "room", "segment": "s01", "places": "hero left"}]),
+              "staging 1 (room/s01): \"places\" is a list of objects", 2),
              ("no_segments", lambda e: e.__setitem__("segments", []), "episode: no segments yet", 0))
     for name, change, said, status_code in slips:
         v, s = broken(name, change)
@@ -2246,6 +2277,63 @@ def case_broken_storyboard(root: Path) -> list[str]:
     if v.returncode != 0 or s.returncode != 0:
         notes.append(f"a storyboard with nothing wrong (duration 4.0): the validator exit {v.returncode}, the overview exit "
                      f"{s.returncode}: {(v.stderr.strip() or v.stdout.strip())[-200:]}")
+    # the tools that read the storyboard as plain JSON - the stills plan, the edit list, and through the edit list the
+    # subtitles and the mix - end in the same one line. The slip is put into the episode's own file for these: the
+    # edit list names that file.
+    ep_file = root / "episodes/ep01.json"
+    kept = ep_file.read_bytes()
+    readers = {"plan_stills.py": [py, str(HERE / "plan_stills.py"), "episodes/ep01.json"],
+               "make_edl.py": [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out", "edit/slip.edl.json"],
+               "retime_subtitles.py": [py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/slip", "--aligner",
+                                       "units", "--units-dir", "units", "--no-write-back"],
+               "mix_episode.py": [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--out", "final/slip.mp4", "--dry-run"]}
+    raw_slips = (("a segment that is a text", lambda e: e["segments"].__setitem__(0, "s01"), tuple(readers)),
+                 ("characters as a text", lambda e: e.__setitem__("characters", "hero"), ("plan_stills.py", "make_edl.py")),
+                 ("first_frame as a list", lambda e: e["segments"][0].__setitem__("first_frame", ["bible/a.png"]), ("plan_stills.py",)),
+                 ("a dialogue that is a text", lambda e: e["segments"][1]["shots"][0].__setitem__("dialogue", ["开始吧"]),
+                  ("retime_subtitles.py", "mix_episode.py")),
+                 ("accepted_take as a text", lambda e: e["segments"][0].__setitem__("accepted_take", "takes/x.mp4"),
+                  ("retime_subtitles.py", "mix_episode.py")))
+    for what, change, which in raw_slips:
+        ep = json.loads(json.dumps(good))
+        change(ep)
+        ep_file.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+        for name in which:
+            r = run(readers[name], root)
+            if r.returncode != 2 or "Traceback" in r.stderr or "the storyboard cannot be used as it is - episodes/ep01.json:" not in r.stderr \
+                    or "validate_episode.py" not in r.stderr or len(r.stderr.strip().splitlines()) != 1:
+                notes.append(f"{what}, read by {name}: exit {r.returncode} ({'a traceback' if 'Traceback' in r.stderr else 'no traceback'}): "
+                             f"{r.stderr.strip()[-200:]!r}")
+        if what == "accepted_take as a text":
+            # the disk report goes on - other episodes are measured - but calls none of this one's take folders free
+            d = run([py, str(HERE / "disk_report.py")], root)
+            unknown = next((ln for ln in d.stdout.splitlines() if ln.strip().startswith("?")), "")
+            if d.returncode != 0 or "Traceback" in d.stderr or "episodes/ep01.json cannot be read as a storyboard" not in d.stdout \
+                    or "ep01" not in unknown or re.search(r"^\s+[ABC]\s+\d+\.\d MB\s+[1-9]", d.stdout, re.M):
+                notes.append(f"the disk report with a storyboard it cannot read: exit {d.returncode}, its take folders "
+                             f"{'in no tier' if 'ep01' in unknown else 'NOT set aside'}: {(d.stderr.strip() or d.stdout.strip())[:260]!r}")
+    ep_file.write_bytes(kept)
+    for junk in ("edit/slip.edl.json", "subs/slip.srt", "subs/slip.ass"):
+        if (root / junk).exists():
+            notes.append(f"{junk} was written from a storyboard that cannot be used")
+    # an outline - assets and no "segments" yet - is no slip for the stills plan: the pictures are made from it
+    outline = {k: v for k, v in good.items() if k != "segments"}
+    (root / "episodes/outline.json").write_text(json.dumps(outline, ensure_ascii=False, indent=1), encoding="utf-8")
+    r = run([py, str(HERE / "plan_stills.py"), "episodes/outline.json"], root)
+    if r.returncode != 0 or "plan with every command" not in r.stdout:
+        notes.append(f"plan_stills.py on an outline without segments: exit {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+    # a file to write into a folder that is not there: made where the tool writes one file, said truthfully elsewhere;
+    # an --out the tool does not use for this input is refused, not dropped
+    board = run([py, str(HERE / "render_storyboard.py"), "episodes/ep01.json", "--out", "newfolder/board.md"], root)
+    gone = run([py, str(HERE / "validate_episode.py"), "nofolder/ep01.json"], root)
+    clip = json.loads((root / "edit/ep01.edl.json").read_text(encoding="utf-8"))["segments"][0]["video"]
+    sheet = run([py, str(HERE / "contact_sheet.py"), clip, "--out", "sheets/one.jpg"], root)
+    if board.returncode != 0 or not (root / "newfolder/board.md").is_file() or gone.returncode != 2 \
+            or "the folder nofolder does not exist" not in gone.stderr or sheet.returncode == 0 or "--out-dir sheets" not in sheet.stderr \
+            or "Traceback" in board.stderr + gone.stderr + sheet.stderr:
+        notes.append(f"an output folder that is not there yet: render_storyboard.py exit {board.returncode} "
+                     f"({board.stderr.strip()[-100:]!r}); a storyboard in a folder that does not exist: {gone.stderr.strip()[-120:]!r}; "
+                     f"contact_sheet.py <clip> --out: exit {sheet.returncode}, {sheet.stderr.strip()[-140:]!r}")
     return notes
 
 
@@ -2568,7 +2656,7 @@ def case_subtitle_sets(root: Path) -> list[str]:
     seen = run(status, root).stdout
     if two.returncode != 0 or len(stamp_zh) != 2 or len(stamp_bi) != 2 or stamp_zh[0] != stamp_bi[0] or not stamp_zh[0].startswith("; h3-cut: ") \
             or stamp_zh[1] != "; h3-text: zh" or stamp_bi[1] != "; h3-text: zh+en" or (edl.get("subtitles") or {}).get("bilingual") is not True \
-            or ass("ep01_bi").count("Dialogue:") != 2 * ass("ep01").count("Dialogue:") \
+            or ass("ep01_bi").count("{\\rEn}") != ass("ep01").count("Dialogue:") or not ass("ep01").count("Dialogue:") \
             or "final/ep01_bi.mp4 (subtitles subs/ep01_bi.ass) - belongs to this cut" not in seen:
         notes.append(f"two sets of subtitle files: stamps {stamp_zh} / {stamp_bi}, the record says bilingual "
                      f"{(edl.get('subtitles') or {}).get('bilingual')}: {said(seen, 'also mixed').strip()[:200]}")
@@ -2623,8 +2711,9 @@ def case_subtitle_sets(root: Path) -> list[str]:
     # both languages written again WITHOUT the option: the file loses a row, and the run says so
     lost = run(sub + ["subs/ep01_bi"], root)
     if "held both languages" not in lost.stdout or "--bilingual" not in lost.stdout or ass("ep01_bi").count("Dialogue:") != 1 \
-            or "held both languages" in run(sub + ["subs/ep01_bi"], root).stdout:
-        notes.append(f"a two-language file written again without --bilingual: {ass('ep01_bi').count('Dialogue:')} line(s) left: "
+            or "{\\rEn}" in ass("ep01_bi") or "held both languages" in run(sub + ["subs/ep01_bi"], root).stdout:
+        notes.append(f"a two-language file written again without --bilingual: {ass('ep01_bi').count('Dialogue:')} line(s) left, the "
+                     f"English {'still in it' if '{' + chr(92) + 'rEn}' in ass('ep01_bi') else 'gone'}: "
                      f"{[ln for ln in lost.stdout.splitlines() if ln.startswith('WARN')][:2]}")
     return notes
 
@@ -2736,16 +2825,19 @@ def case_texts_that_meet(root: Path) -> list[str]:
     if "a caption ends with its entry" not in short.stdout or "0.000s -   1.000s" not in row or "its entry s01" not in listed:
         notes.append(f"a caption on an entry shorter than the caption: {row.strip()[:120]!r}; add_titles.py said "
                      f"{[ln.strip()[:160] for ln in short.stdout.splitlines() if '北京' in ln][:2]}")
-    # a caption that starts exactly on a cut is marked once in the timeline, on the clip it shows over
+    # a caption that starts exactly on a cut is marked once in the timeline, on the clip it shows over - and so is a
+    # title that runs on over the next clip (here from s01 into the card): one marker, on the clip it starts over
     edl_path.write_bytes(base)
     frames("s01", 2, 33)
-    run(add + ["--card-after", "s01", "三年后", "--caption", "s02", "北京"], root)
+    run(add + ["--title", "霜刃", "--card-after", "s01", "三年后", "--caption", "s02", "北京"], root)
     if importlib.util.find_spec("opentimelineio"):
         out = run([py, str(HERE / "export_otio.py"), "edit/ep01.edl.json", "--out", "edit/ep01"], root)
         timeline = (root / "edit/ep01.otio").read_text(encoding="utf-8") if (root / "edit/ep01.otio").is_file() else ""
-        if out.returncode != 0 or "2 yellow marker(s)" not in out.stdout or timeline.count("CAPTION: 北京") != 1:
-            notes.append(f"a caption that starts on a cut, in the exported timeline: exit {out.returncode}, "
-                         f"{timeline.count('CAPTION: 北京')} marker(s) for it: "
+        if out.returncode != 0 or "3 yellow marker(s)" not in out.stdout or timeline.count("CAPTION: 北京") != 1 \
+                or timeline.count("TITLE: 霜刃") != 1:
+            notes.append(f"a caption that starts on a cut and a title that runs over two clips, in the exported timeline: exit "
+                         f"{out.returncode}, {timeline.count('CAPTION: 北京')} marker(s) for the caption, "
+                         f"{timeline.count('TITLE: 霜刃')} for the title: "
                          f"{[ln.strip()[:120] for ln in out.stdout.splitlines() if 'marker' in ln][:1]}")
     # a freeze card that went stale: the command that makes it again is the card's own - length, darkness, place
     edl_path.write_bytes(base)
@@ -3081,8 +3173,8 @@ def main():
             record("validate_episode.py --rhythm (how the camera is written)", "FAIL", f"{type(e).__name__}: {e}")
 
         # words that come out as something else: each one the audit names is found where it was put, and the sentences
-        # written beside them on purpose - coloured light on a face, eyes on a glowing screen, two people who are both in
-        # the segment's list, a way through a door with its direction, two fast actions - are left alone
+        # written beside them on purpose - coloured light on a face, eyes on a glowing screen, a screen that goes white, two
+        # people who are both in the segment's list, a way through a door with its direction, two fast actions - are left alone
         try:
             def said_of(i, start, action, **more):
                 return dict({"index": i, "start": start, "framing": "a medium shot of the room", "camera": "The camera holds a static shot.",
@@ -3104,7 +3196,7 @@ def main():
                                                said_of(3, 8.0, "Hero looks at the broken chair and then at her.",
                                                        performance="The colour drains from his face.")]),
                 part("n01", ["hero"], [said_of(1, 0, "Red light from the sign outside washes over Hero's face while he waits at the window."),
-                                       said_of(2, 4.0, "Hero keeps his eyes on the glowing screen of the phone in his hand, thumb still."),
+                                       said_of(2, 4.0, "Hero keeps his eyes on the glowing screen of the phone in his hand, thumb still, until the screen goes white."),
                                        said_of(3, 8.0, "Hero walks into the room, away from the camera, and stops at the table.")]),
                 part("n02", ["hero", "anna"], [said_of(1, 0, "Two figures stand at the window, Hero on the left and Anna on the right."),
                                                said_of(2, 4.0, "Anna trips on the step and falls to her knees beside the table."),

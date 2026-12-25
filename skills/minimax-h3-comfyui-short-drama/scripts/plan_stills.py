@@ -710,7 +710,8 @@ def main():
         if not m or int(m.group(1)) % 32 or int(m.group(2)) % 32:
             sys.exit(f"--canvas {a.canvas}: write it as WIDTHxHEIGHT, both multiples of 32 (e.g. 1536x864)")
         canvas = (int(m.group(1)), int(m.group(2)))
-    raw = json.loads(Path(a.episode).read_text(encoding="utf-8"))
+    from storyboard import read_checked                  # a text where a list of objects belongs: one line, no traceback
+    raw = read_checked(a.episode)
     ids = {c["id"] for c in raw.get("characters", [])}
     for who in a.back + a.side:
         if who not in ids:

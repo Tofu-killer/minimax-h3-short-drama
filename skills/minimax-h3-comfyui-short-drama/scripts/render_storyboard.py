@@ -101,6 +101,7 @@ def main():
                 esc(getattr(sh, "lighting", "")), esc("<br>".join(lines)),
                 esc(getattr(sh, "sound_cue", ""))]) + " |")
         out += ["", f"环境声：{esc(seg.soundscape)}　配乐：{esc(seg.music)}", ""]
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)   # --out qc/board.md before qc/ exists: make it, as the others do
     Path(a.out).write_text("\n".join(out), encoding="utf-8")
     print(f"wrote {a.out}")
 

@@ -171,6 +171,7 @@ scripts/new_episode.py episodes/ep01.json --check episodes/ep02.json        # �
   - 每集自己的：`prompts/ep02/`、`takes/ep02/`、`selects/ep02/`、`edit/ep02.edl.json`、`subs/ep02.*`、`final/ep02.mp4`（脚本按分镜的文件名取）。
   - 共用的：`bible/`。**这一集的首帧 / 关键帧图名字里带上集号**（`bible/ep02_first_s01.png`）：和上一集某张首帧同名、提示词又不一样时，`validate_episode.py` 报错并给出建议的名字（同名同提示词是同一张图，不报）。`plan_stills.py` 自己起名的东西——首帧提示词文件、候选文件夹、每段的场景裁切——在有 `previous_episode` 的分镜里自动带集号（`bible/prompts/first_ep02_s01.txt`、`first/candidates/ep02_s01`、`<场景>_ep02_s01_crop.png`），第 1 集的文件不动。`bible/stills_plan.md` 是「最近一次为哪一集列的清单」，两集轮流跑会互相覆盖，用哪集跑哪集。
   - 放在同一个文件夹里的 QC 报告（`qc/probe`、带 `--out-dir` 的联络表）按集分开：`--out qc/ep02/probe`。
+  - **采纳时别拿错集的片段**：两集都有 s01，`observe_take.py takes/ep01/s01/…mp4 --episode episodes/ep02.json --segment s01` 这种手滑以前会把第 1 集的片段记成第 2 集的采纳。现在它按片段所在的 `takes/<集名>/` 和片段记录里的提示词文件夹认出这是另一份分镜的片段，拒绝并说明（退出码 1，什么都不写）；确实要这么做（把上一集的片段当这一集的素材）才加 `--force`。
 - **新角色、新场景**：加进 ep02 的资产表，照第 1 集的流程出定妆图；`plan_stills.py episodes/ep02.json` 只把还没有的图列为要做的。
 - **`--check`**：只读，退出码总是 0。列出两集里同一个 id 的资产不一样的地方（短语改了词、换了参考图、换了音色样本）和只在一边有的 id。跨集想保持一致的都应该一字不差；有意的变化（角色老了十岁）更适合登记成 `variants`（§3），那样两集的资产表仍然相同。
 - **前情提要**（第 2 集开头放的上集回顾）是从第 1 集的片段另剪的一份：`publishing.md` §5。

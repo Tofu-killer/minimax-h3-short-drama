@@ -827,6 +827,10 @@ def storyboard_of(edl: dict, edl_path: Path) -> tuple[dict | None, Path | None]:
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(raw, dict):
+            import storyboard                                # a slip in the file ends in one line, not in a traceback
+            said = storyboard.raw_problem(raw)               # in the tool that reads the lines from it
+            if said:
+                raise storyboard.StoryboardError(f"{cand.as_posix()}: {said}")
             return raw, cand
     return None, None
 

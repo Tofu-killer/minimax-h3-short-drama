@@ -167,7 +167,7 @@ def main():
     ap.add_argument("--max", type=int, default=12, help="frames per sheet")
     ap.add_argument("--cols", type=int, default=4)
     ap.add_argument("--width", type=int, default=480, help="width of one frame in the sheet")
-    ap.add_argument("--out-dir")
+    ap.add_argument("--out-dir", help="for clips: the folder the sheets go to (default: next to each clip)")
     a = ap.parse_args()
     if a.freeze_tail is None:
         a.freeze_tail = 1.0 if a.episode else 0.0
@@ -179,6 +179,9 @@ def main():
             print("NOTE: no TrueType font found (set H3_QC_FONT) - the sheet is unstamped, use the legend below")
         cut_sheet(Path(a.edl), Path(a.out) if a.out else None, a.width, font)
         return
+    if a.out:                                # it was taken without a word, and the sheet went somewhere else
+        sys.exit(f"--out {a.out} names the sheet of an edit list (with --edl). The sheet of a clip is written next to the "
+                 f"clip under the clip's name; to collect the sheets in one folder: --out-dir {Path(a.out).parent.as_posix() or '.'}")
     if not a.files:
         sys.exit("give clips (or glob patterns), or --edl <edit list>")
 

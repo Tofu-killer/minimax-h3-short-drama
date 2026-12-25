@@ -280,6 +280,96 @@ def unknown_fields(raw: dict) -> list[str]:
     return out
 
 
+def _not_a_take(where: str, value) -> str:
+    return (f"{where}: \"accepted_take\" is an object ({{\"path\": ..., \"sha256\": ...}} - observe_take.py writes it; take the "
+            f"field out for a segment without an accepted take), found {type(value).__name__} ({str(value)[:40]!r})")
+
+
+def _staging_shape(st: dict, k: int) -> str:
+    """'' - or what one entry of "stagings" holds in another shape than the prompt builder reads."""
+    where = f"staging {k} ({st.get('scene_id')}/{st.get('segment')})"
+    places, later = st.get("places"), st.get("enters_later")
+    if places is not None and not (isinstance(places, list) and all(isinstance(x, dict) for x in places)):
+        return (f"{where}: \"places\" is a list of objects ([{{\"character\": ..., \"at\": ...}}, ...]), found "
+                f"{type(places).__name__} ({str(places)[:40]!r})")
+    if later is not None and not (isinstance(later, list) and all(isinstance(x, str) for x in later)):
+        return (f"{where}: \"enters_later\" is a list of character ids ([\"...\", ...]), found {type(later).__name__} "
+                f"({str(later)[:40]!r})")
+    return ""
+
+
+def raw_problem(raw) -> str:
+    """'' - or the first place where the plain JSON of a storyboard has another shape than the tools that read it as
+    plain JSON count on (the stills plan, the edit list, the subtitle checks): a text where a list of objects belongs,
+    a list where one file path belongs. They ended in a traceback there. Fields that are MISSING are not this function's
+    business - an outline has no segments yet, and plan_stills.py works from it; load_episode() and validate_episode.py
+    say everything else."""
+    if not isinstance(raw, dict):
+        return f"the file holds a {type(raw).__name__}, not an object with title / ratio / characters / scenes / segments"
+
+    def objects(owner: dict, key: str, where: str, one: str) -> str:
+        value = owner.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, list):
+            return f"{where}: \"{key}\" is a list ([ ... ]), found {type(value).__name__}"
+        odd = next((x for x in value if not isinstance(x, dict)), None)
+        return "" if odd is None else f"{where}: a {one} is an object ({{ ... }}), found {type(odd).__name__} ({str(odd)[:40]!r})"
+
+    def texts(owner: dict, key: str, where: str) -> str:
+        value = owner.get(key)
+        if value is None or (isinstance(value, list) and all(isinstance(x, str) for x in value)):
+            return ""
+        return f"{where}: \"{key}\" is a list of texts ([\"...\", ...]), found {type(value).__name__} ({str(value)[:40]!r})"
+
+    def one_path(owner: dict, key: str, where: str) -> str:
+        value = owner.get(key)
+        return "" if value is None or isinstance(value, str) else (
+            f"{where}: \"{key}\" is one file path (a text in quotes), found {type(value).__name__} ({str(value)[:40]!r})")
+
+    for key, one in (("characters", "character"), ("scenes", "scene"), ("props", "prop"), ("segments", "segment"),
+                     ("stagings", "staging")):
+        said = objects(raw, key, "episode", one)
+        if said:
+            return said
+        for x in raw.get(key) or []:
+            where = f"{one} {x.get('id', '?')}"
+            if key != "stagings" and "id" in x and not isinstance(x["id"], str):
+                return f"{where}: \"id\" is text, found {type(x['id']).__name__} ({str(x['id'])[:40]!r})"
+            if key in ("characters", "scenes", "props"):
+                said = texts(x, "reference_images", where)
+                if said:
+                    return said
+        for k, st in enumerate(raw.get(key) or [] if key == "stagings" else [], 1):
+            said = _staging_shape(st, k)
+            if said:
+                return said
+    for seg in raw.get("segments") or []:
+        where = f"segment {seg.get('id', '?')}"
+        said = objects(seg, "shots", where, "shot") or texts(seg, "character_ids", where) or texts(seg, "prop_ids", where) \
+            or one_path(seg, "first_frame", where) or one_path(seg, "last_frame", where)
+        if said:
+            return said
+        if seg.get("accepted_take") is not None and not isinstance(seg["accepted_take"], dict):
+            return _not_a_take(where, seg["accepted_take"])
+        for n, shot in enumerate(seg.get("shots") or [], 1):
+            at = f"{where} shot {shot.get('index', n)}"
+            said = objects(shot, "dialogue", f"{at} dialogue", "dialogue") or one_path(shot, "keyframe", at)
+            if said:
+                return said
+    return ""
+
+
+def read_checked(path: str | Path) -> dict:
+    """The storyboard as plain JSON, for a tool that reads it that way. A shape it cannot work with (raw_problem) is a
+    StoryboardError: the guard every script runs through says it in one line and names validate_episode.py."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    said = raw_problem(raw)
+    if said:
+        raise StoryboardError(f"{Path(path).as_posix()}: {said}")
+    return raw
+
+
 def load_episode(path: str | Path) -> Episode:
     path = Path(path)
     base = path.parent
@@ -310,6 +400,8 @@ def load_episode(path: str | Path) -> Episode:
             raise StoryboardError(f"{seg_at}: a segment is an object ({{ ... }}), found {type(s).__name__} ({str(s)[:40]!r})")
         s = {**s, "first_frame": _resolve(base, _one_path(s, "first_frame", seg_at)),
              "last_frame": _resolve(base, _one_path(s, "last_frame", seg_at))}
+        if s.get("accepted_take") is not None and not isinstance(s["accepted_take"], dict):
+            raise StoryboardError(_not_a_take(seg_at, s["accepted_take"]))
         s.pop("first_frame_prompt", None)   # LLM-stage field, not needed at generation time
         s.setdefault("style", raw.get("style", "Live-action, cinematic"))   # episode style is the default for every segment
         shots = []
@@ -325,6 +417,10 @@ def load_episode(path: str | Path) -> Episode:
         odd = stagings if not isinstance(stagings, list) else next(x for x in stagings if not isinstance(x, dict))
         raise StoryboardError(f"episode: \"stagings\" is a list of objects ([{{\"scene_id\": ..., \"segment\": ..., ...}}, ...]), "
                               f"found {type(odd).__name__} ({str(odd)[:40]!r})")
+    for k, st in enumerate(stagings, 1):
+        said = _staging_shape(st, k)
+        if said:
+            raise StoryboardError(said)
     ep = Episode(title=raw["title"], ratio=raw["ratio"], style=raw.get("style", "Live-action, cinematic"),
                  characters=characters, scenes=scenes, props=props, segments=segments,
                  synopsis=raw.get("synopsis", ""), stagings=stagings,

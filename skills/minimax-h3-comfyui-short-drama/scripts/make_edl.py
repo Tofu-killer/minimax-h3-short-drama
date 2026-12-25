@@ -358,7 +358,8 @@ def main():
     a = ap.parse_args()
 
     ep_path = Path(a.episode)
-    ep = json.loads(ep_path.read_text(encoding="utf-8"))
+    from storyboard import read_checked                  # a text where a list of objects belongs: one line, no traceback
+    ep = read_checked(ep_path)
     names = {c["id"]: c.get("name", c["id"]) for c in ep.get("characters", [])}
     out_path = Path(a.out)
     # the earlier edit list: its entries are kept unless --overwrite / --pick rebuilds them; its name, size, frame rate,

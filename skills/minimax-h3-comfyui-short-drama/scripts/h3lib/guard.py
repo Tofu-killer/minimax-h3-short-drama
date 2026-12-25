@@ -25,6 +25,10 @@ def run(main) -> None:
         name = str(e.filename) if e.filename else str(e)
         if os.path.basename(name) in ("ffmpeg", "ffprobe", "ffmpeg.exe", "ffprobe.exe"):
             _stop(f"{name} was not found - install ffmpeg and put it on PATH, then run selfcheck.py")
+        folder = os.path.dirname(name)
+        if folder and not os.path.isdir(folder):             # a file to WRITE into a folder that is not there reads the same
+            _stop(f"file not found: {name} - the folder {folder} does not exist (a file to read: check the path; a file to "
+                  f"write: make the folder first)")
         _stop(f"file not found: {name} - check the path")
     except (IsADirectoryError, PermissionError) as e:
         _stop(f"cannot read {e.filename}: {e.strerror} - a file path is expected here")

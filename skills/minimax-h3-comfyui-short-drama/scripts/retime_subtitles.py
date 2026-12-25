@@ -167,9 +167,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         text = wrap(c["text"], lay["limit"], lay["cap"])
         if text.count(r"\N") > 1:
             long.append(c)
-        rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},Zh,{c.get('name', '')},0,0,0,,{text}")
         if bilingual and c.get("en"):
-            rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},En,{c.get('name', '')},0,0,0,,{wrap_words(c['en'], lay['cap_en'])}")
+            # ONE event for the two languages: the Chinese row(s), then the English in its own style (\rEn), the block
+            # standing on the lower margin. As two events the renderer kept them apart by itself, and an English text
+            # of two rows - common in a portrait frame - was moved ABOVE the Chinese line it belongs under.
+            rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},Zh,{c.get('name', '')},0,0,{lay['mv_en']},,"
+                        f"{text}\\N{{\\rEn}}{wrap_words(c['en'], lay['cap_en'])}")
+        else:
+            rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},Zh,{c.get('name', '')},0,0,0,,{text}")
     path.write_text(head + "\n".join(rows) + "\n", encoding="utf-8-sig")
     return {**lay, "long": long}
 
@@ -215,7 +220,7 @@ def main():
     ap.add_argument("--language", default="zh")
     ap.add_argument("--aligner-cmd", help='external aligner: command template using {audio} and {text}, prints units JSON')
     ap.add_argument("--units-dir", help="folder with <segment_id>.units.json for --aligner units")
-    ap.add_argument("--bilingual", action="store_true", help="add the lines' `en` text as a second ASS line")
+    ap.add_argument("--bilingual", action="store_true", help="put the lines' `en` text under the Chinese line in the .ass / .srt (one subtitle, two languages)")
     ap.add_argument("--font", default=default_font(),
                     help="font for the Chinese line in the .ass (default: Microsoft YaHei on Windows, PingFang SC on macOS, elsewhere the "
                          "first installed family that can draw Chinese; on this machine: %(default)s)")
