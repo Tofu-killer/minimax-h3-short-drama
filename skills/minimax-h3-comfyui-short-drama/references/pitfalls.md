@@ -8,7 +8,7 @@
 |------|-----------|------|
 | 控制台刷 51 行 `ERROR lora diffusion_model.blocks.N.adaln_proj.linear.weight shape '[96768, 8]' is invalid for input of size 260112384`（最后一行是 `final_layer`；任务照常跑完，不会中断） | FL2V 8 步 **v1.2** 的 LoRA 挂在了 `pruned` 底模上：它多改的 51 个时间调制层在 `pruned` 底模里是另一种存法，被逐个跳过，只有 208 个模块生效 | 换成 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16` + shift 6 / 3（附带的 `h3_fl2va*.api.json`）；正常时控制台是一行 `… 208 patches attached`、没有 `ERROR lora` |
 | 同样的 51 行 `ERROR lora … adaln_proj …`，挂的是 Turbo Fusion | 用了不带 `pruned` 的那套 Fusion 文件：它的时间调制层是按完整底模存的，`pruned` 底模上对不上，被逐个跳过 | 换成仓库 `pruned/` 目录里同名、以 `_pruned_comfyui` 结尾的文件（`local-stack-and-acceleration.md` §2）；`comfy_submit.py` 的预览会提前指出这种配错 |
-| 存下来的片段比采样出来的软一层：颗粒被抹平、暗部渐变出色带，放大或调色之后更明显 | ComfyUI 0.37.2 的 `SaveVideo` 在 `auto` 下用编码器自己的默认质量（H.264 CRF 23）；0.39.0 起默认才是 18。成片阶段 `mix_episode.py` 用的是 CRF 16，损失出在片段这一步 | 要进成片的片段提交时加 `--crf 16`（`comfy_submit.py`，文件大约大 2–4 倍）；已经出好的片段不用重采：精修从留下的 latent 起步（`quality-pipeline.md` §2），不经过这个 mp4 |
+| 片段放大或调色之后有压缩痕迹：暗部渐变出色带、颗粒糊成块、细纹理发虚（ComfyUI 里的预览就是这个文件，所以在界面上看不出差别） | ComfyUI 0.37.2 的 `SaveVideo` 在 `auto` 下用编码器自己的默认质量（H.264 CRF 23）；0.39.0 起默认才是 18。成片阶段 `mix_episode.py` 用的是 CRF 16，损失出在片段这一步 | 要进成片的片段提交时加 `--crf 16`（`comfy_submit.py`；文件会变大——按 H.264 的一般规律是两三倍，颗粒重的画面更多，没有在 H3 的片段上量过）；已经出好的片段不用重采：精修从留下的 latent 起步（`quality-pipeline.md` §2），不经过这个 mp4 |
 | 背景横向拖影、颗粒 | 4 步 Turbo + 大动态；544p LoRA 跑 768p；shift 和 LoRA 的版本不配（FL2V v1.0 的 768p 版要 6/3，v1.2 和 Ref2V 用默认的 12/3） | 改 8 步 `_768p_` 版 LoRA，shift 按 `comfyui-nodes.md` §1 的版本表；`comfy_submit.py` 的预览会指出不配的情况；大动态镜头拆短 |
 | 皮肤塑料/油腻、笑容夸张 | 步数 > 8 或 LoRA 强度 > 1；Ref2VA 多参考；表情词抽象 | 强度 0.8–0.95；表情写具体（`confident half-smile, lips closed`）；二采去油或 Ref-Patch |
 | 双眼发光、面部变形 | 多参考图职责冲突；参考图小脸；长段 15 s | 一职责一图；脸占画面 ≥ 1/3 的正面图；段压到 ≤ 10 s |
