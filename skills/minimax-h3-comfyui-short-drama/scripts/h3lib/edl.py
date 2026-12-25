@@ -59,7 +59,7 @@ def shape_notes(segments: list, width: int, height: int, fit: str = "") -> list[
         out.append(f"{seg.get('id', '?')}: the clip is {size} ({w / h:.2f}:1), the film {width}x{height} ({width / height:.2f}:1) - "
                    + (cover if fit == "cover" else contain if fit == "contain" else f"{cover}; {contain}")
                    + ". Cutting cannot turn one shape into the other: make the segment in the film's shape, or choose which loss "
-                     "you accept (references/qc-and-assembly.md, the --fit row)")
+                     "you accept (references/qc-and-assembly.md, the --fit entry)")
     return out
 
 

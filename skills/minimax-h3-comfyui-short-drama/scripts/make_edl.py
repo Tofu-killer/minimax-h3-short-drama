@@ -23,7 +23,11 @@ Everything downstream reads this single file: retime_subtitles.py (fills line ti
 mix_episode.py (cuts, mixes, masters), export_capcut_draft.py / export_otio.py (editable projects).
 Hand edits belong here too: nudge a cut, add "music" / "ambience", set an L-cut.
 Re-running keeps your manual edits for segments that already exist in --out unless --overwrite is given
-(--overwrite rebuilds the segment entries; name, ambience, music and loudness of the edit list stay). A clip added to
+(--overwrite rebuilds the segment entries; name, ambience, music and loudness of the edit list stay). When an entry is
+rebuilt, what was set by hand about its sound stays and is said: a separate sound file ("audio": a path), a
+non-dialogue stem, a J-cut, a clip muted by hand. --pick on a clip of the same length also keeps the earlier cut
+points and L-cut (the clip was replaced, the edit was not); --overwrite applies the rule again and names an earlier
+cut that the rule does not give. A clip added to
 the selects folder later does not replace a kept entry by itself - the script says that it is there and gives the
 --pick that switches to it. Two clips for one segment in the selects folder are not guessed at: AMBIGUOUS, exit 2.
 
@@ -114,6 +118,64 @@ def keep_locked_lines(new: dict, before: dict | None) -> str:
         if old:
             ln.update({k: old[k] for k in ("start", "end", "locked", "gain_db") if k in old})
     return ""
+
+
+def keep_hand_edits(new: dict, before: dict | None, picked: bool, rule) -> list[str]:
+    """An entry is built again (--pick, --overwrite). Returns what to tell about the hand edits of the earlier entry.
+
+    Sound: a separate sound file ("audio": a path), a non-dialogue stem, a J-cut and a clip muted by hand ("audio": null
+    on a clip that has sound - told by the clip being the same file) stay in either case. The builder itself writes only
+    "native" / null, no stem and no J-cut, so each of these was somebody's decision, and dropping one in silence would
+    put the clip's own sound back into the film.
+    Cut points and the L-cut are the builder's own fields. --pick replaces the clip, not the edit: on a clip of the same
+    length the earlier values stay. --overwrite applies the rule again; a different earlier value is then named, so that
+    a cut nudged by hand is not lost unseen. `rule(frames)` is what the builder writes for a clip of that many frames."""
+    if not before:
+        return []
+    said = []
+    old = before.get("audio")
+    if isinstance(old, str) and old != "native":
+        new["audio"] = old
+        said.append(f'the sound of this segment stays {old} (set by hand in the earlier entry; it is cut at the same in and out '
+                    f'points as the picture, so it has to start on the same frame as the clip) - write "audio": "native" to use '
+                    f"the clip's own sound")
+    elif (old is None and "audio" in before and new.get("audio") == "native"
+          and before.get("clip_sha") and before.get("clip_sha") == new.get("clip_sha")):
+        new["audio"] = None
+        said.append('this segment stays silent ("audio": null was set by hand in the earlier entry)')
+    if before.get("nondialogue"):
+        new["nondialogue"] = before["nondialogue"]
+        said.append(f"the non-dialogue stem of the earlier entry stays ({before['nondialogue']})")
+    if float(before.get("j_cut") or 0):
+        new["j_cut"] = before["j_cut"]
+        said.append(f"the J-cut of the earlier entry stays ({before['j_cut']} s)")
+    was = {k: before.get(k) for k in ("in_frame", "out_frame", "l_cut")}
+    now = {k: new.get(k) for k in was}
+    if None in (was["in_frame"], was["out_frame"]):
+        return said
+    frames_differ = (was["in_frame"], was["out_frame"]) != (now["in_frame"], now["out_frame"])
+    l_differs = was["l_cut"] is not None and was["l_cut"] != now["l_cut"]
+    if not frames_differ and not l_differs:
+        return said
+    same_length = before.get("frames_total") == new.get("frames_total") and before.get("src_fps") == new.get("src_fps")
+
+    def told(frames: bool, values: dict) -> str:
+        return ", ".join(([f"frames [{values['in_frame']}, {values['out_frame']})"] if frames else [])
+                         + ([f"L-cut {values['l_cut']} s"] if l_differs else []))
+
+    if picked and same_length:
+        new.update({k: v for k, v in was.items() if v is not None})
+        said.append(f"the cut of the earlier entry stays ({told(frames_differ, was)}; the rule gives {told(frames_differ, now)}): "
+                    f"the new clip has the same {new.get('frames_total')} frames, so --pick replaced the clip and left the edit. "
+                    f"--overwrite applies the rule again")
+        return said
+    by_hand = (was["in_frame"], was["out_frame"]) != rule(int(before.get("frames_total") or 0))   # not what the rule writes
+    if by_hand or l_differs:
+        why = "this clip has another length" if not same_length else "--overwrite applies the rule again"
+        said.append(f"the earlier entry had {told(by_hand, was)} on a clip of {before.get('frames_total')} frames, which is not what "
+                    f"the rule gives - set by hand? This entry is built by the rule ({told(by_hand, now)}, "
+                    f"{new.get('frames_total')} frames; {why}): set it again if the earlier value was meant")
+    return said
 
 
 source_take, lines_of_take, script_drift, provenance = (take_records.source_take, take_records.lines_of_take,
@@ -254,6 +316,11 @@ def main():
                          "l_cut": a.l_cut if lines else 0.0, "j_cut": 0.0, "scene": seg.get("scene_id"), "lines": lines})
         print(f"{sid}: {clip.name} {info['width']}x{info['height']}, {info['frames']} frames -> use [{in_f}, {out_f}) = "
               f"{(out_f - in_f) / info['fps']:.3f}s{' (end freeze cut)' if cut else ''}, {len(lines)} line(s)")
+        def rule(total: int, cut=cut) -> tuple[int, int]:      # what this run writes for a clip of `total` frames
+            first = min(a.lead_trim_frames, max(0, total - 1))
+            return first, max(first + 1, total - cut)
+        for kept in keep_hand_edits(segments[-1], before.get(sid), sid in picks, rule):
+            print(f"  note {sid}: {kept}")
         lost = keep_locked_lines(segments[-1], before.get(sid))
         if lost:
             print(f"  note {sid}: {lost}")

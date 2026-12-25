@@ -49,7 +49,7 @@
 | **0.44.0** | Sol-H3-VAE（`minimax_h3_sol_vae_*`，24 层整段解码器） | `WARNING: No VAE weights detected, VAE not initalized.`（实际试过） |
 
 - 0.37.2 上没有 `MiniMaxH3LatentUpscaleWithModel` 时用社区节点 `LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler`；FunControl 在 0.37.2 已是原生，不必装社区版。
-- **要不要升级**：升到 ≥ 0.45 能拿到官方滑窗（≥ 0.48 的滑窗还多了逐窗接续的采样方式，见 `continuity-long-video.md` §3）、原生 latent 放大、两个出图节点和 RelayVSR，以及上表那几种更小、更快的权重（6 bit 底模省 5 GB 显存，Sol 解码器省解码时间——各自的数字见 `local-stack-and-acceleration.md` §2 与 `model-and-modes.md`）；升级前逐个核对已装节点的版本窗口（Spark-H3 跳过 0.41、只支持 0.38.x–0.40.x 与 0.42.x–0.44.x；Motion-Context 启动时会自检并拒绝不匹配的核心；FeiHou 流式块不与 kitchen 同用），并先整目录备份或另装一份便携版做 A/B，不要在唯一能出片的环境上直接升。
+- **要不要升级**：升到 ≥ 0.45 能拿到官方滑窗（≥ 0.48 的滑窗还多了逐窗接续的采样方式，见 `continuity-long-video.md` §3）、原生 latent 放大、两个出图节点和 RelayVSR，以及上表那几种更小、更快的权重（6 bit 底模省 5 GB 显存，Sol 解码器省解码时间——各自的数字见 `local-stack-and-acceleration.md` §2 与 `model-and-modes.md`）；升级前逐个核对已装节点的版本窗口（Spark-H3 跳过 0.41、只支持 0.38.x–0.40.x 与 0.42.x–0.44.x；Motion-Context 启动时会自检并拒绝不匹配的核心；FeiHou 流式块不与 kitchen 同用），并另装一份便携版做 A/B，不要在唯一能出片的环境上直接升——两份怎么共用模型、在新的那份上验收哪几项、一集做到一半为什么不升，见 `local-stack-and-acceleration.md` §6。
 
 **latent 的实际形状**（2026-11-23，在真实的 0.37.2 上用真实的 H3 视频 / 音频 VAE 实测）：
 

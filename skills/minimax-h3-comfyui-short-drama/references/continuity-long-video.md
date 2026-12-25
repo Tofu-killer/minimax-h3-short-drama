@@ -75,7 +75,7 @@
 - 人物只在首次出场完整定义，后续段写 `<Subject 1> is the girl already visible in the opening Latent Guide; <Picture 1> calibrates her identity`；上一段传入的 latent guide **不占** `<Picture/Video/Audio N>` 编号。
 - 上段最后一个 Shot 的起点 = 段长 − 重叠秒；内容选低速、轮廓清晰、少遮挡的可承接状态，不塞新剧情。
 - 两端钉死的桥接镜头至少 5 s，并把到达状态写进文本（`…ends with her at the doorway`）。
-- 描述正文 350–500 词；参考 ≤ 9 图 / 3 视频 / 3 音频 / 总 12 件，参考视频/音频各 2–15 s；**要保人物卡时不要同时挂参考视频**（视频里的人脸和音轨会压倒 `<Picture>`/`<Audio>`）。
+- 描述正文 350–500 词；参考 ≤ 9 图 / 3 视频 / 3 音频 / 总 12 件，参考视频/音频各 2–15 s；**要保人物卡时不要同时挂参考视频**（视频里的人脸和音轨会压倒 `<Picture>`/`<Audio>`）——例外是专门训练来把这件事反过来的换人 LoRA（`beyond-h3.md` §0b），不挂它时这条照旧。
 
 ## 5e. 源码级补充（`12-fresh-followup.md`）
 

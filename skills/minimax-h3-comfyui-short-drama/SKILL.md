@@ -92,7 +92,7 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 | `scripts/identity_gate.py --episode ep.json --targets "takes/**/*.mp4" --out qc/identity` | 真人脸身份门禁（YuNet + SFace，CPU 可跑，首次自动从 HuggingFace 下模型）：逐帧把脸指派给本段应出现的角色，报换人 / 克隆脸 / 多出的人，并先自检角色之间是否撞脸；默认只警告，`--strict` 才拦截。动漫脸检测不到，改用下一行的动漫轨 |
 | `scripts/identity_gate_anime.py --episode ep.json --targets "first/*.png" "takes/**/*.mp4" --out qc/identity_anime` | 动漫 / 手绘 / 3D 国漫的身份门禁（CCIP 动漫角色相似度模型，CPU 可跑，首次从 HuggingFace 下 150 MB）：整张图与角色参考比，差异 ≤ 0.178 同一角色、0.178–0.30 去看、> 0.30 换人；先自检角色库（两个角色差异 ≤ 0.178 = 撞脸）。**只判单角色画面**（派生视图、单人首帧、单人段），多人画面列出数值但不判，交给 `assets/judge-take-prompt.md` |
 | `scripts/extract_tail_frame.py <mp4> --out tail.png --trim-freeze 1.0 [--size 1344x768] [--after-cut N]` | 截末帧（duration−0.2 s）作下一段首帧 / 参考（`--size` 缩放裁切到生成画布；带 `--trim-freeze` 时还会在片段旁写一个去掉定格尾的 `<片段>_trimmed.mp4`，`--no-trimmed-clip` 关闭）；`--after-cut N` 取第 N 个硬切后的第一帧（给反打 / 特写出同一空间的首帧） |
-| `scripts/make_edl.py ep.json --selects selects/ep01 --out edit/ep01.edl.json [--pick s03=<片段>]` | 从分镜 + 选中的片段生成剪辑单（选片 = 把片段以段 id 开头的文件名放进 `selects/ep01/`，一段一个——放了两个不猜，报 `AMBIGUOUS`；或用 `--pick` 指定）：每段入出帧（裁起始音节与声明的定格尾）、锁定台词、L-cut；每段的片段都和分镜里记的采纳片段对一遍——是它本身、它的精修（同提示词、同参考、同 seed）或这两者的复制品就不出声，别的 seed、按旧提示词抽的草稿、没采纳过的段给 WARN（剪辑单照出，`mix_episode.py` 验收时再提醒）；之后所有后期脚本都读它，手改不会被覆盖 |
+| `scripts/make_edl.py ep.json --selects selects/ep01 --out edit/ep01.edl.json [--pick s03=<片段>]` | 从分镜 + 选中的片段生成剪辑单（选片 = 把片段以段 id 开头的文件名放进 `selects/ep01/`，一段一个——放了两个不猜，报 `AMBIGUOUS`；或用 `--pick` 指定）：每段入出帧（裁起始音节与声明的定格尾）、锁定台词、L-cut；每段的片段都和分镜里记的采纳片段对一遍——是它本身、它的精修（同提示词、同参考、同 seed）或这两者的复制品就不出声，别的 seed、按旧提示词抽的草稿、没采纳过的段给 WARN（剪辑单照出，`mix_episode.py` 验收时再提醒）；二采和被采纳那条的模型设置不一样（漏了 `--lora`、换了底模）、片段和成片形状差得多（竖屏进 16:9）也 WARN；之后所有后期脚本都读它，手改不会被覆盖——用 `--pick` / `--overwrite` 重建某段的条目时，手工设的声音来源（`audio` 填的文件、J-cut）留着，`--pick` 换上帧数相同的片段时手调的切点也留着，每一样都打印一行 `note` |
 | `scripts/retime_subtitles.py edit/ep01.edl.json --out subs/ep01 [--bilingual] [--font …]` | 字幕：文字 = 锁定台词，时间 = 音频（识别器的词时间再按人声能量收回，避免字幕早出）；出 `.srt` / `.ass`，把每句起止时间写回剪辑单并标出要复核的句子；手改过并加 `"locked": true` 的句子不再覆盖（需 `faster-whisper`） |
 | `scripts/mix_episode.py edit/ep01.edl.json --out final/ep01.mp4 [--ass subs/ep01.ass] [--stems-out audio/ep01/stems] [--rough-cut]` | 装配与母带：帧精确拼接、按台词区间对齐各段电平（单句可用 `gain_db` 微调）、环境声底、配乐在台词处自动压低、成片 −14 LUFS / −1.5 dBTP、逐帧准确地烧字幕（片段里已有字会警告）；自动验收并写报告；动手之前先拿分镜现在记的采纳片段把剪辑单里的片段对一遍——有片段不是采纳的那条（或它的精修）、或者分镜里有的段不在片子里，照样出片但**退出码是 4**，最后一行写明「技术上没问题，但不是选定的那部片子」；故意先粗剪看节奏就加 `--rough-cut`（警告照出，退出码 0） |
 | `scripts/voice_check.py edit/ep01.edl.json --out qc/voice [--episode ep.json \| --anchor 角色=样音.wav]` | 音色漂移量化：逐句测中位基频，与角色锚点（或本集该角色的中位数）比，≤ 0.5 半音不动、0.5–2 半音去听、> 2 半音重抽或变声；台词下面压着音效 / 配乐测不准的句子标 `unreadable`（需 `numpy`） |
@@ -101,7 +101,7 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 | `scripts/lint_prompt.py prompts/ep01/s03.txt`（自动读同名 `.media.json`；手写的提示词给 `--seconds 10 --images 4 --audios 1`） | 提示词机检：字段顺序、时码递增与 1.2 s 下限、17k+5 有效时长、`<d>` 配对、标签先定义后引用、retention 关键词、否定句、静止句、全角符号、字数 |
 | `scripts/make_character_board.py --face face.png --views full.png side.png back.png --out sheet.png` | 把单人单视图拼成 16:9 角色审阅板——只给人看，不当参考图 |
 | `scripts/fetch_models.py --comfyui <ComfyUI 目录> [--sets ref2va stills refine fl2va zimage music] [--download] [--verify-hash]`（`stills` = `t2i` + `edit`；营利项目用 `--sets ref2va edit zimage refine`；配乐模型是单独的一组 `music`，约 20 GB，要用才下） | 按清单（`assets/workflows/models.json`：HuggingFace 仓库、该放的目录、大小、SHA-256）核对附带工作流要用的模型文件：在不在、下没下全、是不是放错了目录；默认只检查、不改任何东西，加 `--download` 才下载缺的（断了重跑会接着下，边下边校验哈希；只用标准库、不需要 token） |
-| `scripts/project_status.py <ep.json> [--json logs/status.json]` | 项目进度总览（只读）：最前面抄出 `project.yaml` 里手记的画布 / 是否营利 / 草稿设置，再列还没截的音色样本（它一挂上，后面开口的段提示词就变，所以排在所有草稿之前）；然后逐段列出缺的图 / 音色、提示词状态（没出 / 已出 / 分镜改过之后过期）、草稿和二采、**提交了没取回的任务和没出结果的任务**、采纳的片段（偏离计划的写明偏在哪）及它的精修、剪辑单里用的片段是什么，带 `!!` 的行是要先处理的事（`first` 首帧早于上一段偏离计划的采纳、`shot 1` 首镜文字还是按计划写的、`cut` 已采纳的片段和前一段接不上、采纳的文件被替换），并给出下一步的命令——出片命令沿用项目里已有片段的工作流、尺寸、`--lora` / `--crf` 并带 `--log`（精修命令带的是被采纳的那条草稿自己的 `--lora`）；最后是剪辑单、字幕对时、混音、导出是否仍属于当前的剪辑，片子里各段尺寸是否一致，`selects/` 里有没有没在用的片段，以及配乐的命令。文件夹按其它脚本的默认名找（`prompts/<集>`、`takes/<集>`、`selects/<集>`、`edit/<集>.edl.json`、`final/<集>.mp4`），不在默认位置用 `--prompts` / `--takes` / `--selects` / `--edl` / `--final` 指 |
+| `scripts/project_status.py <ep.json> [--json logs/status.json]` | 项目进度总览（只读）：最前面抄出 `project.yaml` 里手记的画布 / 是否营利 / 草稿设置，再列还没截的音色样本（它一挂上，后面开口的段提示词就变，所以排在所有草稿之前）；然后逐段列出缺的图 / 音色、提示词状态（没出 / 已出 / 分镜改过之后过期）、草稿和二采（二采写明存的时候带没带 `--crf`；和被采纳那条的模型设置不一样的标 `!! not run the way the take was made`，下一步给出带着那条自己设置的重跑命令）、**提交了没取回的任务和没出结果的任务**、采纳的片段（偏离计划的写明偏在哪）及它的精修、剪辑单里用的片段是什么，带 `!!` 的行是要先处理的事（`first` 首帧早于上一段偏离计划的采纳、`shot 1` 首镜文字还是按计划写的、`cut` 已采纳的片段和前一段接不上、采纳的文件被替换），并给出下一步的命令——出片命令沿用项目里已有片段的工作流、尺寸、`--lora` / `--crf` 并带 `--log`（精修命令带的是被采纳的那条草稿自己的 `--lora`）；最后是剪辑单、字幕对时、混音、导出是否仍属于当前的剪辑，片子里各段尺寸是否一致，`selects/` 里有没有没在用的片段，以及配乐的命令。文件夹按其它脚本的默认名找（`prompts/<集>`、`takes/<集>`、`selects/<集>`、`edit/<集>.edl.json`、`final/<集>.mp4`），不在默认位置用 `--prompts` / `--takes` / `--selects` / `--edl` / `--final` 指 |
 | `scripts/check_setup.py [--server http://127.0.0.1:8188] [--json logs/setup.json]` | 只读地问正在运行的 ComfyUI：版本、PyTorch 构建（低于 CUDA 13 会提醒 int8 没有快速核）、启动参数（改变模型加载方式的会指出）、显存和内存、ComfyUI 要求而没装对版本的包；附带的 19 个工作流逐个标 READY / MISSING——缺节点就说装哪个节点包，缺模型文件就说放哪个目录、用 `fetch_models.py` 的哪一组，文件放深了一层也认得出。看不到的三样它会列出来：`sageattention` 包、启动日志、没下全的文件。Ref2VA 草稿工作流就绪时退出码 0 |
 | `scripts/selfcheck.py [--keep work]` | 装完 skill 先跑一次（约 1 分钟、不用 GPU、不用模型）：用合成素材把校验 → 提示词 → 技术 QC → 联络表 → 剪辑单 → 字幕 → 台词质检流程 → 音色检查 → 混音母带 → 两种工程导出整条链走一遍，逐步报 PASS / FAIL / SKIP，并列出缺哪些可选依赖。它不测语音识别本身和 ComfyUI |
 | `scripts/fetch_official_guides.py [目录]` | 拉取 MiniMax 官方提示词指南原文作对照 |
@@ -113,19 +113,19 @@ H3 是 33B 全模态 DiT：一次出 4–15 s 视频 + 原生立体声对白/音
 |------|--------|
 | `references/image-stage.md` | 生图阶段：选哪个本地生图 / 编辑模型（HF 文件名、采样）、角色板 / 场景 / 道具 / 首帧版式、一致性流程、身份门禁 |
 | `references/model-and-modes.md` | 第一次接触 H3；选 FL2VA / Ref2VA；24 GB 标准文件组合 |
-| `references/local-stack-and-acceleration.md` | 盘点环境、选草稿/精修档加速组合、排查慢与 OOM |
+| `references/local-stack-and-acceleration.md` | 盘点环境、选草稿/精修档加速组合、排查慢与 OOM；某一步不动了是哪一种、启动参数加在哪（§5b）；升级 ComfyUI 的做法和验收（§6）；可选文件怎么下（§7） |
 | `references/comfyui-nodes.md` | 原生节点与各家导演台/续接/加速节点的参数速查 |
 | `references/prompt-format.md` | 写或审任何一条提示词 |
 | `references/storyboard-and-assets.md` | 切分镜、建角色卡、一致性 |
 | `references/continuity-long-video.md` | 超过 15 s、段间衔接、接缝伪影 |
-| `references/quality-pipeline.md` | 768P→1080p/2K、人脸修复、角色三视图、ControlNet、换人 |
+| `references/quality-pipeline.md` | 768P→1080p/2K、人脸修复、角色三视图、ControlNet、换人；已经精修过的片段补 `--crf`（§2） |
 | `references/camera-and-performance.md` | 写运镜句、表演、空间锚点卡、台词排播、参考媒体预处理（有实跑数据） |
 | `references/lora-and-style.md` | 要不要训角色 LoRA、风格 LoRA 选型与强度、三视图 LoRA、本地提示词改写 LoRA |
-| `references/qc-and-assembly.md` | QC 的顺序与阈值、失败码与返工分流、抽卡策略、剪辑单与装配、导出剪辑工程、目录规范 |
+| `references/qc-and-assembly.md` | QC 的顺序与阈值、失败码与返工分流、抽卡策略、剪辑单与装配、导出剪辑工程（片段换了之后已导出的剪映草稿怎么办）、目录规范 |
 | `references/audio-and-post.md` | 声音怎么做：保留原声 / 重配改嘴 / 先音后画三条链路怎么选，环境声、配乐、分轨、音色统一，TTS / 变声 / 改嘴工具与许可 |
 | `assets/workflows/README.md` | 附带的工作流：每个文件做什么、要下哪些模型（文件名、目录、大小）、常用的 `--set`、验证到了哪一步 |
 | `assets/first-run-checklist.md` | 第一次在这台机器上跑：按顺序验证的事项和记录模板 |
 | `assets/genres/README.md` | 按类型选参数、风格句、镜头 / 表演 / 声音要点与示例提示词；H3 弱的类型（打斗、slapstick、大特效、真人口播）怎么绕 |
-| `references/beyond-h3.md` | H3 连续不过或分镜阶段就知道做不了的镜头（打戏、指定运镜、> 15 s 长镜头、给定音频口型、局部修补、特效层）该换哪个本地模型或云端模型、怎么接回来；别的工作流里能搬进来的做法 |
+| `references/beyond-h3.md` | H3 连续不过或分镜阶段就知道做不了的镜头（打戏、指定运镜、> 15 s 长镜头、给定音频口型、局部修补、特效层）该换哪个本地模型或云端模型、怎么接回来；别的工作流里能搬进来的做法；照一段现成的视频换人（舞蹈、竖屏源）现在能走到哪一步（§0b） |
 | `references/ecosystem-map.md` | 「这件事 GitHub 上谁做得最好」 |
-| `references/pitfalls.md` | 症状→原因→修法 |
+| `references/pitfalls.md` | 症状→原因→修法；一个角色的脸守不住时按什么顺序查（§D） |

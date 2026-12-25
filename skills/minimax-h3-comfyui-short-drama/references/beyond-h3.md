@@ -18,9 +18,46 @@
 | 长段或二采显存不够 | 注意力按头、按 token 分块算 | `H3 Low VRAM`：`head_chunks 4`（56 个头每次算 14 个）、`query_chunks 4`、`token_slice 8192`；作者写明结果相同、只是更省 | 和 KJNodes 的 `MiniMax H3 Low VRAM Attention` / `Chunk FeedForward` 是同一类做法，二选一 |
 | 运镜和走位要照预演来 | 一段布局视频（白模、Three.js、手机拍的走位）只在**前 1/4 的步数**里当参考，之后去掉 | 两个 `MiniMaxH3ReferenceToVideo`：A 接外观参考图 + `ref_videos.ref_video_0`（`LoadVideo` → `GetVideoComponents` 的帧，24 fps、2–15 s），B 只接外观参考图；`ConditioningSetTimestepRange` 把 A 限在 0–0.25、B 限在 0.25–1，`ConditioningCombine` 合起来接引导器 | 原项目是 20 步里前 5 步带布局视频（960×544、5 s、shift 12 / 3），提示词用自然语言；早期的步数定构图和运动，后面的步数定质感，所以白模的灰色外观不会带进成片。这种接法在真实的 0.37.2 上通过了服务器校验，并用微型随机权重模型实际执行到出片（带一段参考视频的条件、分时段的两路条件都跑得通；真模型下的效果没有看过）；`--media` 不认两个条件节点，要手工搭 |
 | 某一张参考压不住或压过头（脸守不住、场景图抢了人物、布局视频管得太死） | 给每个参考单独设注意力强度 | `RAMP Reference (H3)`：`reference` + `index` 按提示词里的标签点名（`<Picture 1>`、`<Video 2>`、`<Audio 1>`）；`strength` 0 = 当它不存在、1.0 = 原样、大于 1 加强（作者的图里到 4.0 画面仍连贯，过了 16 动作开始坏）；`late_strength` = 最后一步的强度，中间线性过渡（布局视频前重后轻就用它）；几个参考用 `ramp` 串起来 → `Apply RAMP (H3)` 接在模型加载和采样器之间（`scale share`；`full_at` 角色图 0.25、参考视频 1.0）。条件节点照常搭，不用改 | 所有强度都是 1.0 的那些步直接走模型自己的注意力，结果和不装时逐位相同（包里有这条测试）。强度只管「看多少」，不管模型从参考里读什么。作者的 4090 上带锚的一步慢约 25%（int8 注意力 + Sage，896×512 × 73 帧）。接在 LoRA 开关之后、导出一份再用 |
-| 动作要照一段现成的视频来、人换成自己的角色（舞蹈、打斗、复刻走位） | 参考视频管动作和节奏，一张人像管「换成谁」，外加一个专门的 LoRA | `MiniMaxH3ReferenceToVideo`：`ref_videos.ref_video_0` 接源视频的帧（`LoadVideo` → `GetVideoComponents`）、`ref_images` 接替换角色的清晰人像；`LoraLoaderModelOnly` 挂 `h3_character_swap_v1.5.safetensors` 1.0（HF `akatz-ai/MiniMax-H3-Character-Swap-LoRA`，155 MB）。官方模板的要求：画布和时长照 24 fps 的源视频设；源视频是**一个连续镜头**；衣服只认一个来源（视频里的或人像里的）；4–15 s。LoRA 作者自己测过的配方：`ref2va_pruned_int8` + 本 LoRA 1.0 + **FL2V** 8 步 v1.0 768p 的 Turbo 1.0、8 步、CFG 1、`er_sde` / `normal`、shift 12 / 3 | **声音是重新生成的**，源视频的原声不带过来（LoRA 作者自己的工具是导出时把原声贴回去）——有台词的段要么先音后画，要么后期换回原声。作者自述「身份、源时序、表情、遮挡和切镜仍会漂」。官方模板里的滑窗和放大节点要 ComfyUI ≥ 0.48，0.37.2 上打不开，要照上面的接法自己搭；作者的配方把 FL2V 的 Turbo 挂在 Ref2VA 底模上，`comfy_submit.py` 的预览会对这一点给出 advice（它不知道这是换人的配方）。**还没有附带的工作流**，等测试环境恢复后补 |
+| 动作要照一段现成的视频来、人换成自己的角色（舞蹈、打斗、复刻走位） | 参考视频管动作和节奏，一张人像管「换成谁」，外加一个专门的 LoRA | `MiniMaxH3ReferenceToVideo`：`ref_videos.ref_video_0` 接源视频的帧（`LoadVideo` → `GetVideoComponents`）、`ref_images` 接替换角色的清晰人像；`LoraLoaderModelOnly` 挂 `h3_character_swap_v1.5.safetensors` 1.0（HF `akatz-ai/MiniMax-H3-Character-Swap-LoRA`，155 MB）。官方模板的要求：画布和时长照 24 fps 的源视频设；源视频是**一个连续镜头**；衣服只认一个来源（视频里的或人像里的）；4–15 s。LoRA 作者自己测过的配方：`ref2va_pruned_int8` + 本 LoRA 1.0 + **FL2V** 8 步 v1.0 768p 的 Turbo 1.0、8 步、CFG 1、`er_sde` / `normal`、shift 12 / 3 | **声音是重新生成的**，源视频的原声不带过来（LoRA 作者自己的工具是导出时把原声贴回去）——有台词的段要么先音后画，要么后期换回原声。作者自述「身份、源时序、表情、遮挡和切镜仍会漂」。官方模板里的滑窗和放大节点要 ComfyUI ≥ 0.48，0.37.2 上打不开，要照上面的接法自己搭；作者的配方把 FL2V 的 Turbo 挂在 Ref2VA 底模上——`comfy_submit.py` 的预览对这一对只给一句 advice，写明这是该 LoRA 作者自己的配对（shift 12 / 3、`er_sde` / `normal`），不会再让你把 shift 改成 6 / 3。**没有附带的工作流，脚本也不接参考视频**；能走到哪一步、源视频怎么准备、竖屏的源怎么办，见表后「照一段现成的视频换人」 |
 
 同一个节点包里还有：一个节点管多段的导演台（`MiniMax H3 Conditioning` + 时间线窗口，九种段间接法，其中有「硬切但声音延续」和「硬切、从上一段抽几帧当演员参考」）、把编码好的参考存成文件反复用（RefMod）、从第 N 段重跑（`H3 Save Clip` / `H3 Load Clip`）、分瓦片精修任意长度的片子（`H3 Tiles`、`H3 Upscale Video`）、只给声音挂 LoRA（`H3 Sound LoRA`）。本流程的脚本不依赖它们；用了其中哪一样，先在一段 5 s 的片子上验证再用到正片。
+
+### 照一段现成的视频换人（舞蹈、打斗、复刻走位）：现在能走到哪一步
+
+**先说清楚**：这条路在这套流程里一条片都没有出过，也没有附带的工作流。`comfy_submit.py --media` 只接图片和音色（清单里写 `video` 的条目会被拒绝并说明原因；`--set 136.ref_videos.…=文件` 也一样），`build_prompts.py` 不产出换人的提示词。要做就是在 ComfyUI 界面里手工搭；下面是动手之前要知道的事，尤其是源视频是竖屏的时候。
+
+**两条路**
+
+| | 留在 H3：换人 LoRA | 换模型：Wan-Animate-2 |
+|---|---|---|
+| 怎么工作 | `akatz-ai/MiniMax-H3-Character-Swap-LoRA` V1.5 挂在 Ref2VA 上：参考视频（`<Video 1>`）管动作和时序，一张人像（`<Picture 1>`）管换成谁 | 驱动视频决定动作，一张角色图决定外观（本页 §1 的表） |
+| 许可 | MiniMax H3 社区许可，和底模是同一份（条款摘录在 `model-and-modes.md`） | Apache-2.0 |
+| 要下的文件 | LoRA 155 MB，加 FL2V 8 步 v1.0 768p 的 Turbo（`fetch_models.py --sets fl2va` 里有）；`local-stack-and-acceleration.md` §7 | HF `Comfy-Org/Wan-Animate-2`，官方模板 `video_wan_animate2` 加载五个：`diffusion_models/wan_animate_2_int8_convrot.safetensors`（16.7 GB）、`loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors`（0.7 GB）、`text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors`（6.7 GB）、`clip_vision/clip_vision_h.safetensors`（1.3 GB）、`vae/Wan2_1_VAE_bf16.safetensors`（0.25 GB），合计约 25.6 GB，各放进 `models/` 下同名的文件夹。`fetch_models.py` 不认识它们，下法见 `local-stack-and-acceleration.md` §7 开头 |
+| 现成的工作流在 0.37.2 上能不能开 | 有两份，都不能直接用。官方模板 `video_minimax_h3_character_swap` 要 ComfyUI ≥ 0.48。LoRA 作者自己的那份在他的节点包 `akatz-ai/h3-relay` 2.0 里（`example_workflows/toolkit/H3-Character-Swap.json`）：标的最低版本是 0.37.0，用 SAM 3.1 圈出要换的人（另要 `Comfy-Org/sam3.1` 的权重）、按窗口接力、成片直接用源视频的原声——但作者只在 Linux + 4090 上验证过，包的说明里写的平台也只有 Linux，Windows 上没有人验证 | GitHub 上这份模板用到的 33 种后端节点（`WanAnimate2ToVideo`、`WanAnimate2Cache` 和其余 31 种）0.37.2 的源码里都有；模板本身没有在这套流程里打开过 |
+| 声音 | **重新生成的**，不是原声 | 没有声音 |
+| 和其它段接不接得上 | 同一个模型，质感一致 | 480p–720p，要超分；质感和 H3 的段不同，按本页 §2 的硬规则处理 |
+
+**源视频怎么准备**（两条路一样；命令在一段合成的 1080×1920、30 fps 视频上跑过）：
+1. 一个连续镜头，中间不带剪辑点；2–15 s（H3 的参考视频上限是 15 s，官方换人模板写的是 4–15 s）。
+2. 截出要用的那一段、重采样到 24 fps（手机拍的多半是 30 或 60 fps），并且**截成和要生成的片段一样多的帧**：
+   `ffmpeg -ss <开始秒> -i <手机视频> -vf fps=24 -frames:v 124 -shortest -c:v libx264 -crf 12 -pix_fmt yuv420p -c:a aac -b:a 192k src_24fps.mp4`
+   `-frames:v` 后面是 H3 的帧数格里的一个数（17k+5：124 帧 ≈ 5.2 s、243 帧 ≈ 10.1 s；4090 单段上限 328 帧 ≈ 13.7 s），出片时 `length` 也设这个数——生成的片段比源长出来或短下去的那一截，贴回原声时对不上。用 `-t <秒>` 来截会差一帧（`-t 5.167` 出来是 125 帧），所以按帧数截。`fps=24` 是丢帧，速度和音高都不变（30 → 24 每 5 帧丢 1 帧，动作略有一点顿，当参考够用）；手机视频里记的旋转方向 ffmpeg 会自动转正。
+3. 把这一段的原声单独存一份，后期要用：`ffmpeg -i src_24fps.mp4 -vn -c:a pcm_s16le -ar 48000 audio/src_audio.wav`
+
+**源视频是竖屏、成片是 16:9**：官方模板和 LoRA 作者的工具都是「画布照源视频设」——竖屏进，竖屏出。拿竖屏的参考视频配 16:9 的画布会出什么，两边都没有给过做法，这套流程也没有试过。实际能选的只有三样：
+- **只要上半身**：先把源视频裁成横的再当参考——`ffmpeg -i src_24fps.mp4 -vf "crop=iw:trunc(iw*768/1344/2)*2:0:<从上往下第几个像素开始裁>,scale=1344:768" -c:v libx264 -crf 12 -pix_fmt yuv420p -c:a copy src_16x9.mp4`。1080×1920 的画面只留得下 616 像素高（高度的 32%），全身的舞蹈装不下。
+- **要全身**：认下竖屏。片段照竖屏出（768×1344），放进 16:9 的成片时二选一——`mix_episode.py --fit contain`（全片一个开关：这一段成了中间一条，占画面宽度的 32%；其它 1344×768 的段左右也各多 15 px 黑边），或者导出剪映草稿后在剪映里给这一段铺模糊背景、做成画中画。版式是剪辑里的设计，脚本不做；竖屏片段进 16:9 的剪辑单时 `make_edl.py` 和 `mix_episode.py` 会提醒两种放法各丢多少。
+- **重拍，或者换一段横屏的源**——又要全身又要 16:9 时唯一干净的办法。
+
+**提示词**（H3 的换人 LoRA）：用它作者给的短句，模型卡的例子是——
+> Replace the selected person in <Video 1> with the character in <Picture 1>. Keep the reference character's face, hair and clothing. Follow the source performance's pose, gaze, expression and movement. Preserve the scene and the other people.
+
+衣服只认一个来源（视频里的，或人像里的）。`storyboard-and-assets.md` §6 末尾那条「必须六段式、`summary` 以 `[video editing + reference generation]` 开头」说的是**不挂这个 LoRA**、让 Ref2VA 自己去改参考视频时的经验；挂了 LoRA 先用作者的写法，换不过来再试六段式——两种没有比过。同理，`continuity-long-video.md` §5「要保人物卡时不要同时挂参考视频」是没有这个 LoRA 时的规则（视频里的脸会压过人像），换人这条路正是靠 LoRA 把它反过来，不矛盾；不挂 LoRA 时那条规则照旧。
+
+**把原声贴回去**（舞蹈必须贴——生成的声音不是原来那段音乐）：片段照常选片、进剪辑单，然后把剪辑单里这一段的 `"audio"` 从 `"native"` 改成第 3 步存的那个文件（`"audio": "audio/src_audio.wav"`），重跑 `mix_episode.py`。混音时这一段的声音从这个文件里取，取的入点和出点跟画面一样，所以原声文件要和片段从同一帧开始（第 2、3 步出来的两个文件就是对齐的）。以后用 `make_edl.py --pick` 换这一段的片段，这个设置会留着，并打印一行 `the sound of this segment stays …`。口型：作者自己写明原声贴回去只是工具的功能，「不代表口型是准的」——有人开口唱或说话的段要逐条看。
+
+**先小后大**：第一次只做 5 s（124 帧）、一个人、不遮挡的一段，过了身份门禁和人眼再做长的。作者自述「身份、源时序、表情、遮挡和切镜仍会漂」；出来的片段照样要采纳（`observe_take.py`）才进成片。
+
 
 ## 1. 本地替补表（ComfyUI 0.37.2 核心已内置这些节点；RelayVSR 需 ≥ 0.45）
 

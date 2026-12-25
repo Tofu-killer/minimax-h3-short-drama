@@ -47,6 +47,13 @@
 
 **一集做到一半才加 LoRA**：已经采纳的段是没挂它出的（`build_prompts.py` 也不会去动已采纳段的提示词）。风格 / 写实类的，前后段的质感可能对不上——要么这一集全部重出，要么从下一集开始用；只管一个角色的，影响限于有这个角色的段，逐段比过再决定哪些重出。精修一条没挂 LoRA 出的草稿时不要补挂（`--from-latent` 的预览会提醒两边不一样）。
 
+**哪些段挂、哪些段不挂**：风格 / 写实类的 LoRA 全集每一段都挂，文件和强度一样。**只管一个角色的 LoRA，只在这个角色出场的段挂**——LoRA 改的是整个模型，不认人，别的人物也会被往它学过的那张脸、那套造型上带（LoRA 的通病；在 H3 上偏多少没有量过）。`project_status.py` 打印的出草稿命令会沿用最近一条草稿的 `--lora`，这个角色不在的段把它删掉；那一段从草稿到精修都不带，前后一致，预览就不会有 WARNING。这个角色和别人同框的段，定下来之前做一次挂与不挂的对比，先看**另一个人**的脸有没有变，变了就降强度。
+
+**自己训的 LoRA（§2）用在参考图路线上**，三件事先核对：
+- **它是在哪套权重上训的**：§2 的预设用 FL2VA 底模，而这套流程的默认工作流（`h3_ref2va*`）用的是 Ref2VA 底模。两套权重结构相同，公开的 LoRA 里也有一个文件通用几种模式的先例（下表写实人物那一行），但你这一枚挂到 Ref2VA 上还起不起作用、起多少，没有验证过——加载时控制台没有 `ERROR lora` 只说明形状对得上，不说明效果还在。先在一段 Ref2VA 的片段上做 §1 的盲测；不起作用就只在 `i2va` / `fl2va` 的段用它，或者换一套在 Ref2VA 底模上的训练。
+- **它的触发词**：就是训练时写进标注里的那个词（没写就没有）。规则和上面一样：有台词的段不写。如果这枚 LoRA 不写词就不起作用，那它不适合对白戏——要么重训时不用触发词，要么写了之后逐条听有没有被念出来（`qc_dialogue.py` 的 `inserted_words` 要多出一成半再加两个字才响，一个短词可能漏过去）。
+- **强度**：取上表「自己训的」一行，和参考图一起用时再往下走（它和参考图是一起用的，§1 的规则）。
+
 **怎么挂**：附带的工作流只有 Turbo 一个 LoRA 位，下表这些不用改图，提交时加 `--lora <ComfyUI 里列出的文件名>:<强度>`（`comfy_submit.py`；可以写多次，不写强度就是 1.0，文件名可以省掉 `.safetensors`）——脚本把它接在底模加载节点后面，Turbo 开着关着、一采和二采都过它。预览里会多一行 `one more LoRA on the model: …`；连着服务器时文件名写错预检会报、并给出最接近的名字。**它只管这一条命令，不记在工作流文件里**：草稿、同种子精修、`--from-latent` 续做，每一条提交命令都要带同样的 `--lora`（文件、强度、先后顺序都一样）。精修时漏了或写得不一样，预览会在那一条 take 后面给 WARNING——同种子精修是 `the first pass is set up differently - this run will NOT repeat that take`（括号里列出两边差在哪一行），`--from-latent` 是 `it was sampled with --lora … and this run has …`（括号里就是该补的写法）——看到就先别 `--confirm`。`project_status.py` 打印的命令会替你带上：出草稿的命令沿用最近一条草稿的 `--lora`，精修命令用被采纳的那条草稿自己的；哪一段不该带（比如角色 LoRA 的那个角色不在这一段），自己删掉。同一集里一个角色或一种画风用的 LoRA 和强度要每一段都一样（写进 `project.yaml` 的备注或提交命令的模板里），中途换等于换了画风。Turbo 之外的 LoRA 强度加起来不超过 1.3（`local-stack-and-acceleration.md` §1）。
 
 另有一类不改权重的「提示词 embedding」：HF `Comfy-Org/MiniMax-H3` 的 `embeddings/` 下有 10 个社区做的效果（非官方；按文件名理解：`minimaxh3_bullet_time` 子弹时间、`minimaxh3_kiss_camera` 吻戏运镜、`minimaxh3_spiral_ascent` 螺旋上升、`minimaxh3_four_seasons` 四季转场、`minimaxh3_fire_breath`、`minimaxh3_dark_magic`、`minimaxh3_storm_magic`、`minimaxh3_blooming_flowers`、`minimaxh3_art_is_explosion`、`minimaxh3_truman_show`）。文件放 `ComfyUI/models/embeddings/`，在提示词里写 `embedding:<文件名>` 触发（ComfyUI 官方提示词指南，对应 ComfyUI 的 PR #15697——0.37.2 里有没有这项支持没有核对；本流程没有实测过，`build_prompts.py` 也不会替你写，要用就加在该镜的 `action` 里并先单独试一段）。

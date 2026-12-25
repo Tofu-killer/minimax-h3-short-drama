@@ -77,4 +77,4 @@ schema 必填：`id`, `duration`, `scene_id`, `character_ids`, `shots[]`（景�
 - 电影质感 / 漫剧两套风格句与反例见 `../assets/style-cinematic.md`、`../assets/style-manga.md`（来自仓库 `templates/`）。
 - 漫剧补充：先按题材选风格总表一行（美术风格 / 主色 / 光影 / 渲染后缀），全片统一禁混用；3D 国漫加「3D国漫渲染、卡通材质、描边、赛璐璐」，三渲二加「3D 模型精度 + 2D 手绘笔触、强逆光轮廓光」；角色参考图全 3D 不出真人版；不用真人负面词，改锁比例 / 轮廓 / 线宽 / 色板 / 变形边界；五官按词表逐人写具体；夸张表情用「表情符号式」描述（`eyes widen into round white circles, sweat drop`）。
 - 合规替换（不删剧情只换词）：血 → 金色血液 / 衣领红痕 / 光影符文；暴力 → 格挡弹开光点消散；裸露 → 高领一字肩立体剪裁。
-- Ref2VA 视频编辑 / 换人：短提示会原样照抄参考视频；必须六段式且 `summary` 以 `[video editing + reference generation] The target video is an edited version of <Video 1>.` 开头，写「原片是 X，换成 Y」对比句，一次只加一句修改。
+- Ref2VA 视频编辑 / 换人：短提示会原样照抄参考视频；必须六段式且 `summary` 以 `[video editing + reference generation] The target video is an edited version of <Video 1>.` 开头，写「原片是 X，换成 Y」对比句，一次只加一句修改。这是不挂专用 LoRA 时的经验；挂了换人 LoRA 用它作者的短句，脚本目前也不接参考视频——整条路的现状见 `beyond-h3.md` §0b「照一段现成的视频换人」。

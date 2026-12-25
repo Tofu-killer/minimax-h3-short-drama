@@ -51,6 +51,8 @@ EXTERNAL = {
     "--output-directory", "--input-directory", "--user-directory", "--extra-model-paths-config", "--verbose", "--dont-print-server",
     "--disable-xformers", "--use-quad-cross-attention", "--mmap-torch-files", "--disable-mmap", "--supports-fp8-compute",
     "--vram-headroom",
+    # nvidia-smi
+    "--query-gpu",
     # pip / uv / git / npx / huggingface / other tools
     "--skill", "--index-url", "--extra-index-url", "--local-dir", "--depth", "--filter", "--upgrade", "--no-deps", "--pre", "--target",
     "--model_filename", "--output_dir", "--output_format", "--include", "--exclude", "--resume-download", "--no-cache-dir",

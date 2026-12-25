@@ -8,7 +8,7 @@
 |------|-----------|------|
 | 控制台刷 51 行 `ERROR lora diffusion_model.blocks.N.adaln_proj.linear.weight shape '[96768, 8]' is invalid for input of size 260112384`（最后一行是 `final_layer`；任务照常跑完，不会中断） | FL2V 8 步 **v1.2** 的 LoRA 挂在了 `pruned` 底模上：它多改的 51 个时间调制层在 `pruned` 底模里是另一种存法，被逐个跳过，只有 208 个模块生效 | 换成 `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16` + shift 6 / 3（附带的 `h3_fl2va*.api.json`）；正常时控制台是一行 `… 208 patches attached`、没有 `ERROR lora` |
 | 同样的 51 行 `ERROR lora … adaln_proj …`，挂的是 Turbo Fusion | 用了不带 `pruned` 的那套 Fusion 文件：它的时间调制层是按完整底模存的，`pruned` 底模上对不上，被逐个跳过 | 换成仓库 `pruned/` 目录里同名、以 `_pruned_comfyui` 结尾的文件（`local-stack-and-acceleration.md` §2）；`comfy_submit.py` 的预览会提前指出这种配错 |
-| 片段放大或调色之后有压缩痕迹：暗部渐变出色带、颗粒糊成块、细纹理发虚（ComfyUI 里的预览就是这个文件，所以在界面上看不出差别） | ComfyUI 0.37.2 的 `SaveVideo` 在 `auto` 下用编码器自己的默认质量（H.264 CRF 23）；0.39.0 起默认才是 18。成片阶段 `mix_episode.py` 用的是 CRF 16，损失出在片段这一步 | 要进成片的片段提交时加 `--crf 16`（`comfy_submit.py`；文件会变大——按 H.264 的一般规律是两三倍，颗粒重的画面更多，没有在 H3 的片段上量过）；已经出好的片段不用重采：精修从留下的 latent 起步（`quality-pipeline.md` §2），不经过这个 mp4 |
+| 片段放大或调色之后有压缩痕迹：暗部渐变出色带、颗粒糊成块、细纹理发虚（ComfyUI 里的预览就是这个文件，所以在界面上看不出差别） | ComfyUI 0.37.2 的 `SaveVideo` 在 `auto` 下用编码器自己的默认质量（H.264 CRF 23）；0.39.0 起默认才是 18。成片阶段 `mix_episode.py` 用的是 CRF 16，损失出在片段这一步 | 要进成片的片段提交时加 `--crf 16`（`comfy_submit.py`；文件会变大——按 H.264 的一般规律是两三倍，颗粒重的画面更多，没有在 H3 的片段上量过）。已经出好的分两种：**只出了草稿的**不用动——精修从留下的 latent 起步，不经过草稿的 mp4，精修时带 `--crf 16` 就行；**已经精修过、成片里用的就是那个没带 `--crf` 的精修片段**——把二采带着 `--crf 16` 再跑一遍（一采不重跑），换进剪辑单后重新混音，步骤见 `quality-pipeline.md` §2「已经精修过的片段补 CRF」。哪条是带了的：`project_status.py` 的 takes 一行写着 `saved with --crf 16` / `saved without --crf` |
 | 背景横向拖影、颗粒 | 4 步 Turbo + 大动态；544p LoRA 跑 768p；shift 和 LoRA 的版本不配（FL2V v1.0 的 768p 版要 6/3，v1.2 和 Ref2V 用默认的 12/3） | 改 8 步 `_768p_` 版 LoRA，shift 按 `comfyui-nodes.md` §1 的版本表；`comfy_submit.py` 的预览会指出不配的情况；大动态镜头拆短 |
 | 皮肤塑料/油腻、笑容夸张 | 步数 > 8 或 LoRA 强度 > 1；Ref2VA 多参考；表情词抽象 | 强度 0.8–0.95；表情写具体（`confident half-smile, lips closed`）；二采去油或 Ref-Patch |
 | 双眼发光、面部变形 | 多参考图职责冲突；参考图小脸；长段 15 s | 一职责一图；脸占画面 ≥ 1/3 的正面图；段压到 ≤ 10 s |
@@ -19,7 +19,9 @@
 | 冷启动 8–14 分钟 | JIT 编译 + 34 GB 载入 | 第 2 条起才算速度；保持 ComfyUI 常驻 |
 | OOM / 系统内存爆 | 不剪枝 int8 + 32B nvfp4 TE 同驻；`MAX_PINNED_MEMORY` 吃掉 40% RAM | 用 pruned_int8；`--disable-pinned-memory`；TE 用后卸载 |
 | 音频破损、对白含糊 | 4 步 Turbo 预览版 LoRA；台词超预算 | 8 步 v1.x；台词预算 (段长−2)×4.5 |
-| 挂了参考图 / 音色，脸或嗓音还是守不住 | 蒸馏 LoRA 本身会削弱参考的约束——ComfyUI 官方 H3 教程的原话：Turbo「faster, weaker reference/audio」，参考必须守住时建议 20–25 步 | 先确认参考真的接上了（`vae` / `audio_vae`、预览里的接线表）；再把这一段改成不挂 Turbo 的 20–25 步重出（新片段，要重新选片）；风格 LoRA 和参考抢控制权，要守参考时强度降到 0.5 左右（同一页） |
+| 挂了参考图 / 音色，脸或嗓音还是守不住 | 蒸馏 LoRA 本身会削弱参考的约束——ComfyUI 官方 H3 教程的原话：Turbo「faster, weaker reference/audio」，参考必须守住时建议 20–25 步 | 先确认参考真的接上了（`vae` / `audio_vae`、预览里的接线表）；再把这一段改成不挂 Turbo 的 20–25 步重出（新片段，要重新选片）；风格 LoRA 和参考抢控制权，要守参考时强度降到 0.5 左右（同一页）。**只有一个人守不住、别的都像**：按本页 §D 的顺序查，便宜的先做 |
+| 精修出来和草稿不是一个味道：脸或画风变了、角色 LoRA 的特征没了 | 二采用的模型和一采不是同一套：草稿带了 `--lora`、精修命令没带；或者中途换了 Turbo 文件、底模、`ref_image_size` | 提交前看预览：`--from-latent` 那一行出现 `WARNING: … it was sampled with --lora …`（或 `… on <另一个底模>`）就照括号里的写法补上；Turbo 开关不一样只给一句 `Note:`（20 步的片段配 `--set 146.value=false --set 300.steps_override=0`）。已经出了的：`project_status.py` 的 takes 一行会写 `!! not run the way the take was made`，next 一行给出带着那条 take 自己设置的重跑命令；`make_edl.py` 把这种片段放进剪辑单时也会 `WARN` |
+| 成片里某一段只剩画面中间一条，或者两边（上下）大黑边 | 这一段的片段和成片不是一个形状——比如竖屏素材进了 16:9 的片子。`--fit cover`（默认）把它放大到铺满再裁，768×1344 的片段在 1920×1080 里只剩高度的中间 32%；`--fit contain` 保全画面、其余涂黑 | `make_edl.py` 和 `mix_episode.py`（含 `--dry-run`）会逐段 `WARN`，写明两种裁法各丢多少。剪辑改不了形状：这一段按成片的形状重做（竖屏源视频先裁成 16:9 再当参考，`beyond-h3.md` §0b），或者认下其中一种损失 |
 
 ## B. 内容 / 逻辑
 
@@ -40,7 +42,7 @@
 | 症状 | 原因 | 修法 |
 |------|------|------|
 | 某几步突然慢 3–17× | 4090 单段 > 328 帧（345 帧触发） | 段长 ≤ 328 帧；1280 宽改 1216 |
-| 某一步突然停几分钟又自己恢复：GPU 占用 100%、功耗只有约 100 W，任务管理器的「共享 GPU 内存」多出几百 MB | Windows 上显存刚好占满时 DynamicVRAM 的停顿（`WASasquatch/ramp-comfyui` 作者在 4090 上的记录：一次 4 分钟，一次 18 分钟） | 启动 ComfyUI 时加 `--vram-headroom 1`（他四次里四次没再出现；`--reserve-vram` 不管用）。本流程没有复现过，试完把结果记进 `logs/machine-notes.md` |
+| 某一步突然停几分钟又自己恢复：GPU 占用 100%、功耗只有约 100 W，任务管理器的「共享 GPU 内存」多出几百 MB | Windows 上显存刚好占满时 DynamicVRAM 的停顿（`WASasquatch/ramp-comfyui` 作者在 4090 上的记录：一次 4 分钟，一次 18 分钟） | 启动 ComfyUI 时加 `--vram-headroom 1`（他四次里四次没再出现；`--reserve-vram` 不管用）——便携版加在 `run_nvidia_gpu.bat` 第一行的末尾，怎么和「溢出到系统内存」「真的卡死」分开、等多久算卡死，见 `local-stack-and-acceleration.md` §5b。本流程没有复现过，试完把结果记进 `logs/machine-notes.md` |
 | 给 `SaveVideo` 设了 CRF，文件大小没变 | 只写了 `format.codec.encoding.crf`，没有同时把 `format.codec` 设成 `h264`、`format.codec.encoding` 设成 `re-encode`：服务器只读「选项带出来的」那几个输入，其余不报错直接丢掉 | 用 `--crf N`（三项一起设）；自己用 `--set` 写时，连着服务器的预检会报 `… is read by nothing` |
 | VAE 解码出格子 | tile > 256 | 保持 256 |
 | 右 / 下边缘色条 | 二采 latent 宽高为奇数 | 像素 32 倍数且 latent 偶数 |
@@ -61,3 +63,18 @@
 - 一个镜头内多个运镜；一个镜头内两人说话；一段内给角色换装。
 - Image-VAE（单帧图专用）用于视频解码。
 - 删除节点来「关掉」功能（后面想用找不回）→ 用旁路 / Fast Groups Bypasser。
+
+## D. 一个角色的脸守不住，别的都像：按这个顺序查
+
+参考图、提示词、步数、首帧各有一个办法，散在几份文档里；这里只排顺序——**不花 GPU 的先做，要重出片的后做**，每一步只改一样，改完出 2–3 个 seed 再看。两种常见的情况其实是两个原因：「这个人不像、场景倒很像」多半是别的参考把他压住了（第 3 步）；「谁都不太像」多半是 Turbo 削弱了参考（第 5 步）。
+
+1. **参考真的进了模型吗**（不花 GPU）：`comfy_submit.py … --dry-run` 的预览里有接线表——这个人的图是第几张、提示词里他的 `<Subject N>` 写的是不是那张 `<Picture N>`；`vae` / `audio_vae` 接着没有。参考总数超过 6 个时校验器会提醒，超了先减（`storyboard-and-assets.md` §3 的「数量」一行）。
+2. **他的参考图本身**（不花 GPU）：两张单人单视图——`face.png`（头肩特写，脸占满画面）放第一、正面全身放第二；白底、无字无道具；一张图只管一件事，脸占画面 ≥ 1/3、正面。三视图拼板、合影、带场景的剧照都会把他的脸分到很少的像素（`storyboard-and-assets.md` §3「角色」一行）。图不合格就重做图，后面几步都救不回来。
+3. **让别的参考让一让**（改分镜、重建这一段的提示词，然后重出草稿）：一段里参考的份量是「重者胜」。先拿掉场景图——`"use_scene_reference": false`，场景改由文字和首帧交代；别的角色只带脸——`"character_refs": {"<另一个人>": 1}`；这一段不开口、不露脸的人不带图（`0`）。写法都在 `storyboard-and-assets.md` §3「数量」一行；改完 `build_prompts.py <分镜> --out <提示词目录> --only <段>`。
+4. **风格 LoRA**：挂着的话降到 0.5 左右，或者先摘掉出一条对比——它和参考抢控制权（`lora-and-style.md` §3）。
+5. **这一段不用 Turbo**：`--set 146.value=false`（20 步，`h3_fl2va*` 里是 `105:126.value`），需要时再加 `--set 136.ref_image_size=max` 让参考按原图大小进模型（更慢；`assets/workflows/README.md` 的参数表）。官方教程的说法是 Turbo「faster, weaker reference/audio」。这样出的是新片段，要重新选片；它的精修也要关 Turbo 并配 `--set 300.steps_override=0`——`project_status.py` 打印的精修命令已经带着这条 take 自己的 `--set`，`--from-latent` 时参考尺寸自动跟着那条 take 的记录走。
+6. **把脸交给首帧**：先在出图阶段把这一段的首帧做对（Edit 2511，这个人的 `face.png` 当参考；构图都对只有脸不像就【换头】，`image-stage.md` §4 第 4 步），过身份门禁（`identity_gate.py`），再让 H3 从这张首帧开拍：`ref2va` 加 `--anchor` 把它钉在第 0 帧，或者这一段改成 `i2va`。H3 只需要把一张已经对的脸保持住，比凭参考图画出来容易。
+7. **拆镜头**：三个人同框、这个人又站得远，脸只有几十个像素时谁也守不住——把他的戏拆成他自己的近景段（参考少、脸大），群像镜头里让他背身或处在景深外。
+8. **还不行才试逐参考强度**：`RAMP Reference (H3)` 给这一张参考单独加强（`beyond-h3.md` §0b 的表）。要手工接节点，本流程没有跑过，放在最后。
+
+连续两批都是同一个毛病 = 不是运气（铁律 10）：回到上面往下走一步，不要继续换 seed。

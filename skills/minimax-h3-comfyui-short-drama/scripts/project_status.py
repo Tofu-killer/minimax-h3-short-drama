@@ -157,6 +157,9 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
         clip = main_clip(folder / name, rec)
         rep["second_passes"].append({"take": name, "of_accepted": of_accepted, "size": clip_size(clip) if clip else "",
                                      "file": str(clip) if clip else "", "warnings": rec.get("warnings") or [],
+                                     # the file quality it was written at, as its command gave it ('' = the server's default)
+                                     "crf": next((str(o).split(" ", 1)[1] for o in rec.get("overrides") or []
+                                                  if str(o).startswith("--crf ")), "") if "overrides" in rec else None,
                                      # same prompt, references and seed - and the model the take was made with?
                                      "mismatch": take_records.second_pass_mismatch(rec, base) if of_accepted else []})
     rep["edit"] = None
@@ -464,6 +467,7 @@ def main():
         for p in rep["second_passes"]:
             line += (f"; second pass {p['take']}" + (f" {p['size']}" if p["size"] else "")
                      + (" of the accepted take" if p["of_accepted"] else " (not of the accepted take)")
+                     + ("" if p.get("crf") is None else f", saved with --crf {p['crf']}" if p["crf"] else ", saved without --crf")
                      + (" - made in spite of a warning" if p["warnings"] else "")
                      + (f" - !! not run the way the take was made: {'; '.join(p['mismatch'])[:260]}" if p.get("mismatch") else ""))
         print(f"     takes      {line}")

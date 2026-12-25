@@ -1302,7 +1302,7 @@ def main():
             shutil.copyfile(draft / "clip.mp4", bare / "clip.mp4")
             (bare / "run.json").write_text(json.dumps({"status": "success", "seed": acc_rec.get("seed"), "segment": s2["id"],
                                                        "inputs_sha": acc_rec.get("inputs_sha"), "second_pass": True,
-                                                       "from_latent": str(draft), "first_pass": fp,
+                                                       "from_latent": str(draft), "first_pass": fp, "overrides": [],
                                                        "workflow": "x/h3_ref2va_sage_refine.api.json", "files": [str(bare / "clip.mp4")]}),
                                          encoding="utf-8")
             st_m = run([sys.executable, str(HERE / "project_status.py"), "ep_guard.json", "--prompts", "prompts/guard", "--takes", "takes/guard_nr",
@@ -1317,7 +1317,8 @@ def main():
             seen = seen and "!! not run the way the take was made: the take was sampled with --lora linlan_v3.safetensors @ 0.8" in mine_m \
                 and "run it again with the take's own settings:" in mine_m and f"--tag {s2['id']}_refine_b --dry-run" in mine_m \
                 and "--lora linlan_v3:0.8" in mine_m.split("run it again with the take's own settings:")[-1] \
-                and "not run the way the take was made" not in mine_m2 and "run it again with" not in mine_m2
+                and "not run the way the take was made" not in mine_m2 and "run it again with" not in mine_m2 \
+                and "saved without --crf" in mine_m2 and "saved with" not in st_a.stdout.split("\n" + s2["id"] + "  ")[-1].split("\n\n")[0]
             # a first frame made before the segment it follows was accepted with another ending than planned: said until it
             # is made again or confirmed
             import takes as _tk
@@ -1530,6 +1531,29 @@ def main():
                 record("make_edl.py does not guess between two clips of one segment (and --overwrite keeps the edit list's settings)",
                        "PASS" if decided else "FAIL",
                        "" if decided else f"{plain.stdout.strip()[-160:]} | {forced.stdout.strip()[-200:]} | {picked.stdout.strip()[-120:]}")
+                # an entry rebuilt with --pick or --overwrite: a sound file set by hand must not turn back into the clip's own
+                # sound in silence (the original music of a dance, a re-recorded line), and a cut nudged by hand survives a clip
+                # replaced by one of the same length (--pick); --overwrite applies the rule again and says what it replaced
+                hand_cmd = [sys.executable, str(HERE / "make_edl.py"), "ep.json", "--selects", "selects", "--out", "edit/ep_hand.edl.json"]
+                shutil.copyfile(work / "edit/ep.edl.json", work / "edit/ep_hand.edl.json")
+                run(hand_cmd + ["--pick", "s03=selects/s03.mp4"], work)
+                hand = json.loads((work / "edit/ep_hand.edl.json").read_text(encoding="utf-8"))
+                h3 = next(x for x in hand["segments"] if x["id"] == "s03")
+                rule_cut = (h3["in_frame"], h3["out_frame"])
+                h3.update({"audio": "music.wav", "in_frame": rule_cut[0] + 3, "out_frame": rule_cut[1] - 4, "j_cut": 0.2})
+                (work / "edit/ep_hand.edl.json").write_text(json.dumps(hand, ensure_ascii=False, indent=1), encoding="utf-8")
+                repick = run(hand_cmd + ["--pick", "s03=selects/s03.mp4"], work)
+                e_pick = next(x for x in json.loads((work / "edit/ep_hand.edl.json").read_text(encoding="utf-8"))["segments"] if x["id"] == "s03")
+                redo = run(hand_cmd + ["--overwrite"], work)
+                e_over = next(x for x in json.loads((work / "edit/ep_hand.edl.json").read_text(encoding="utf-8"))["segments"] if x["id"] == "s03")
+                stays = "the sound of this segment stays music.wav" in repick.stdout and "the J-cut of the earlier entry stays" in repick.stdout \
+                    and "the cut of the earlier entry stays" in repick.stdout and e_pick["audio"] == "music.wav" and e_pick["j_cut"] == 0.2 \
+                    and (e_pick["in_frame"], e_pick["out_frame"]) == (rule_cut[0] + 3, rule_cut[1] - 4) \
+                    and e_over["audio"] == "music.wav" and (e_over["in_frame"], e_over["out_frame"]) == rule_cut \
+                    and "which is not what the rule gives" in redo.stdout and "the sound of this segment stays music.wav" in redo.stdout
+                record("make_edl.py keeps what was set by hand when an entry is rebuilt (sound file, J-cut; the cut with --pick on a clip "
+                       "of the same length)", "PASS" if stays else "FAIL",
+                       "" if stays else f"{repick.stdout.strip()[-400:]} | {redo.stdout.strip()[-300:]} | {e_pick} | {e_over}")
         if a.keep:
             print(f"files kept in {work}")
 

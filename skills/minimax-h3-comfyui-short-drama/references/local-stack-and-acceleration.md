@@ -40,7 +40,7 @@
 ### 草稿档（两档：快速预览 ≤ 2–3 min / 条；同构图草稿预计 5–10 min / 条，没有实测）
 - 权重：`ref2va_pruned_int8_convrot`（或 fl2va）+ `qwen3vl_32b_minimax_h3_nvfp4_awq` + int8 视频 VAE + fp32 音频 VAE
 - LoRA：`minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16` 强度 1.0（抽卡可降 `ref2v_turbo_4step_v1.0_768p`；声音不稳降 0.75）
-- 可选对比（2026-12 的新文件，**没有在这套流程里跑过**）：`lightx2v/Minimax-H3-Turbo-Fusion`——把 LightX2V 最新的 Ref2VA 蒸馏（×1.0）、Pika Ref2VA Flex（×0.4）、Larry Turbo v4 EMA（×0.4）合并成的一个 LoRA，有 4 步和 8 步两套，Euler、shift 12 / 3。在 `pruned` 底模上**只能用它 `pruned/` 目录里的文件**：`minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors`（5.2 GB）或 `…_8step_v1.0_lite_r32_pruned_comfyui.safetensors`（0.8 GB，作者说它保留了完整版 97.8% 的谱能量——权重上的数，不是画面上的）。文件头里写着它对应的底模及其 sha256，和本流程的 Ref2VA 底模是同一个；不带 `pruned` 的那套有 51 个时间调制层对不上，会像 FL2V v1.2 那样被逐个跳过（预览会提醒）。用法是**换掉** Turbo，不是叠上去：`--set 145.lora_name=<那个文件名>`。它里面有 Larry v4，续接链上不用（`continuity-long-video.md` §4）。**只有 Ref2VA 的文件**：`i2va` / `fl2va` 段（`h3_fl2va*` 工作流）没有对应的 Fusion，继续用 FL2V Turbo v1.0。
+- 可选对比（2026-12 的新文件，**没有在这套流程里跑过**）：`lightx2v/Minimax-H3-Turbo-Fusion`——把 LightX2V 最新的 Ref2VA 蒸馏（×1.0）、Pika Ref2VA Flex（×0.4）、Larry Turbo v4 EMA（×0.4）合并成的一个 LoRA，有 4 步和 8 步两套，Euler、shift 12 / 3。在 `pruned` 底模上**只能用它 `pruned/` 目录里的文件**：`minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors`（5.2 GB）或轻量版 `minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors`（0.8 GB，作者说它保留了完整版 97.8% 的谱能量——权重上的数，不是画面上的；怎么下见 §7 开头）。文件头里写着它对应的底模及其 sha256，和本流程的 Ref2VA 底模是同一个；不带 `pruned` 的那套有 51 个时间调制层对不上，会像 FL2V v1.2 那样被逐个跳过（预览会提醒）。用法是**换掉** Turbo，不是叠上去：`--set 145.lora_name=<那个文件名>`。它里面有 Larry v4，续接链上不用（`continuity-long-video.md` §4）。**只有 Ref2VA 的文件**：`i2va` / `fl2va` 段（`h3_fl2va*` 工作流）没有对应的 Fusion，继续用 FL2V Turbo v1.0。
   - **要不要换，先比一段**：「比现在的 Turbo 好」是发布者的说法，没有在这套流程里比过。拿一段已经有 v1.1 草稿的，用同一个 seed 再出一条：`comfy_submit.py <skill>/assets/workflows/h3_ref2va_sage.api.json --media prompts/ep01/s01.media.json --seed <那条草稿的 seed> --tag s01_fusion --set 145.lora_name=<那个文件名> --dry-run`。**一定要给它自己的 `--tag`**——同一段、同一个 seed 不带 `--tag` 会落进原来那条 take 的文件夹，把原来的片段和它留下的 latent 挪进 `_prev_…`（预览会说，并给一个没被占用的名字）。预览那一行写着 `same prompt, references and seed as … with other settings: this is another take`，就是你要的对比。比脸、口型和纹理。
   - **比赢了也不要在一集中途换**：已经采纳的段是 v1.1 出的，换了蒸馏 LoRA 之后纹理和运动的质感会不会和它们不一致，没有验证过——按「同一集一套出片设置」处理，从下一集开始用，或者这一集全部重出。已经采纳、还没精修的 v1.1 草稿，精修时节点 145 仍然要是 v1.1：`--from-latent` 的预览在两边不一样时会多一句 `Note: it was sampled with … and this second pass runs the model with …`。
 - 采样：8 步，`euler` + `simple`（Turbo LoRA 作者 lightx2v 的示例工作流和说明用的就是它；Comfy 官方模板的 `res_multistep` + `simple` 也能跑，想换就拿同一段、seed+1 比一次），CFG 1.0（用 `BasicGuider`，本来就没有 CFG 分支）；shift：12 / 3 是模型默认值，Ref2V 的 LoRA 用它，接不接 `MiniMaxH3SigmaShift` 一样；FL2V 的 v1.0 768p 版（本流程 FL2V 的默认）要用这个节点改成 6 / 3，那时**调度器的 `model` 也要接它的输出**（各版本的值见 `comfyui-nodes.md` §1）
@@ -129,7 +129,7 @@
 2. 还在跑 20 步 + CFG 分支？→ Turbo 8 步，CFG 1
 3. LoRA 版本与分辨率匹配？（544p 版跑 768p 既慢又糊）
 4. Windows：NVIDIA 控制面板关闭「CUDA 系统内存回退」（关闭后放不下会直接 OOM 报错而不是变慢，先确认模型 + 激活能放进 24 GB）；看「共享 GPU 内存」是否被占用
-5. int8 DiT 权重是否 **100% 驻留 GPU**：差几百 MB 未全载，步时从 ~19 s/it 跌到 ~283 s/it；OOM 时降分辨率或减参考图，不要加 reserve；显存溢出到系统内存不报错只变慢：看 `nvidia-smi` **功耗**（util 100% 但功耗只有峰值 1/4 = 在搬数据），不信 `/api/system_stats`。Windows 上还有一种同样长相的停顿：显存刚好占满时，某一步会停上几分钟（占用 100%、功耗约 100 W、任务管理器的「共享 GPU 内存」里多出几百 MB），之后又恢复——`WASasquatch/ramp-comfyui` 的作者在 4090 上记录到的，他的办法是启动 ComfyUI 时加 `--vram-headroom 1`（让 DynamicVRAM 多留 1 GB 空着；0.37.2 有这个参数），四次里四次没再出现，而 `--reserve-vram` 不管用。本流程没有复现过：遇到「某一步突然停几分钟」先试这个参数，结果记进 `logs/machine-notes.md`
+5. int8 DiT 权重是否 **100% 驻留 GPU**：差几百 MB 未全载，步时从 ~19 s/it 跌到 ~283 s/it；OOM 时降分辨率或减参考图，不要加 reserve；显存溢出到系统内存不报错只变慢：看 `nvidia-smi` **功耗**（util 100% 但功耗只有峰值 1/4 = 在搬数据），不信 `/api/system_stats`。Windows 上还有一种同样长相的停顿：显存刚好占满时，某一步会停上几分钟（占用 100%、功耗约 100 W、任务管理器的「共享 GPU 内存」里多出几百 MB），之后又恢复——`WASasquatch/ramp-comfyui` 的作者在 4090 上记录到的，他的办法是启动 ComfyUI 时加 `--vram-headroom 1`（让 DynamicVRAM 多留 1 GB 空着；0.37.2 有这个参数；加在哪里、怎么和别的「不动了」分开，见 §5b），四次里四次没再出现，而 `--reserve-vram` 不管用。本流程没有复现过：遇到「某一步突然停几分钟」先试这个参数，结果记进 `logs/machine-notes.md`
 6. Sage 已生效？（控制台 patch 日志）是否与 LowVRAM 同开？是否启动参数和节点重复 patch？
 7. 冷启动：第一条含 JIT 编译（Triton / Sage）与 34 GB 载入，8–14 min 属正常；任何稀疏 / Sol 节点换分辨率或时长都会重新 JIT
 8. 系统内存 ≥ 64 GB？32 GB 时加 `--disable-pinned-memory`，TE 可放 CPU（约 +27 s/次）
@@ -138,17 +138,83 @@
 11. 采样期间在轮询 ComfyUI HTTP？每次停 18–43 s，`comfy_submit.py --poll` 设 ≥ 20 s（脚本记的耗时取自 ComfyUI 历史记录里的起止时间戳，不含排队和轮询的等待；`run.json` 里 `seconds` 是执行时间、`wall_seconds` 是从提交到取回）；驱动 ComfyUI 时每 N 个任务 `POST /api/free {"unload_models":true,"free_memory":true}`（`comfy_submit.py --free-every N`）；`/api/history` 与 `/api/queue` 连续 3 次都查不到才判丢失（脚本已内置：受理后先把 `prompt_id` 写进 `<take>/handle.json`，中断后原样重跑会先查这两个接口再决定是否重提）；H3 不与其它 GPU 任务并行；计时读 `/api/history` 执行时间。接口地址一律带 `/api` 前缀：ComfyUI 0.50 起不带前缀的写法会打印弃用警告并将被移除，带前缀的在 0.37.2 上同样有效（脚本已经都这样写；自己另写工具时照此）
 12. 同配置耗时涨到 1.8× 立即重启 ComfyUI（CUDA 崩溃前兆）；杀毒软件只对 ComfyUI 与模型目录加排除项，不要整体关闭
 
-## 6. 升级 ComfyUI 前检查
+### 5b. 某一步不动了：先分清是哪一种
 
-Spark-H3 跳过 0.41（要 0.38.x–0.40.x 或 0.42.x–0.44.x）；Spectrum 需 ≥ `e377e263`；Veda ≥ 0.38；HyperFlow 在 0.37 有「Model Initializing」卡住报告（诊断 `--disable-fast-disk`）；FeiHou 流式块模式不与 kitchen 同用；核心 INT8 已进主线（旧 I8Fast 文件要转换）。升到 0.50 及以后：别的工具或自己写的脚本如果还在调不带 `/api` 前缀的接口，控制台会刷 `[DEPRECATION WARNING]`（本 skill 的脚本不受影响）。
+三种情况在任务管理器里长得很像（GPU 占用 100%、显卡却不热），处理办法正好相反——一种该等，一种该停掉重来，一种等也白等。先看两样东西：ComfyUI 控制台最后几行（进度条的 `s/it`、有没有新的一行），和显卡的功耗——另开一个命令行窗口跑 `nvidia-smi --query-gpu=utilization.gpu,power.draw,memory.used --format=csv -l 5`（每 5 秒一行；4090 满载时功耗在三四百瓦）。
+
+| 看到的 | 是哪一种 | 怎么办 |
+|--------|----------|--------|
+| 前面几步都正常，**某一步**突然停住，之后自己恢复、后面的步又正常。停着的时候：占用 100%、功耗约 100 W，任务管理器「共享 GPU 内存」只多出几百 MB | 显存刚好占满时 DynamicVRAM 的停顿（§5 第 5 条） | **等**。`WASasquatch/ramp-comfyui` 作者记录到的两次是 4 分钟和 18 分钟，都自己恢复了。这条片段出完后给启动命令加 `--vram-headroom 1`（下面「启动参数加在哪里」），再出一条看还有没有 |
+| **每一步**都慢了十几倍，但一直在走（`s/it` 从十几秒变成几百秒）；占用 100%、功耗只有满载的四分之一左右；「专用 GPU 内存」顶满，「共享 GPU 内存」占了好几个 GB | 模型没能全部放进显存，溢出到系统内存（驱动的「CUDA 系统内存回退」；§5 第 4、5 条） | **停掉重来**：照这个速度，一条本来十分钟的片段要两个小时上下。在 ComfyUI 里取消这条任务，减参考图、降画布或缩短这一段再出；在 NVIDIA 控制面板把回退关掉，以后放不下会直接报错，不会悄悄变慢 |
+| 占用掉到接近 0%、功耗回到待机，控制台不再出新的一行；或者控制台窗口停在 `Press any key to continue`、甚至已经没了 | 进程卡死，或者已经崩了 | **不用等**。关掉 ComfyUI 重新启动，把刚才那条 `comfy_submit.py` 命令原样再跑一次——它先去查这条任务还在不在，丢了才重新提交（§5 第 11 条） |
+| 这次启动后的第一条片段，开头十来分钟没有进度条 | 冷启动：载入 34 GB 模型 + JIT 编译（§5 第 7 条） | 正常。磁盘在读、内存在涨就是在加载；第二条起才算速度 |
+| 进度条走完了，文件还没出来 | 在解码和存视频 | 正常，等它存完 |
+
+- **等多久算卡死**：先知道这台机器正常是多少——同样设置的上一条片段在 `run.json` 里的 `seconds`，或者控制台的 `s/it`。第一种停顿（占用 100%、功耗 100 W 上下），别人见过的最长是 18 分钟；所以这副样子持续了半小时以上还不恢复，就当它不会自己恢复了，按第三种处理。这个「半小时」是从那两次记录推出来的，不是测出来的界线，以这台机器自己的记录为准（`logs/machine-notes.md`）。脚本自己等一条片段的上限是两小时（`--timeout`，到点只是不再等，任务还在 ComfyUI 里跑）。
+- **启动参数加在哪里**（便携版）：解压目录里的 `run_nvidia_gpu.bat`，用记事本打开，第一行是 `.\python_embeded\python.exe -s ComfyUI\main.py --windows-standalone-build`——参数接在**这一行的末尾**，空一格：`… --windows-standalone-build --vram-headroom 1`。建议把这个文件复制一份改名（比如 `run_h3.bat`）再改，原来的留着对照；改完关掉 ComfyUI、双击新的那个启动。有没有生效：`check_setup.py` 的 `started with:` 一行会把这次启动带的参数原样列出来。本文提到的其它启动参数（`--use-ck-attention`、`--disable-pinned-memory`、`--cache-none`）也是加在这里。
+- 第一种和第二种都没有在这套流程里复现过（没有真显卡）：上面的特征来自那位作者的记录和§5 第 5 条引的实测，遇到时把看到的占用、功耗、共享内存和停了多久记进 `logs/machine-notes.md`。
+
+## 6. 升级 ComfyUI
+
+**先说结论**：附带的工作流、文档里的每一个 `--set` 和每一个数字，都只在 0.37.2 上验证过。2026-12-25 把 v0.37.2 和 v0.50.0 两份源码逐项比过（下表），节点接口上没有会让附带工作流失效的改动；但**没有在 0.50 上出过一条片**。所以升级是「并排装一份、验收过了再换」，不是在唯一能出片的那份上直接升。
+
+| 哪一层 | 0.37.2 → 0.50.0 变了什么 | 对这套流程意味着什么 |
+|--------|--------------------------|----------------------|
+| 脚本和 ComfyUI 之间的接口 | 脚本只用带 `/api` 前缀的地址，两个版本都认。0.50 起不带前缀的写法会在控制台刷 `[DEPRECATION WARNING]`——那是别的工具或自己写的脚本，本 skill 的脚本没有这种写法 | 不用改 |
+| 附带工作流用到的节点 | 19 个工作流一共用到 46 种节点。其中 40 种是核心节点：34 种的输入定义一字不差；另外 6 种（`CLIPLoader`、`VAELoader`、`CreateVideo`、`SaveVideo`、`SaveImageAdvanced`、`FluxKontextMultiReferenceLatentMethod`）只是多了选项或可选输入，工作流里填的值都还在。没有哪个输入被改名或删掉。剩下 6 种来自节点包（KJNodes 的两个 Sage 节点、ResCascade、LBH），要看节点包自己 | 预检按理能过；节点包在 0.50 上能不能加载没有验证 |
+| 节点底下的模型代码 | 改动大：H3 的模型、视频 VAE、文本编码器、采样和显存管理都动过（`comfy/ldm/minimax/model.py` 784 → 918 行、`vae.py` 805 → 1057 行，`model_management.py` 有三百多行不同、`model_patcher.py` 一百多行） | **同一个 seed 在两个版本上不保证出同一个画面**；耗时和显存占用也可能和记下的不一样 |
+
+**什么时候升**：两集之间。一集做到一半不要升——已经采纳的草稿是旧版本采的：
+- 留了 latent 的片段不怕：latent 就是那条片段本身，二采从它起步。只是二采和解码用的是新版本的代码，同一集里先精修的和后精修的最好在同一个版本上做完。
+- 没留 latent、靠 `--seed` 重跑一采的精修会受影响：重跑出来的可能不是当初选中的那个画面。
+- 这两种情况提交预览都会多一句 `Note: that take was made on ComfyUI 0.37.2, this server is 0.50.0 …`，看到它先停一下。
+
+**怎么升——并排装一份**：
+1. 新版便携包解压到**另一个文件夹**（比如 `D:\ComfyUI_050\`）。原来那份一个文件都不动，随时能开回去。
+2. **模型不用再下一遍**：在新的那份里，把 `ComfyUI\extra_model_paths.yaml.example` 复制成 `ComfyUI\extra_model_paths.yaml`（和 `main.py` 在同一个文件夹；两个版本的示例文件一样），内容只留这一段，`base_path` 指向**原来那份**的 `ComfyUI` 文件夹：
+   ```yaml
+   comfyui:
+       base_path: D:\ComfyUI_windows_portable\ComfyUI\
+       diffusion_models: models/diffusion_models/
+       text_encoders: models/text_encoders/
+       vae: models/vae/
+       loras: models/loras/
+       latent_upscale_models: models/latent_upscale_models/
+   ```
+   这五行是附带工作流用到的全部种类；还有别的模型要共用（`checkpoints`、`upscale_models` 等），照示例文件的写法再加一行。示例文件里的 `custom_nodes:` 一行不要抄——节点包的依赖是装在各自那份 Python 里的，两份不能共用。启动日志里出现 `Adding extra search path loras D:\…` 这样的行，就是读到了；`fetch_models.py --comfyui <原来那份的 ComfyUI 目录>` 照旧指向放模型的那一份。
+3. **节点包在新的那份里重新装**：KJNodes、ResCascade、LBH（§0b 的装法）。SageAttention 的 wheel 要按**新的那份**的 PyTorch 重新挑（§0b 那三步）：两个版本的默认 NVIDIA 便携包都是 Python 3.13 + CUDA 13.0 的构建，但 PyTorch 是打包当时的版本，两份不一定相同——以 `python_embeded\python.exe -c "import torch; print(torch.__version__)"` 的输出为准。
+4. **一次只开一份**：一块 4090 放不下两套模型。先关旧的再开新的；端口都是 8188，脚本和项目文件夹不用动。原来那份的启动参数（`run_nvidia_gpu.bat` 里加过的）记得照样加到新的那份（§5b）。
+5. **验收**（都在新的那份上，照 `assets/first-run-checklist.md` 的编号）：
+   - 第 1 项 `check_setup.py`：开头 `ComfyUI <版本>, Python …, PyTorch …` 一行是新的版本号；`h3_ref2va.api.json` 是 `READY`；「to look at」下面没有带 `!` 的行。节点包没装好在这里就会看出来。
+   - 第 2、2a 项：连通测试和 `--crf`（几秒，不用模型）。
+   - 第 3、4 项：冒烟测试和预检。
+   - 第 6 项：基线计时两条，和 `logs/machine-notes.md` 里旧版本的数字比——慢了、或者显存放不下了，都算没过。
+   - 第 11 项：精修一条（ResCascade 和 LBH 是不是真能跑，只有这一步看得出来）；用 Sage 的再做第 7 项。
+   - 全过了，新的一集就在新的那份上做，并在 `logs/machine-notes.md` 开头改掉版本号；有一项不过，关掉新的、开回旧的，损失只是这一个下午。新版本上做完第一集之前，旧的那份别删。
+
+**预检在新版本上报错怎么办**：
+- 报某个节点**缺一个必填输入**（以后的版本可能出现）：用 `--set <节点编号>.<输入名>=<值>` 补上——`--set` 可以加工作流文件里原来没有的输入，服务器开着时会按节点定义核对名字；值取 ComfyUI 界面里这个节点的默认值。补对了就把这条 `--set` 记进 `logs/machine-notes.md`，以后每次带上。
+- 报**没有某个节点**：是节点包在新版本上没加载成功——看 ComfyUI 启动日志里它的 `IMPORT FAILED` 一行；等节点包更新，或者留在旧版本。
+- **不要「从新模板重新导出一份」来代替附带的工作流**：官方的 H3 模板 2026-12-23 重写过（`comfyui-nodes.md` §2），导出来的没有这份 skill 加的东西（768p 的 8 步 Turbo 接线和开关、Sage 节点 `200` / `201`、精修的 `300` / `311`），节点编号也不同——文档里所有的 `--set 136.…`、`--set 146.value=…` 都会对不上。真要基于新模板重做，按 `comfyui-nodes.md` §3 从头做一遍，并把用到的编号逐个核对。
+
+**别的节点包的版本窗口**（装了才相关）：Spark-H3 跳过 0.41（要 0.38.x–0.40.x 或 0.42.x–0.44.x）；Motion-Context 启动时自检、拒绝不匹配的核心；Spectrum 需 ≥ `e377e263`；Veda ≥ 0.38；HyperFlow 在 0.37 有「Model Initializing」卡住的报告（诊断 `--disable-fast-disk`）；FeiHou 流式块模式不与 kitchen 同用；核心 INT8 已进主线（旧 I8Fast 文件要转换）。升级能换来什么，见 `comfyui-nodes.md` §1「原生节点从哪个版本开始有」。
 
 **出图与出视频分实例**：comfy-kitchen ≥ 0.2.36 的 `--use-ck-attention` 会让 Qwen-Image 2.1 在 mask 存活 token > 64 时崩图（社区报告）。如果你的 H3 实例是带这个参数启动的，出图另开一个不带它的 ComfyUI；H3 这边带不带，按 §0b 的办法实测后固定。
 
 ## 7. 下载清单（HuggingFace，澳洲可直连）
 
+**附带工作流要的文件**用 `fetch_models.py --comfyui <ComfyUI 目录> --download` 下（它按 `assets/workflows/models.json` 核对大小和 SHA-256，断了能续）。**下面标着「可选」的文件它不认识**——那张清单只收附带工作流实际加载的文件——要自己下。Windows 自带的 `curl.exe` 就行（在 PowerShell 里要写全 `curl.exe`，单写 `curl` 是另一个命令）：
+
+```
+curl.exe -L -C - -o "<ComfyUI 目录>\models\loras\<文件名>" "https://huggingface.co/<仓库>/resolve/main/<文件在仓库里的路径>"
+certutil -hashfile "<ComfyUI 目录>\models\loras\<文件名>" SHA256
+```
+
+`-C -` 是断点续传：中断后把同一行再跑一次。下完先比大小、再比 `certutil` 打印的 SHA-256 开头和下面写的是不是一样——没下全的文件是「header too small」和加载失败最常见的原因。例：Turbo Fusion 的轻量版，仓库 `lightx2v/Minimax-H3-Turbo-Fusion`，路径 `pruned/minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors`。
+
 - Comfy-Org/MiniMax-H3：`diffusion_models/minimax_h3_{ref2va,fl2va}_pruned_int8_convrot.safetensors`、`text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`、`vae/minimax_h3_video_vae_int8_convrot.safetensors`（或 `…_fp16`）+ `vae/minimax_h3_audio_vae_fp32.safetensors`；`loras/` 里是官方模板默认挂的三个 LoRA（`fl2v_turbo_4step_v1.0_768p`、`fl2v_turbo_8step_v1.0`、`ref2v_turbo_4step_v0.1`）
 - lightx2v/Minimax-h3-Turbo（文件名都带 `_comfyui_bf16.safetensors` 的才是 ComfyUI 用的）：Ref2V `minimax_h3_ref2v_turbo_8step_v1.1_768p`（草稿档默认）、`…ref2v_turbo_4step_v1.0_768p`、`…ref2v_turbo_4step_v0.1`（544p 档）；FL2V `minimax_h3_fl2v_turbo_8step_v1.0_768p`（默认，配 shift 6 / 3；`v1.2_768p` 更新但配不了 `pruned` 底模，见 `comfyui-nodes.md` §1）、`…fl2v_turbo_4step_v1.3_768p`、`…fl2v_turbo_8step_v1.0`（544p 档）
-- lightx2v/Minimax-H3-Turbo-Fusion（可选对比，见 §2）：只取 `pruned/` 目录下带 `_pruned_comfyui` 的文件——`minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors`（5,220,193,444 字节，sha256 以 `8208de8c` 开头）或 `…_8step_v1.0_lite_r32_pruned_comfyui.safetensors`（818,925,468 字节，`425d1c1c`）；放 `models/loras/`
+- lightx2v/Minimax-H3-Turbo-Fusion（可选对比，见 §2）：只取 `pruned/` 目录下带 `_pruned_comfyui` 的文件——完整版 `pruned/minimax_h3_ref2v_turbo_fusion_8step_v1.0_pruned_comfyui.safetensors`（5,220,193,444 字节，sha256 以 `8208de8c` 开头），或轻量版 `pruned/minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors`（818,925,468 字节，`425d1c1c`）；放 `models/loras/`。只给 Ref2VA 用
 - WAS/Minimax-h3_Singularity_v3_lora（可选，动作镜头用，见 `lora-and-style.md` §3）：`minimax_h3_singularity_v3_lora_r16_bf16.safetensors`（155,133,616 字节，sha256 以 `cfbf31d3` 开头）
 - akatz-ai/MiniMax-H3-Character-Swap-LoRA（可选，视频换人，见 `beyond-h3.md` §0b）：`h3_character_swap_v1.5.safetensors`（155,110,792 字节，sha256 以 `8f2c3c3e` 开头）
 - larryvrh/MiniMax-H3-Turbo-Lora：`minimax_h3_turbo_v4_step600_ema.safetensors`（FL2VA 4 步备选，漫剧友好）
