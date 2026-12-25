@@ -1558,6 +1558,553 @@ def case_changed_after_acceptance(root: Path, url: str) -> list[str]:
     return notes
 
 
+def picture_gap(a: str, b: str, t: float | None, area: str, cwd: Path) -> int:
+    """The largest difference in brightness (0-255) between two pictures inside an area (an ffmpeg crop): the frames of
+    two films at time `t`, or two stills (t None). -1 when it could not be measured. Text drawn into one of two
+    otherwise equal pictures reads above 150, two encodes of the same picture below 10."""
+    at = [] if t is None else ["-ss", f"{t:.3f}"]
+    r = run(["ffmpeg", "-v", "error", *at, "-i", a, *at, "-i", b, "-filter_complex",
+             f"[0:v]crop={area}[x];[1:v]crop={area}[y];[x][y]blend=all_mode=difference,signalstats,metadata=print:file=-",
+             "-frames:v", "1", "-f", "null", "-"], cwd)
+    m = re.search(r"lavfi\.signalstats\.YMAX=(\d+)", r.stdout)
+    return int(m.group(1)) if m else -1
+
+
+def case_titles(root: Path) -> list[str]:
+    """A title over the opening, a line over the start of one segment, a card after the last one: they are part of the
+    edit list, the mix draws them, and every step that reads the list knows them."""
+    py, notes = sys.executable, []
+    edl_path = root / "edit/ep01.edl.json"
+    add = [py, str(HERE / "add_titles.py"), "edit/ep01.edl.json"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+    sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"]
+    mix = [py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.ass", "--preset", "ultrafast", "--out"]
+    before = json.loads(edl_path.read_text(encoding="utf-8"))
+    fps = float(before.get("fps") or 24)
+    frames = [int(s["out_frame"]) - int(s["in_frame"]) for s in before["segments"]]
+    made = run(add + ["--title", "霜刃", "--sub", "第 1 集", "--caption", "s02", "三年后", "--end-card", "未完待续"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    card = edl["segments"][-1]
+    kinds = [t.get("kind") for t in edl.get("titles") or []]
+    if made.returncode != 0 or kinds != ["title", "caption", "card"] or [s["id"] for s in edl["segments"]] != ["s01", "s02", "card_end"] \
+            or not isinstance(card.get("card"), dict) or not (root / str(card.get("video"))).is_file() \
+            or int(card["out_frame"]) != int(round(2 * fps)) or card.get("src_size") != before["segments"][-1].get("src_size") \
+            or "retime_subtitles.py" not in made.stdout:
+        notes.append(f"a title, a caption and an end card: exit {made.returncode}, titles {kinds}, entries "
+                     f"{[s['id'] for s in edl['segments']]}, the card {({k: card.get(k) for k in ('video', 'out_frame', 'src_size')})}: "
+                     f"{(made.stderr.strip() or made.stdout.strip())[-260:]}")
+    # the overview: the card is no segment, the titles have a line of their own, the lines are to be timed again
+    seen = run(status, root).stdout
+    line = next((ln for ln in seen.splitlines() if ln.strip().startswith("titles ")), "")
+    if "3 text(s) on the picture, 1 card(s)" not in line or "2 of 2 segment(s) in" not in seen or "3 of 2" in seen \
+            or "retime_subtitles.py" not in next((ln for ln in seen.splitlines() if ln.strip().startswith("next ")), ""):
+        notes.append(f"the overview of a list with titles and a card: {line[:200]} | {seen.strip()[-300:]}")
+    run(sub, root)
+    film = run(mix + ["final/ep01.mp4"], root)
+    plain = run(mix + ["final/ep01_plain.mp4", "--no-titles"], root)
+    try:
+        rep = json.loads((root / "final/ep01.mix.report.json").read_text(encoding="utf-8"))
+        rep_plain = json.loads((root / "final/ep01_plain.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep, rep_plain = {}, {}
+    s02_at = frames[0] / fps
+    card_at = sum(frames) / fps
+    gaps = {"title, top": picture_gap("final/ep01.mp4", "final/ep01_plain.mp4", 1.5, "iw:ih/3:0:0", root),
+            "title, middle": picture_gap("final/ep01.mp4", "final/ep01_plain.mp4", 1.5, "iw:ih/3:0:ih/3", root),
+            "no title yet": picture_gap("final/ep01.mp4", "final/ep01_plain.mp4", 0.2, "iw:ih:0:0", root),
+            "caption, middle": picture_gap("final/ep01.mp4", "final/ep01_plain.mp4", s02_at + 0.8, "iw:ih/3:0:ih/3", root),
+            "caption over": picture_gap("final/ep01.mp4", "final/ep01_plain.mp4", s02_at + 2.6, "iw:ih/3:0:ih/3", root),
+            "card, middle": picture_gap("final/ep01.mp4", "final/ep01_plain.mp4", card_at + 1.0, "iw:ih/3:0:ih/3", root)}
+    want_text = ("title, top", "caption, middle", "card, middle")
+    if film.returncode != 0 or plain.returncode != 0 or rep.get("titles") != 3 or not rep.get("titles_signature") \
+            or rep_plain.get("titles") != 0 or not rep_plain.get("titles_left_out") \
+            or abs(float(rep.get("duration_s") or 0) - (sum(frames) / fps + 2.0)) > 0.05 \
+            or any(gaps[k] < 100 for k in want_text) or any(gaps[k] > 40 or gaps[k] < 0 for k in gaps if k not in want_text) \
+            or "titles: 3" not in film.stdout:
+        notes.append(f"the film with titles against the same film without (--no-titles): exit {film.returncode} / {plain.returncode}, "
+                     f"report titles {rep.get('titles')} / {rep_plain.get('titles')}, {rep.get('duration_s')} s, brightness differences {gaps}: "
+                     f"{(film.stderr.strip() or film.stdout.strip())[-200:]}")
+    seen = run(status, root).stdout
+    bare = next((ln for ln in seen.splitlines() if ln.strip().startswith("also mixed") and "ep01_plain.mp4" in ln), "")
+    if "final/ep01.mp4 belongs to this cut" not in seen or "belongs to this cut" not in bare:     # left out on purpose: not stale
+        notes.append(f"the overview after the mix with titles: {next((ln for ln in seen.splitlines() if ln.strip().startswith('mix ')), '')[:260]}"
+                     f" | the film mixed with --no-titles: {bare.strip()[:200] or 'not listed'}")
+    # the same option again replaces what it made; another title text: the film no longer shows what the list holds
+    again = run(add + ["--title", "霜刃 贰", "--sub", "第 1 集"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    seen = run(status, root).stdout
+    if again.returncode != 0 or [t.get("text") for t in edl.get("titles") or [] if t.get("kind") == "title"] != ["霜刃 贰"] \
+            or "it replaces" not in again.stdout or "was mixed with other titles than the edit list holds now" not in seen:
+        notes.append(f"the title given again with another text: exit {again.returncode}, titles "
+                     f"{[t.get('text') for t in edl.get('titles') or []]}: "
+                     f"{next((ln for ln in seen.splitlines() if ln.strip().startswith('mix ')), '')[:260]} | {again.stdout.strip()[-160:]}")
+    # the edit list built again: titles and the card stay where they were
+    rebuilt = run([py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--out", "edit/ep01.edl.json", "--overwrite"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    if rebuilt.returncode != 0 or [s["id"] for s in edl["segments"]] != ["s01", "s02", "card_end"] or len(edl.get("titles") or []) != 3:
+        notes.append(f"the edit list built again (--overwrite): exit {rebuilt.returncode}, entries {[s['id'] for s in edl['segments']]}, "
+                     f"{len(edl.get('titles') or [])} title(s): {(rebuilt.stderr.strip() or rebuilt.stdout.strip())[-240:]}")
+    # a card that holds the last frame of the segment before it: said to be out of date once that segment's end moves
+    frozen = run(add + ["--end-card", "未完待续", "--background", "freeze"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    held = (edl["segments"][-1].get("card") or {}).get("frame_of") or {}
+    quiet = run(mix + ["final/ep01.mp4", "--dry-run"], root)
+    edl["segments"][1]["out_frame"] = int(edl["segments"][1]["out_frame"]) - 6
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    loud = run(mix + ["final/ep01.mp4", "--dry-run"], root)
+    seen = run(status, root).stdout
+    said = "this card holds the last frame of s02 as that segment was"
+    if frozen.returncode != 0 or held.get("frame") is None or not held.get("clip_sha") or said in quiet.stdout + quiet.stderr \
+            or said not in loud.stdout + loud.stderr or said not in seen or "--background freeze" not in seen:
+        notes.append(f"a frozen end card and a moved out point: exit {frozen.returncode}, frame_of {held}, warned before the move "
+                     f"{said in quiet.stdout + quiet.stderr}, after it in the mix {said in loud.stdout + loud.stderr}, in the overview "
+                     f"{said in seen}: {(frozen.stderr.strip() or frozen.stdout.strip())[-200:]}")
+    # what cannot be placed is refused; nothing is written
+    was = edl_path.read_bytes()
+    nowhere = run(add + ["--caption", "s09", "多年以后"], root)
+    last = run(add + ["--card-after", "s02", "三年后"], root)
+    if nowhere.returncode != 1 or "s09" not in nowhere.stderr or last.returncode != 1 or "--end-card" not in last.stderr \
+            or edl_path.read_bytes() != was:
+        notes.append(f"a caption on a segment that is not there: exit {nowhere.returncode} ({nowhere.stderr.strip()[-120:]}); a card "
+                     f"after the last segment: exit {last.returncode} ({last.stderr.strip()[-120:]}); the edit list "
+                     f"{'as it was' if edl_path.read_bytes() == was else 'CHANGED'}")
+    # a card between two segments moves everything after it; taking a card away takes its entry along
+    between = run(add + ["--card-after", "s01", "三年后", "--seconds", "1.5"], root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    order = [s["id"] for s in edl["segments"]]
+    listed = run(add + ["--list"], root).stdout
+    number = next((ln.split()[0] for ln in listed.splitlines() if "card_after_s01" in ln and ln.split()[0].isdigit()), "")
+    gone = run(add + ["--remove", number], root) if number else None
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    if between.returncode != 0 or order != ["s01", "card_after_s01", "s02", "card_end"] or gone is None or gone.returncode != 0 \
+            or [s["id"] for s in edl["segments"]] != ["s01", "s02", "card_end"] \
+            or any(t.get("at") == "card_after_s01" for t in edl.get("titles") or []):
+        notes.append(f"a card after s01, then removed: exit {between.returncode}, entries {order}, its number in --list "
+                     f"{number or 'not found'}, after --remove {[s['id'] for s in edl['segments']]}: "
+                     f"{(between.stderr.strip() or between.stdout.strip())[-200:]}")
+    # the exporters carry them: text on a track of its own in the editor draft, markers in the timeline
+    run(sub, root)
+    run(mix + ["final/ep01.mp4"], root)
+    if importlib.util.find_spec("pyJianYingDraft"):
+        (root / "drafts").mkdir(exist_ok=True)
+        out = run([py, str(HERE / "export_capcut_draft.py"), "edit/ep01.edl.json", "--drafts", "drafts", "--report",
+                   "final/ep01.mix.report.json", "--overwrite"], root)
+        try:
+            draft = json.loads((root / "drafts/ep01/draft_content.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            draft = {}
+        tracks = {t.get("name"): t for t in draft.get("tracks") or []}
+        n = len((tracks.get("titles") or {}).get("segments") or [])
+        if out.returncode != 0 or n != 3 or "titles: 3 text(s) on a track of their own" not in out.stdout:
+            notes.append(f"the titles in the editor draft: exit {out.returncode}, {n} text(s) on the `titles` track: "
+                         f"{(out.stderr.strip() or out.stdout.strip())[-260:]}")
+    if importlib.util.find_spec("opentimelineio"):
+        out = run([py, str(HERE / "export_otio.py"), "edit/ep01.edl.json", "--out", "edit/ep01"], root)
+        try:
+            timeline = (root / "edit/ep01.otio").read_text(encoding="utf-8")
+        except OSError:
+            timeline = ""
+        if out.returncode != 0 or "TITLE: 霜刃 贰 / 第 1 集" not in timeline or "CARD: 未完待续" not in timeline \
+                or "3 yellow marker(s)" not in out.stdout:
+            notes.append(f"the titles in the exported timeline: exit {out.returncode}: {(out.stderr.strip() or out.stdout.strip())[-260:]}")
+    return notes
+
+
+def case_free_cut(root: Path) -> list[str]:
+    """A trailer: a second edit list cut by hand - some segments, in another order, one of them twice. It is made by an
+    option, marked as a cut of its own, and never rebuilt from the storyboard."""
+    py, notes = sys.executable, []
+    cut_path = root / "edit/ep01_trailer.edl.json"
+    mk = [py, str(HERE / "make_edl.py"), "episodes/ep01.json"]
+    made = run(mk + ["--free-cut-from", "edit/ep01.edl.json", "--out", "edit/ep01_trailer.edl.json"], root)
+    cut = json.loads(cut_path.read_text(encoding="utf-8")) if cut_path.is_file() else {}
+    timed = [ln for s in cut.get("segments") or [] for ln in s.get("lines") or [] if ln.get("start") is not None]
+    if made.returncode != 0 or cut.get("free_cut") is not True or cut.get("name") != "ep01_trailer" or timed or cut.get("subtitles") \
+            or [s["id"] for s in cut.get("segments") or []] != ["s01", "s02"] or "a free cut named ep01_trailer" not in made.stdout:
+        notes.append(f"--free-cut-from: exit {made.returncode}, free_cut {cut.get('free_cut')}, name {cut.get('name')}, "
+                     f"{len(timed)} line(s) still timed: {(made.stderr.strip() or made.stdout.strip())[-260:]}")
+        return notes
+    # cut by hand: s02 alone, its second half first, then its first half (s01 is left out on purpose)
+    s02 = cut["segments"][1]
+    cut["segments"] = [dict(json.loads(json.dumps(s02)), in_frame=30, out_frame=66),
+                       dict(json.loads(json.dumps(s02)), id="s02_b", segment="s02", in_frame=70, out_frame=94)]
+    cut_path.write_text(json.dumps(cut, ensure_ascii=False, indent=1), encoding="utf-8")
+    was = cut_path.read_bytes()
+    # building it again is refused - with or without --overwrite -, and so is starting it over on top of the file
+    refused = [run(mk + ["--out", "edit/ep01_trailer.edl.json"] + extra, root) for extra in ([], ["--overwrite"])]
+    over = run(mk + ["--free-cut-from", "edit/ep01.edl.json", "--out", "edit/ep01_trailer.edl.json"], root)
+    if any(r.returncode != 2 or "is a free cut" not in r.stderr for r in refused) or over.returncode != 1 \
+            or "never built again" not in over.stderr or cut_path.read_bytes() != was:
+        notes.append(f"building a free cut again: exit {[r.returncode for r in refused]} ({refused[0].stderr.strip()[-140:]}); "
+                     f"--free-cut-from on top of it: exit {over.returncode}; the file "
+                     f"{'as it was' if cut_path.read_bytes() == was else 'CHANGED'}")
+        if cut_path.read_bytes() != was:                         # the cut made by hand is gone: nothing below can be read off it
+            return notes
+    # the lines: the one spoken inside the part an entry shows gets its time, the other entry has no subtitle
+    (root / "units_trailer").mkdir(exist_ok=True)
+    (root / "units_trailer/s02.units.json").write_text(json.dumps(
+        [{"text": "开", "start": 0.3, "end": 0.6}, {"text": "始", "start": 0.6, "end": 0.9}, {"text": "吧", "start": 0.9, "end": 1.2}],
+        ensure_ascii=False), encoding="utf-8")
+    (root / "units_trailer/s02_b.units.json").write_text("[]", encoding="utf-8")
+    sub = run([py, str(HERE / "retime_subtitles.py"), "edit/ep01_trailer.edl.json", "--out", "subs/ep01_trailer", "--aligner", "units",
+               "--units-dir", "units_trailer"], root)
+    cut = json.loads(cut_path.read_text(encoding="utf-8"))
+    first, second = (s["lines"][0] for s in cut["segments"])
+    srt = (root / "subs/ep01_trailer.srt").read_text(encoding="utf-8") if (root / "subs/ep01_trailer.srt").is_file() else ""
+    if sub.returncode != 0 or first.get("start") is None or second.get("start") is not None or srt.count("-->") != 1 \
+            or "is not spoken inside the part of the clip this entry shows" not in sub.stdout:
+        notes.append(f"the lines of a free cut: exit {sub.returncode}, the first entry's line at {first.get('start')}, the second "
+                     f"entry's at {second.get('start')}, {srt.count('-->')} cue(s): {(sub.stderr.strip() or sub.stdout.strip())[-260:]}")
+    # the mix takes it as it is: a segment left out is no reason to stop, the entry without its line is not a warning
+    film = run([py, str(HERE / "mix_episode.py"), "edit/ep01_trailer.edl.json", "--ass", "subs/ep01_trailer.ass", "--preset",
+                "ultrafast", "--out", "final/ep01_trailer.mp4"], root)
+    try:
+        rep = json.loads((root / "final/ep01_trailer.mix.report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rep = {}
+    if film.returncode != 0 or rep.get("total_frames") != 60 or "not in the film" in film.stdout + film.stderr \
+            or "level matched on the whole take" in film.stdout + film.stderr:
+        notes.append(f"the mix of a free cut: exit {film.returncode}, {rep.get('total_frames')} frames (60 were cut): "
+                     f"{(film.stderr.strip() or film.stdout.strip())[-300:]}")
+    seen = run([py, str(HERE / "project_status.py"), "episodes/ep01.json", "--edl", "edit/ep01_trailer.edl.json"], root).stdout
+    if "edit/ep01_trailer.edl.json is a free cut: 2 entries (s02, s02_b)" not in seen or "timed for this cut" not in seen \
+            or "final/ep01_trailer.mp4 belongs to this cut" not in seen or "lines without a time" in seen:
+        notes.append(f"the overview of a free cut: {seen.strip()[-420:]}")
+    # the episode's own list and film are untouched by all of it
+    seen = run([py, str(HERE / "project_status.py"), "episodes/ep01.json"], root).stdout
+    if "2 of 2 segment(s) in edit/ep01.edl.json" not in seen or "final/ep01.mp4 belongs to this cut" not in seen \
+            or "also mixed" in seen:                             # the trailer is a film of ANOTHER edit list
+        notes.append(f"the episode's own film beside the trailer: {seen.strip()[-300:]}")
+    # a cut made by hand WITHOUT the mark - a copy, reordered, one segment twice - is not rebuilt silently either
+    copy_path = root / "edit/ep01_recap.edl.json"
+    base = json.loads((root / "edit/ep01.edl.json").read_text(encoding="utf-8"))
+    a_, b_ = base["segments"]
+    for name, segs, word in (("twice", [b_, a_, b_], "more than once"), ("order", [b_, a_], "--storyboard-order")):
+        copy_path.write_text(json.dumps(dict(base, segments=segs), ensure_ascii=False, indent=1), encoding="utf-8")
+        was = copy_path.read_bytes()
+        r = run(mk + ["--out", "edit/ep01_recap.edl.json"], root)
+        if r.returncode != 2 or word not in r.stderr or "free_cut" not in r.stderr or copy_path.read_bytes() != was:
+            notes.append(f"a hand-made cut without the mark ({name}) built again: exit {r.returncode}, the file "
+                         f"{'as it was' if copy_path.read_bytes() == was else 'CHANGED'}: {r.stderr.strip()[-200:]}")
+    # ... and when the storyboard itself was reordered, the option that says so puts the entries in the new order
+    r = run(mk + ["--out", "edit/ep01_recap.edl.json", "--storyboard-order"], root)
+    held = [s["id"] for s in json.loads(copy_path.read_text(encoding="utf-8"))["segments"]]
+    if r.returncode != 0 or held != ["s01", "s02"]:
+        notes.append(f"--storyboard-order: exit {r.returncode}, entries {held}: {(r.stderr.strip() or r.stdout.strip())[-200:]}")
+    return notes
+
+
+def case_english(root: Path) -> list[str]:
+    """English subtitles asked for when the film is finished: the text is written into the storyboard, the subtitles take
+    it from there, the English alone gets files of its own, and a second film mixed with them is followed."""
+    py, notes = sys.executable, []
+    ep_path, edl_path = root / "episodes/ep01.json", root / "edit/ep01.edl.json"
+    sub = [py, str(HERE / "retime_subtitles.py"), "edit/ep01.edl.json", "--out", "subs/ep01", "--aligner", "units", "--units-dir", "units"]
+    status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+    # --bilingual with no English anywhere: said, not silent
+    none = run(sub + ["--bilingual"], root)
+    if none.returncode != 0 or "no line of this edit list carries English text" not in none.stdout \
+            or (root / "subs/ep01.en.srt").exists():
+        notes.append(f"--bilingual without any English text: exit {none.returncode}: {(none.stderr.strip() or none.stdout.strip())[-260:]}")
+    run(sub, root)                                               # the subtitles as the film has them burned in
+    ep = json.loads(ep_path.read_text(encoding="utf-8"))
+    for seg in ep["segments"]:
+        for sh in seg.get("shots") or []:
+            for d in sh.get("dialogue") or []:
+                d["en"] = "Let us begin."
+    ep_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    took = run(sub, root)
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    line = edl["segments"][1]["lines"][0]
+    en_srt = (root / "subs/ep01.en.srt").read_text(encoding="utf-8") if (root / "subs/ep01.en.srt").is_file() else ""
+    en_ass = (root / "subs/ep01.en.ass").read_text(encoding="utf-8-sig") if (root / "subs/ep01.en.ass").is_file() else ""
+    zh_srt = (root / "subs/ep01.srt").read_text(encoding="utf-8")
+    files = (edl.get("subtitles") or {}).get("files") or []
+    if took.returncode != 0 or line.get("en") != "Let us begin." or "English text of 1 line(s) taken from the storyboard" not in took.stdout \
+            or "Let us begin." not in en_srt or "开始吧" in en_srt or "Let us begin." not in en_ass or "开始吧" in en_ass \
+            or "Let us begin." in zh_srt or files != ["subs/ep01.srt", "subs/ep01.ass", "subs/ep01.en.srt", "subs/ep01.en.ass"] \
+            or "--ass subs/ep01.en.ass" not in took.stdout:
+        notes.append(f"English text added to the storyboard of a finished episode: exit {took.returncode}, the entry's line "
+                     f"{line.get('en')!r}, the record {files}, the English .srt {en_srt[:80]!r}: "
+                     f"{(took.stderr.strip() or took.stdout.strip())[-300:]}")
+    seen = run(status, root).stdout
+    if "final/ep01.mp4 belongs to this cut" not in seen:        # the Chinese film was not touched by any of this
+        notes.append(f"the first film after the English files were written: "
+                     f"{next((ln for ln in seen.splitlines() if ln.strip().startswith('mix ')), '')[:260]}")
+    # a second film from the same edit list, with the English subtitles: the overview follows it
+    film = run([py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.en.ass", "--preset", "ultrafast",
+                "--out", "final/ep01_en.mp4"], root)
+    seen = run(status, root).stdout
+    also = next((ln for ln in seen.splitlines() if ln.strip().startswith("also mixed")), "")
+    if film.returncode != 0 or "final/ep01_en.mp4 (subtitles subs/ep01.en.ass) - belongs to this cut" not in also \
+            or "final/ep01.mp4 belongs to this cut" not in seen:
+        notes.append(f"a second film with the English subtitles: exit {film.returncode}: {also[:260]} | "
+                     f"{(film.stderr.strip() or film.stdout.strip())[-160:]}")
+    # both languages in one picture
+    both = run(sub + ["--bilingual"], root)
+    zh_srt = (root / "subs/ep01.srt").read_text(encoding="utf-8")
+    if both.returncode != 0 or "开始吧\nLet us begin." not in zh_srt:
+        notes.append(f"--bilingual with English text: exit {both.returncode}, the .srt {zh_srt[:120]!r}")
+    run(sub, root)
+    # a cut that moved: the second film is named as out of date too
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    edl["segments"][0]["out_frame"] = int(edl["segments"][0]["out_frame"]) - 6
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    run(sub, root)
+    run([py, str(HERE / "mix_episode.py"), "edit/ep01.edl.json", "--ass", "subs/ep01.ass", "--preset", "ultrafast", "--out",
+         "final/ep01.mp4"], root)
+    seen = run(status, root).stdout
+    also = next((ln for ln in seen.splitlines() if ln.strip().startswith("also mixed")), "")
+    if "final/ep01_en.mp4" not in also or "!!" not in also or "still to make (again): the film final/ep01_en.mp4" not in seen:
+        notes.append(f"the English film after the cut moved and only the first film was mixed again: {also[:240]} | {seen.strip()[-200:]}")
+    # a line worded by hand in the edit list is not the storyboard's line any more: its English is not taken, and that is said
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    edl["segments"][1]["lines"][0]["text"] = "开始罢"
+    edl["segments"][1]["lines"][0].pop("en", None)
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    hand = run(sub, root)
+    if "is worded differently in the storyboard, so its English text was not taken" not in hand.stdout \
+            or (root / "subs/ep01.en.srt").exists():
+        notes.append(f"a line worded by hand in the edit list: {(hand.stderr.strip() or hand.stdout.strip())[-300:]}; the English "
+                     f".srt of the run before {'is still there' if (root / 'subs/ep01.en.srt').exists() else 'was removed'}")
+    return notes
+
+
+def case_cover(root: Path) -> list[str]:
+    """Cover pictures in the shapes the platforms ask for, with the title on them, from a frame of a take."""
+    py, notes = sys.executable, []
+    clip = json.loads((root / "edit/ep01.edl.json").read_text(encoding="utf-8"))["segments"][0]["video"]
+    cover = [py, str(HERE / "make_cover.py")]
+    made = run(cover + ["--from", clip, "--at", "1.0", "--title", "霜刃", "--sub", "第 1 集", "--out", "covers/ep01",
+                        "--shapes", "16x9,9x16,3x4"], root)
+    bare = run(cover + ["--from", clip, "--at", "1.0", "--out", "covers/bare", "--shapes", "16x9,9x16"], root)
+    sizes = {}
+    for shape in ("16x9", "9x16", "3x4"):
+        r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+                 f"covers/ep01_{shape}.jpg"], root)
+        sizes[shape] = r.stdout.strip()
+    gaps = {shape: (picture_gap(f"covers/ep01_{shape}.jpg", f"covers/bare_{shape}.jpg", None, "iw:ih/3:0:0", root),
+                    picture_gap(f"covers/ep01_{shape}.jpg", f"covers/bare_{shape}.jpg", None, "iw:ih/3:0:ih*2/3", root))
+            for shape in ("16x9", "9x16")}
+    if made.returncode != 0 or bare.returncode != 0 or sizes != {"16x9": "1920x1080", "9x16": "1080x1920", "3x4": "1080x1440"} \
+            or any(top < 100 or not 0 <= low <= 40 for top, low in gaps.values()) \
+            or "shows 32 % of the picture's width" not in made.stdout:
+        notes.append(f"covers from a frame of a take: exit {made.returncode} / {bare.returncode}, sizes {sizes}, brightness "
+                     f"difference to the cover without a title (top third, bottom third) {gaps}: "
+                     f"{(made.stderr.strip() or made.stdout.strip())[-260:]}")
+    # a frame of the finished film carries its subtitles: said; a time outside the clip and no source are refused
+    final = run(cover + ["--from", "final/ep01.mp4", "--at", "1.0", "--title", "霜刃", "--out", "covers/film", "--shapes", "16x9"], root)
+    late = run(cover + ["--from", clip, "--at", "99", "--title", "霜刃", "--out", "covers/late"], root)
+    none = run(cover + ["--title", "霜刃", "--out", "covers/none"], root)
+    if final.returncode != 0 or "a finished film carries its subtitles and titles in the picture" not in final.stdout \
+            or late.returncode != 2 or "--at 99" not in late.stderr or (root / "covers/late_16x9.jpg").exists() \
+            or none.returncode != 1 or "give one source" not in none.stderr:
+        notes.append(f"a frame from final/: exit {final.returncode} ({final.stdout.strip()[-120:]}); --at past the end: exit "
+                     f"{late.returncode}; no source: exit {none.returncode}")
+    return notes
+
+
+def case_broken_storyboard(root: Path) -> list[str]:
+    """A storyboard with a slip a writing model makes - a field left out, a number written as text, an id that is in
+    no list, no segments at all: the validator lists it in words and the other scripts stop with one line. None of
+    them ends in a Python traceback."""
+    py, notes = sys.executable, []
+    good = json.loads((root / "episodes/ep01.json").read_text(encoding="utf-8"))
+
+    def broken(name: str, change) -> tuple:
+        ep = json.loads(json.dumps(good))
+        change(ep)
+        (root / f"episodes/{name}.json").write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+        v = run([py, str(HERE / "validate_episode.py"), f"episodes/{name}.json"], root)
+        s = run([py, str(HERE / "project_status.py"), f"episodes/{name}.json"], root)
+        return v, s
+
+    slips = (("no_framing", lambda e: e["segments"][0]["shots"][0].pop("framing"),
+              "segment s01 shot 1: required field(s) missing: framing", 2),
+             ("duration_text", lambda e: e["segments"][0].__setitem__("duration", "4"),
+              "segment s01: \"duration\" is a whole number, found str", 2),
+             ("ids_text", lambda e: e["segments"][0].__setitem__("character_ids", "hero"),
+              "segment s01: \"character_ids\" is a list of texts", 2),
+             ("lines_text", lambda e: e["segments"][1]["shots"][0].__setitem__("dialogue", ["开始吧"]),
+              "segment s02 shot 1 dialogue: a dialogue is an object", 2),
+             ("unknown_character", lambda e: e["segments"][0].__setitem__("character_ids", ["nobody"]),
+              "segment s01: unknown character_id nobody", 2),
+             ("unknown_scene", lambda e: e["segments"][0].__setitem__("scene_id", "nowhere"),
+              "segment s01: unknown scene_id nowhere", 2),
+             ("unknown_prop", lambda e: e["segments"][0].__setitem__("prop_ids", ["sword"]),
+              "segment s01: unknown prop_id sword", 2),
+             ("no_segments", lambda e: e.__setitem__("segments", []), "episode: no segments yet", 0))
+    for name, change, said, status_code in slips:
+        v, s = broken(name, change)
+        if v.returncode != 1 or said not in v.stdout or "Traceback" in v.stderr + s.stderr or s.returncode != status_code \
+                or (status_code == 2 and ("validate_episode.py" not in s.stderr or len(s.stderr.strip().splitlines()) != 1)) \
+                or (name == "no_segments" and "no segments yet: write them into" not in s.stdout):
+            notes.append(f"{name}: the validator ends with exit {v.returncode} and says "
+                         f"{(v.stdout.strip().splitlines() or [''])[min(1, len(v.stdout.strip().splitlines()) - 1)][:160]!r} "
+                         f"({'a traceback' if 'Traceback' in v.stderr else 'no traceback'}); the overview: exit {s.returncode}, "
+                         f"{(s.stderr.strip() or s.stdout.strip())[-200:]!r}")
+    # the storyboard as it is still passes, and a whole number written as 4.0 is taken
+    v, s = broken("fine", lambda e: e["segments"][0].__setitem__("duration", 4.0))
+    if v.returncode != 0 or s.returncode != 0:
+        notes.append(f"a storyboard with nothing wrong (duration 4.0): the validator exit {v.returncode}, the overview exit "
+                     f"{s.returncode}: {(v.stderr.strip() or v.stdout.strip())[-200:]}")
+    return notes
+
+
+def case_next_episode(root: Path) -> list[str]:
+    """Episode 2 of a series: started from episode 1 with what a series shares and nothing else, told where the story
+    stood, and checked later for assets that no longer read the same."""
+    py, notes = sys.executable, []
+    new = [py, str(HERE / "new_episode.py"), "episodes/ep01.json"]
+    first_path, next_path = root / "episodes/ep01.json", root / "episodes/ep02.json"
+    first = json.loads(first_path.read_text(encoding="utf-8"))
+    # the accepted last take ended a little differently than planned: what was SEEN is where the next episode starts
+    first["segments"][-1]["observed_end_state"] = "Hero stands at the window facing the door, one hand on the window sill."
+    first_path.write_text(json.dumps(first, ensure_ascii=False, indent=1), encoding="utf-8")
+    was = first_path.read_bytes()
+    made = run(new + ["--out", "episodes/ep02.json", "--title", "small 2", "--last-frame"], root)
+    ep = json.loads(next_path.read_text(encoding="utf-8")) if next_path.is_file() else {}
+    before = ep.get("previous_episode") or {}
+    if made.returncode != 0 or ep.get("segments") != [] or ep.get("characters") != first["characters"] or ep.get("scenes") != first["scenes"] \
+            or ep.get("title") != "small 2" or ep.get("ratio") != first["ratio"] or before.get("last_segment") != "s02" \
+            or before.get("ended_with") != first["segments"][-1]["observed_end_state"] or before.get("ended_with_source") != "observed" \
+            or not (root / str(before.get("last_frame") or "none")).is_file() or first_path.read_bytes() != was \
+            or "hero speaks in ep01.json and has no voice_reference" not in made.stdout:
+        notes.append(f"the next episode started from the first: exit {made.returncode}, {len(ep.get('segments') or [])} segment(s), "
+                     f"previous_episode {before}, the first storyboard {'as it was' if first_path.read_bytes() == was else 'CHANGED'}: "
+                     f"{(made.stderr.strip() or made.stdout.strip())[-260:]}")
+        return notes
+    # nothing of the first episode's takes or acceptance came along; the overview says where the story stood and what is next
+    seen = run([py, str(HERE / "project_status.py"), "episodes/ep02.json"], root)
+    val = run([py, str(HERE / "validate_episode.py"), "episodes/ep02.json"], root)
+    if seen.returncode != 0 or "follows episodes/ep01.json, which ended with s02" not in seen.stdout \
+            or "no segments yet: write them into" not in seen.stdout or "accepted" in seen.stdout \
+            or val.returncode != 1 or "no segments yet" not in val.stdout or "unknown field" in val.stdout:
+        notes.append(f"the new episode before its segments are written: the overview exit {seen.returncode} "
+                     f"({seen.stdout.strip()[-220:]!r}), the validator exit {val.returncode} ({val.stdout.strip()[-160:]!r})")
+    # it is never written over
+    kept = next_path.read_bytes()
+    again = run(new + ["--out", "episodes/ep02.json"], root)
+    if again.returncode != 1 or "is already there and is not written over" not in again.stderr or next_path.read_bytes() != kept:
+        notes.append(f"the same command again: exit {again.returncode}, the file "
+                     f"{'as it was' if next_path.read_bytes() == kept else 'CHANGED'}: {again.stderr.strip()[-160:]}")
+    # the shared assets, compared: identical now; a reworded phrase and a new character later
+    same = run(new + ["--check", "episodes/ep02.json"], root)
+    ep["characters"][0]["identity_phrase"] = "a tall man in a dark grey coat"
+    ep["characters"].append({"id": "rival", "name": "Rival", "identity_phrase": "a woman in a red scarf",
+                             "short_phrase": "the woman in the red scarf", "reference_images": ["bible/face.png"]})
+    next_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    kept = next_path.read_bytes()
+    moved = run(new + ["--check", "episodes/ep02.json"], root)
+    if same.returncode != 0 or "0 difference(s)" not in same.stdout or moved.returncode != 0 \
+            or "differs  character hero.identity_phrase" not in moved.stdout or "a tall man in a dark grey coat" not in moved.stdout \
+            or "new in ep02.json: characters rival" not in moved.stdout or "1 difference(s)" not in moved.stdout \
+            or next_path.read_bytes() != kept or first_path.read_bytes() != was:
+        notes.append(f"--check: on the fresh file {same.stdout.strip()[-80:]!r}; after a phrase was reworded and a character "
+                     f"added: exit {moved.returncode}, {moved.stdout.strip()[-300:]!r}")
+    # the first segment goes on where the earlier episode stopped: its written state opens the prompt and the saved
+    # picture is its first frame. (In an episode that follows nothing, the first segment's note stays a note.)
+    ended = before["ended_with"]
+    ep["characters"] = ep["characters"][:1]
+    ep["segments"] = [{"id": "s01", "duration": 5, "scene_id": first["segments"][-1]["scene_id"], "character_ids": ["hero"],
+                       "soundscape": "The room is quiet; a clock ticks.", "continuity": ended,
+                       "first_frame": before["last_frame"], "end_state": "Hero stands at the open door, one hand on the handle.",
+                       "shots": [{"index": 1, "start": 0, "framing": "a medium shot of Hero at the window",
+                                  "camera": "The camera holds a static shot", "on_screen_characters": ["hero"],
+                                  "action": "Hero walks from the window to the door and opens it."}]}]
+    next_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    built = run([py, str(HERE / "build_prompts.py"), "episodes/ep02.json", "--out", "prompts/ep02"], root)
+    text = (root / "prompts/ep02/s01.txt").read_text(encoding="utf-8") if (root / "prompts/ep02/s01.txt").is_file() else ""
+    media = json.loads((root / "prompts/ep02/s01.media.json").read_text(encoding="utf-8"))["media"] \
+        if (root / "prompts/ep02/s01.media.json").is_file() else []
+    if built.returncode != 0 or f"As the video opens, {ended.rstrip('. ')}." not in text \
+            or not any(m.get("anchor") == "first_frame" and m.get("path") == before["last_frame"] for m in media):
+        notes.append(f"the first segment of the next episode, written to go on from the earlier one's end: build_prompts.py exit "
+                     f"{built.returncode}, the prompt {'opens from' if 'As the video opens' in text else 'does NOT name'} that state, "
+                     f"media {[(m.get('anchor'), m.get('path')) for m in media]}: {(built.stderr.strip() or built.stdout.strip())[-200:]}")
+    alone = json.loads(was.decode("utf-8"))
+    for seg in alone["segments"]:
+        for key in ("status", "accepted_take", "observed_end_state", "observation_confidence"):
+            seg.pop(key, None)
+    alone["segments"][0]["continuity"] = "Hero sits on the floor."
+    (root / "episodes/alone.json").write_text(json.dumps(alone, ensure_ascii=False, indent=1), encoding="utf-8")
+    solo = run([py, str(HERE / "build_prompts.py"), "episodes/alone.json", "--out", "prompts/alone", "--allow-planned"], root)
+    text = (root / "prompts/alone/s01.txt").read_text(encoding="utf-8") if (root / "prompts/alone/s01.txt").is_file() else ""
+    if solo.returncode != 0 or not text or "sits on the floor" in text:
+        notes.append(f"an episode that follows nothing, its first segment with a continuity note: build_prompts.py exit "
+                     f"{solo.returncode}, the note {'IS' if 'sits on the floor' in text else 'is not'} in the prompt: "
+                     f"{(solo.stderr.strip() or solo.stdout.strip())[-160:]}")
+    # "@observed" reaches back inside one episode only: in the first segment the validator says what to write instead
+    ep["segments"][0]["continuity"] = "@observed"
+    (root / "episodes/ep02_obs.json").write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    val = run([py, str(HERE / "validate_episode.py"), "episodes/ep02_obs.json"], root)
+    if val.returncode != 1 or "write that state as text" not in val.stdout or ended[:40] not in val.stdout:
+        notes.append(f"\"@observed\" in the first segment of an episode that follows another: exit {val.returncode}, "
+                     f"{val.stdout.strip()[-260:]!r}")
+    # an earlier episode whose last take was never looked at: the end state is the planned one, and that is said
+    ep1 = json.loads(was.decode("utf-8"))
+    ep1["segments"][-1].pop("observed_end_state", None)
+    ep1["characters"][0]["variants"] = {"coat": {"reference_images": ["bible/hero_coat.png"], "designation": "Hero in the coat"}}
+    (root / "episodes/ep01b.json").write_text(json.dumps(ep1, ensure_ascii=False, indent=1), encoding="utf-8")
+    planned = run([py, str(HERE / "new_episode.py"), "episodes/ep01b.json", "--out", "episodes/ep02b.json"], root)
+    got = (json.loads((root / "episodes/ep02b.json").read_text(encoding="utf-8")).get("previous_episode") or {}) \
+        if (root / "episodes/ep02b.json").is_file() else {}
+    if planned.returncode != 0 or got.get("ended_with_source") != "planned" or got.get("ended_with") != ep1["segments"][-1]["end_state"] \
+            or "not looked at on the accepted take" not in planned.stdout or "last_frame" in got \
+            or "bible/hero_coat.png not found from here" not in planned.stdout:
+        notes.append(f"an earlier episode without an observed end, one of its characters with another look whose picture is "
+                     f"gone: exit {planned.returncode}, previous_episode {got}: {planned.stdout.strip()[-300:]}")
+    # the two episodes share bible/ and both count their segments from s01. A frame picture of this episode named like a
+    # frame of the earlier one is refused by the validator; what the stills planner names itself (the prompt file of a
+    # frame, its candidates folder, the crop of the scene) carries the episode's name here, and the earlier episode's
+    # files stay as they are. The picture saved from the earlier episode's end is there already: nothing asks for a
+    # prompt to make it from
+    frame_of = lambda where: ("Keep exactly the same person as Picture 1. The room is the one in Picture 2. "  # noqa: E731
+                              f"He stands {where}.")
+    one = json.loads(was.decode("utf-8"))
+    one["segments"][1].update(first_frame="bible/first_s02.png", first_frame_prompt=frame_of("at the window"))
+    first_path.write_text(json.dumps(one, ensure_ascii=False, indent=1), encoding="utf-8")
+    ep["segments"][0]["continuity"] = ended
+    ep["segments"].append({"id": "s02", "duration": 5, "scene_id": first["segments"][-1]["scene_id"], "character_ids": ["hero"],
+                           "soundscape": "The room is quiet.", "continuity": "Hero stands at the open door, one hand on the handle",
+                           "first_frame": "bible/first_s02.png", "first_frame_prompt": frame_of("at the open door"),
+                           "end_state": "Hero stands in the corridor, the door closed behind him",
+                           "shots": [{"index": 1, "start": 0, "framing": "a medium shot of Hero at the door",
+                                      "camera": "The camera holds a static shot", "on_screen_characters": ["hero"],
+                                      "action": "Hero steps through the door, pulls it shut behind him and stops in the corridor."}]})
+    next_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    plan = [py, str(HERE / "plan_stills.py")]
+    run(plan + ["episodes/ep01.json"], root)
+    theirs = root / "bible/prompts/first_s02.txt"
+    text_one = theirs.read_bytes() if theirs.is_file() else b""
+    clash = run([py, str(HERE / "validate_episode.py"), "episodes/ep02.json"], root)
+    planned_two = run(plan + ["episodes/ep02.json"], root)
+    sheet = (root / "bible/stills_plan.md").read_text(encoding="utf-8") if (root / "bible/stills_plan.md").is_file() else ""
+    if "first_frame bible/first_s02.png is a frame picture of s02 in episodes/ep01.json" not in clash.stdout \
+            or "bible/ep02_first_s02.png" not in clash.stdout or not text_one or theirs.read_bytes() != text_one \
+            or not (root / "bible/prompts/first_ep02_s02.txt").is_file() or "_ep02_s02_crop.png" not in sheet \
+            or "first/candidates/ep02_s02" not in sheet \
+            or "is on disk and the storyboard gives no first_frame_prompt" not in planned_two.stdout \
+            or "no first_frame_prompt to make it from" in planned_two.stdout:
+        notes.append(f"two episodes in one project, both with a segment s02: the validator "
+                     f"{'names' if 'is a frame picture of s02' in clash.stdout else 'does NOT name'} the shared frame picture; the "
+                     f"earlier episode's frame prompt {'as it was' if text_one and theirs.read_bytes() == text_one else 'CHANGED'}; "
+                     f"prompt files {sorted(f.name for f in (root / 'bible/prompts').glob('first_*'))}; the plan names "
+                     f"{sorted(set(re.findall(r'[A-Za-z0-9_/]*_crop[.]png|first/candidates/[A-Za-z0-9_]+', sheet)))}: "
+                     f"{planned_two.stdout.strip()[-300:]}")
+    # the same picture wanted again (the same prompt) is one file and no problem; a name of its own is none either
+    ep["segments"][1]["first_frame_prompt"] = frame_of("at the window")
+    next_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    same = run([py, str(HERE / "validate_episode.py"), "episodes/ep02.json"], root)
+    ep["segments"][1].update(first_frame="bible/ep02_first_s02.png", first_frame_prompt=frame_of("at the open door"))
+    next_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    own = run([py, str(HERE / "validate_episode.py"), "episodes/ep02.json"], root)
+    if "is a frame picture of" in same.stdout + own.stdout:
+        notes.append(f"a frame picture shared on purpose (the same prompt) / named for this episode: "
+                     f"{[ln for ln in (same.stdout + own.stdout).splitlines() if 'is a frame picture of' in ln][:2]}")
+    return notes
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--keep", help="keep the working files in this folder")
@@ -3491,7 +4038,24 @@ def main():
                      ("handedit", "a prompt file edited by hand (the next build leaves it and lists what it says differently, the "
                                   "overview and the draft made from it say so, a storyboard changed as well is not a finished build, "
                                   "--discard-edits writes the storyboard's text; a file only saved again or built by an earlier "
-                                  "version is not held back)", lambda root: case_prompt_edited_by_hand(root, url)))
+                                  "version is not held back)", lambda root: case_prompt_edited_by_hand(root, url)),
+                     ("titles", "words drawn over the film (add_titles.py: a title over the opening, a line over one segment, a "
+                                "card after the last; the mix draws them, the exports carry them, a film mixed before they were "
+                                "set is called out of date)", case_titles),
+                     ("freecut", "a cut of one's own from the same takes (a trailer: some segments, another order, one twice; "
+                                 "made by --free-cut-from, never rebuilt from the storyboard, its own subtitles and film)",
+                      case_free_cut),
+                     ("english", "English subtitles for a finished film (the text goes into the storyboard, the subtitles follow "
+                                 "it, an English-only file of its own, the second film mixed with it is followed by the overview)",
+                      case_english),
+                     ("cover", "cover pictures (make_cover.py: one frame of a take in the shapes the platforms ask for, the "
+                               "title on it or left off)", case_cover),
+                     ("slips", "a storyboard with a slip in it (a field left out, a number written as text, an id that is in no "
+                               "list, no segments: the validator says it in words, no script ends in a traceback)",
+                      case_broken_storyboard),
+                     ("next", "the next episode of a series (new_episode.py: what a series shares and nothing else, where the "
+                              "story stood, a first segment that opens from it, assets that no longer read the same)",
+                      case_next_episode))
             for folder, title, case in cases:
                 if trouble:
                     record(title.split(" (")[0], "FAIL", "the small episode it starts from was not made")

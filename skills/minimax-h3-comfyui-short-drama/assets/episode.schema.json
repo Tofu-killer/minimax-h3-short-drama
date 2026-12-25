@@ -425,7 +425,7 @@
            },
            "en": {
             "type": "string",
-            "description": "Optional English subtitle for this line (used by retime_subtitles.py / export_capcut_draft.py --bilingual). Never spoken, never written into the prompt."
+            "description": "Optional English subtitle for this line. retime_subtitles.py brings it into the edit list on every run and writes the English alone as <out>.en.srt / .en.ass (a second film, or a caption track on an upload page); with --bilingual it stands under the Chinese line (also in export_capcut_draft.py --bilingual). It can be written after the film is finished. Never spoken, never written into the prompt."
            }
           }
          }
@@ -488,6 +488,20 @@
       "description": "{character_id: name of one of that character's `variants`}: the look worn in THIS segment - its phrases and reference pictures replace the entry's own in the prompt. One look per person per segment (no change of clothes inside a segment); a person not named wears the entry's own look."
      }
     }
+   }
+  },
+  "previous_episode": {
+   "type": "object",
+   "description": "Written by new_episode.py into the next episode of a series: where the story stood. Read by project_status.py (one line), by validate_episode.py and plan_stills.py (frame pictures and names that the earlier episode already uses) and by whoever writes the segments. No prompt text is taken from it; its presence makes the first segment's `continuity` count as the state the film opens from (in an episode that follows nothing, that field of the first segment is only a note).",
+   "properties": {
+    "storyboard": {"type": "string", "description": "the earlier episode's storyboard file"},
+    "title": {"type": "string"},
+    "last_segment": {"type": "string"},
+    "scene_id": {"type": ["string", "null"]},
+    "character_ids": {"type": "array", "items": {"type": "string"}},
+    "ended_with": {"type": "string", "description": "the state the earlier episode's last segment ended in"},
+    "ended_with_source": {"type": "string", "description": "observed (read on the accepted take by observe_take.py) or planned (the storyboard's end_state)"},
+    "last_frame": {"type": "string", "description": "the last picture of that segment, saved by --last-frame"}
    }
   },
   "stagings": {

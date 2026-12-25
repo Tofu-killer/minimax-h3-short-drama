@@ -818,6 +818,38 @@ def storyboard_of(edl: dict, edl_path: Path) -> tuple[dict | None, Path | None]:
     return None, None
 
 
+def english_from_storyboard(edl: dict, edl_path: Path) -> tuple[int, list[str]]:
+    """Bring the second-language text (`en`) of every line of an edit list up to the storyboard's: (lines changed,
+    sentences to print). `en` is subtitle text only - it is in no prompt and no clip speaks it -, so the storyboard's
+    wording can be taken whenever the Chinese line is still the same line. A line worded differently in the edit list
+    than in the storyboard is left alone and named. Changes `edl` in place; nothing happens when the storyboard cannot
+    be read."""
+    raw, _ep_path = storyboard_of(edl, edl_path)
+    if raw is None:
+        return 0, []
+    by_id = {s.get("id"): s for s in raw.get("segments", []) if isinstance(s, dict)}
+    changed, notes = 0, []
+    for entry in edl.get("segments", []):
+        seg = by_id.get(entry.get("segment") or entry.get("id"))
+        if seg is None:
+            continue
+        said = [d for sh in seg.get("shots") or [] if isinstance(sh, dict) for d in sh.get("dialogue") or [] if isinstance(d, dict)]
+        left = list(said)
+        for ln in entry.get("lines") or []:
+            same = next((d for d in left if str(d.get("text") or "").strip() == str(ln.get("text") or "").strip()), None)
+            if same is None:
+                if any(d.get("en") for d in said) and not ln.get("en"):
+                    notes.append(f"{entry.get('id')}: \"{str(ln.get('text'))[:16]}\" is worded differently in the storyboard, so its "
+                                 f"English text was not taken from there - write \"en\" on this line in the edit list")
+                continue
+            left.remove(same)
+            new = str(same.get("en") or "").strip()
+            if new and new != str(ln.get("en") or "").strip():
+                ln["en"] = new
+                changed += 1
+    return changed, notes
+
+
 def subtitles_against_script(edl: dict, edl_path: Path) -> list[tuple[str, str, str]]:
     """subtitle_text_notes for every entry of an edit list: [(level, segment id, sentence)]. [] when the storyboard
     cannot be read."""
@@ -827,7 +859,7 @@ def subtitles_against_script(edl: dict, edl_path: Path) -> list[tuple[str, str, 
     by_id = {s.get("id"): s for s in raw.get("segments", [])}
     out = []
     for entry in edl.get("segments", []):
-        seg = by_id.get(entry.get("id"))
+        seg = by_id.get(entry.get("segment") or entry.get("id"))       # "segment": a second entry cut from one segment
         if seg is None or not str(seg.get("status") or "").startswith("accepted"):
             continue
         out += [(level, str(entry.get("id")), why) for level, why in subtitle_text_notes(entry, seg, ep_path)]
@@ -868,7 +900,9 @@ def edit_against_storyboard(edl: dict, edl_path: Path) -> list[str]:
     by_id = {s.get("id"): s for s in raw.get("segments", [])}
     out = []
     for entry in edl.get("segments", []):
-        seg = by_id.get(entry.get("id"))
+        if isinstance(entry.get("card"), dict):               # a card (add_titles.py): picture the storyboard does not plan
+            continue
+        seg = by_id.get(entry.get("segment") or entry.get("id"))       # "segment": a second entry cut from one segment
         if seg is None:
             out.append(f"{entry.get('id')}: the storyboard {ep_path} has no such segment any more")
             continue
@@ -880,9 +914,9 @@ def edit_against_storyboard(edl: dict, edl_path: Path) -> list[str]:
         level, why = provenance(seg, clip, ep_path)
         if level == "WARN":
             out.append(f"{entry['id']}: {why}")
-    in_edit = {e.get("id") for e in edl.get("segments", [])}
+    in_edit = {e.get("segment") or e.get("id") for e in edl.get("segments", [])}
     absent = [s["id"] for s in raw.get("segments", []) if s.get("id") not in in_edit]
-    if absent:
+    if absent and not edl.get("free_cut"):                   # a cut of its own (a trailer) leaves segments out on purpose
         out.append(f"the storyboard has {len(raw.get('segments', []))} segment(s), the edit list {len(in_edit)}: "
                    f"{', '.join(absent)} {'is' if len(absent) == 1 else 'are'} not in the film - run make_edl.py again once "
                    f"{'it has' if len(absent) == 1 else 'they have'} a clip")

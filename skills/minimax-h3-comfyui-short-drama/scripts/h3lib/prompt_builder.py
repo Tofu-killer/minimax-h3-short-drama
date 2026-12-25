@@ -319,7 +319,9 @@ def _opening(ep: Episode, seg: Segment, labels: dict[str, str]) -> dict[str, str
     text, source = effective_continuity(ep, seg, ALLOW_PLANNED)
     if source != "authored":
         out["state"] = fill(text, room_labels(ep, labels))
-    elif text and not is_first:                           # the first segment inherits nothing: its note stays a note
+    elif text and (not is_first or ep.previous_episode):
+        # the first segment of an episode inherits nothing and its note stays a note - unless the episode follows another
+        # one (new_episode.py wrote `previous_episode`): then the note is the state the earlier episode ended in
         out["state"] = f"As the video opens, {_state(text, room_labels(ep, labels))}."
     if not any(sh.dialogue for sh in seg.shots):
         out["nospeech"] = NO_SPEECH

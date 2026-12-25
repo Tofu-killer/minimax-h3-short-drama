@@ -111,6 +111,13 @@ def mix_is_stale(edl: dict, report_path=None, mix_path=None, edl_path=None) -> s
                     f"its settings -, a stem, a level, the time of a line, which retime_subtitles.py or a hand edit set again, a "
                     f"line's own recording - or the frame size, or the part of the picture a focus_x / focus_y keeps): "
                     f"run mix_episode.py again, then export once more")
+        import titles as _titles
+        drawn = rep.get("titles_signature") or ""               # absent in reports written before titles existed: none drawn
+        if drawn != _titles.signature(edl) and not (rep.get("titles") == 0 and rep.get("titles_left_out")):
+            return (f"{report_path} was mixed " + ("with other titles than the edit list holds now" if drawn else
+                                                    "before the edit list had titles")
+                    + " (add_titles.py, or a hand edit of \"titles\"): the film does not show them as they are - run "
+                      "mix_episode.py again, then export once more")
         film, film_sha = rep.get("output"), rep.get("output_sha")          # the film itself: replaced, re-encoded, copied over?
         if film and film_sha:
             there = resolve(edl_path, film) if edl_path is not None else _P(film)
@@ -197,8 +204,11 @@ def borrowed_name(edl: dict, edl_path) -> str:
     return (f"{edl_path} still carries the name `{name}`: it looks like a copy of that edit list which make_edl.py has not been "
             f"run on yet (or it was written by an earlier version of these scripts, which named every edit list after the "
             f"episode). Under that name its subtitles, its mix and its editor draft are taken for the other list's, or written "
-            f"over them; its size is {edl.get('width', '?')}x{edl.get('height', '?')}. Run make_edl.py <storyboard> --out {edl_path} "
-            f"[--size WIDTHxHEIGHT] first: it gives this list its own name and keeps what is its own")
+            f"over them; its size is {edl.get('width', '?')}x{edl.get('height', '?')}. For the same film in another shape, run "
+            f"make_edl.py <storyboard> --out {edl_path} [--size WIDTHxHEIGHT] first: it gives this list its own name and keeps "
+            f"what is its own (and puts the entries in the storyboard's order). For a cut of your own - a trailer, a recap - do "
+            f"not copy the file: make_edl.py <storyboard> --free-cut-from <the edit list> --out {edl_path} makes one that keeps "
+            f"the order and the cuts you give it")
 
 
 def _same_file_key(f) -> str:

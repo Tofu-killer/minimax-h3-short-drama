@@ -30,6 +30,11 @@ def run(main) -> None:
         _stop(f"cannot read {e.filename}: {e.strerror} - a file path is expected here")
     except json.JSONDecodeError as e:
         _stop(f"a file given on the command line is not valid JSON: {e.msg} at line {e.lineno}, column {e.colno}")
+    except ValueError as e:
+        if type(e).__name__ != "StoryboardError":            # h3lib/storyboard.py: the file is not a usable storyboard
+            raise
+        _stop(f"the storyboard cannot be used as it is - {e}. Run validate_episode.py on the file: it lists everything that "
+              f"is wrong with it")
     except KeyError as e:
         _stop(f"a field is missing: {e}. Most often the file given is the wrong kind - an episode JSON, an edit list from "
               "make_edl.py and a ComfyUI workflow are three different files. For the full traceback set H3_DEBUG=1 and run again")

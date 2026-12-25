@@ -131,3 +131,28 @@ schema 必填：`id`, `duration`, `scene_id`, `character_ids`, `shots[]`（景�
 - 漫剧补充：先按题材选风格总表一行（美术风格 / 主色 / 光影 / 渲染后缀），全片统一禁混用；3D 国漫加「3D国漫渲染、卡通材质、描边、赛璐璐」，三渲二加「3D 模型精度 + 2D 手绘笔触、强逆光轮廓光」；角色参考图全 3D 不出真人版；不用真人负面词，改锁比例 / 轮廓 / 线宽 / 色板 / 变形边界；五官按词表逐人写具体；夸张表情用「表情符号式」描述（`eyes widen into round white circles, sweat drop`）。
 - 合规替换（不删剧情只换词）：血 → 金色血液 / 衣领红痕 / 光影符文；暴力 → 格挡弹开光点消散；裸露 → 高领一字肩立体剪裁。
 - Ref2VA 视频编辑 / 换人：短提示会原样照抄参考视频；必须六段式且 `summary` 以 `[video editing + reference generation] The target video is an edited version of <Video 1>.` 开头，写「原片是 X，换成 Y」对比句，一次只加一句修改。这是不挂专用 LoRA 时的经验；挂了换人 LoRA 用它作者的短句，脚本目前也不接参考视频——整条路的现状见 `beyond-h3.md` §0b「照一段现成的视频换人」。
+
+## 7. 下一集（同一部剧的第 2 集）
+
+```
+scripts/new_episode.py episodes/ep01.json --out episodes/ep02.json --title "霜刃 第 2 集" --last-frame
+（把各段写进 episodes/ep02.json → validate_episode.py → plan_stills.py → build_prompts.py episodes/ep02.json --out prompts/ep02 → 照第 1 集的流程）
+scripts/new_episode.py episodes/ep01.json --check episodes/ep02.json        # 两集共有的资产还是不是一字不差
+```
+
+- **带过来的**：`ratio`、`style`、全部 `characters` / `scenes` / `props` / `stagings`，原样——身份短语、参考图、音色样本、`variants` 都在里面。**不带**：第 1 集的任何一段、任何采纳记录、任何片段。所以不要用「复制 ep01.json 再删改」起头：复制出来的文件里每一段都还写着「已采纳」，指向第 1 集的片段。`--out` 已经存在时不覆盖。
+- **沿用什么、怎么沿用**：H3 的一致性是「短语 + 参考图 + 音色样本」锁的，三样都在资产表里，一个词、一张图都不要改；画风是 `style` 那一句；出片的做法（工作流、画布、蒸馏 LoRA 的版本、挂的 LoRA）不在分镜里——`project_status.py episodes/ep02.json` 给出的草稿命令在这一集还没有片段时，沿用的是第 1 集已采纳片段的做法（命令后面写着 `as in the accepted take … of ep01`），`project.yaml` 是给人看的那一份。seed 不需要沿用。
+- **音色**：角色在第 1 集开过口而资产表里没有 `voice_reference` 时，`new_episode.py` 会 `WARN`——跨集没有任何东西管住嗓音。先从第 1 集已采纳的片段里截一段样本（`audio-and-post.md` §2「从片段里截音色样本的具体做法」），写进**两集**的分镜，再开始第 2 集。
+- **`previous_episode`**：新文件里记着上一集停在哪——最后一段是谁、它结束时的状态（采纳片段上观测到的；没观测过就是计划的 `end_state`，会注明 `planned`）、`--last-frame` 存下的最后一帧 `bible/handover/ep01_<段>_last.png`（取成片实际用的那一帧：剪辑单里这一段的片段和出点）。总览第一屏有一行 `follows episodes/ep01.json, which ended with …`。
+- **第 2 集开头接第 1 集结尾**：
+  - 同一个地方、同一刻接着演：第一段的 `continuity` 手写上一集结束时的状态（就是 `previous_episode.ended_with` 那一句）。`"@observed"` 只在一集之内往回找，写在第一段校验器会报错并给出该写的那句话。有 `previous_episode` 的分镜里，第一段的 `continuity` 会进提示词（`As the video opens, …`）；没有它的分镜（第 1 集）里第一段的 `continuity` 只是备注。
+  - 同一个镜头接着拍：再把 `bible/handover/…_last.png` 写成第一段的 `first_frame`（不用写 `first_frame_prompt`，图已经在了；`plan_stills.py` 会注明「原样使用」）。它是上一集片段的一帧，带着那条片段的压缩和运动模糊——能用，但不如专门出的首帧干净；差别大的话照 `image-stage.md` 用它当参考重出一张。
+  - 隔了一段时间、换了地方：第一段的 `continuity` 留空，照普通的开场写（`stagings` 定站位）。
+- **两集共用一个项目文件夹，段号都从 s01 起**——同名的东西要分开：
+  - 每集自己的：`prompts/ep02/`、`takes/ep02/`、`selects/ep02/`、`edit/ep02.edl.json`、`subs/ep02.*`、`final/ep02.mp4`（脚本按分镜的文件名取）。
+  - 共用的：`bible/`。**这一集的首帧 / 关键帧图名字里带上集号**（`bible/ep02_first_s01.png`）：和上一集某张首帧同名、提示词又不一样时，`validate_episode.py` 报错并给出建议的名字（同名同提示词是同一张图，不报）。`plan_stills.py` 自己起名的东西——首帧提示词文件、候选文件夹、每段的场景裁切——在有 `previous_episode` 的分镜里自动带集号（`bible/prompts/first_ep02_s01.txt`、`first/candidates/ep02_s01`、`<场景>_ep02_s01_crop.png`），第 1 集的文件不动。`bible/stills_plan.md` 是「最近一次为哪一集列的清单」，两集轮流跑会互相覆盖，用哪集跑哪集。
+  - 放在同一个文件夹里的 QC 报告（`qc/probe`、带 `--out-dir` 的联络表）按集分开：`--out qc/ep02/probe`。
+- **新角色、新场景**：加进 ep02 的资产表，照第 1 集的流程出定妆图；`plan_stills.py episodes/ep02.json` 只把还没有的图列为要做的。
+- **`--check`**：只读，退出码总是 0。列出两集里同一个 id 的资产不一样的地方（短语改了词、换了参考图、换了音色样本）和只在一边有的 id。跨集想保持一致的都应该一字不差；有意的变化（角色老了十岁）更适合登记成 `variants`（§3），那样两集的资产表仍然相同。
+- **前情提要**（第 2 集开头放的上集回顾）是从第 1 集的片段另剪的一份：`publishing.md` §5。
+- **没有验证过的**：跨集的脸和嗓音在真实 H3 上稳不稳（这一节的脚本只在合成素材上跑过）；用上一集最后一帧当首帧接着拍的观感。

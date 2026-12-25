@@ -73,6 +73,7 @@ sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
 import look  # noqa: E402
+import titles as title_lib  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -320,6 +321,9 @@ def main():
                     help="bring neighbouring segments of one scene closer in brightness and tint (see stage 1 above)")
     ap.add_argument("--match-strength", type=float, default=look.STRENGTH,
                     help="with --match-scenes: how far each clip moves towards the middle of its group, 0..1 (default %(default)s)")
+    ap.add_argument("--no-titles", action="store_true",
+                    help="leave out the titles of the edit list (a version without words on the picture; cards stay as "
+                         "plain pictures)")
     ap.add_argument("--crf", type=int, default=16)
     ap.add_argument("--preset", default="medium")
     ap.add_argument("--no-music", action="store_true")
@@ -426,7 +430,17 @@ def main():
         s = p["seg"]
         conform = "" if abs(p["src_fps"] - fps) < 1e-3 else f"  ({p['src_fps']:g} fps clip conformed)"
         print(f"  {p['id']:>6}  t={p['start_s']:8.3f}s  {p['frames']:4d}f  clip[{s['in_frame']},{s['out_frame']})  "
-              f"audio={s.get('audio') or '-'}  l_cut={s.get('l_cut', 0) or 0}  scene={s.get('scene') or '-'}{conform}")
+              f"audio={s.get('audio') or '-'}  l_cut={s.get('l_cut', 0) or 0}  scene={s.get('scene') or '-'}{conform}"
+              + ("  [card]" if title_lib.is_card(s) else ""))
+    title_items, title_notes = title_lib.resolve(edl, plan, fps, total_frames)
+    title_notes = title_notes + title_lib.card_notes(edl, edl_path)
+    if a.no_titles and title_items:
+        print(f"titles: {len(title_items)} in the edit list, left out (--no-titles)")
+        title_items = []
+    elif title_items:
+        print(f"titles: {len(title_items)}, drawn into the picture -")
+        for line in title_lib.describe(title_items):
+            print(f"  {line}")
     # a clip of another shape than the film (a portrait source in a 16:9 film): the fit decides what is lost, and says so
     misshapen = edl_lib.shape_notes([p["seg"] for p in plan], W, H, a.fit)
     if a.fit == "contain" and not misshapen:
@@ -508,7 +522,7 @@ def main():
             print("WARN  the cuts or the clips changed after the subtitles were timed: run retime_subtitles.py before mixing with --ass")
         if music_short:
             print(f"WARN  {music_short}")
-        for w in not_chosen + unsaid + copied + dropped + misshapen + short_sound:
+        for w in not_chosen + unsaid + copied + dropped + misshapen + short_sound + title_notes:
             print(f"WARN  {w}")
         for w in respelled:
             print(f"note  {w}")
@@ -528,7 +542,7 @@ def main():
         warnings: list[str] = []
         if music_short:
             warnings.append(music_short)
-        warnings += not_chosen + unsaid + copied + dropped + misshapen + short_sound
+        warnings += not_chosen + unsaid + copied + dropped + misshapen + short_sound + title_notes
         for w in respelled:
             print(f"note  {w}")
         seen_now = {w.split(":", 1)[0] for w in not_chosen}
@@ -545,6 +559,10 @@ def main():
         if a.ass:                                # copied next to the work files so the filter needs no path escaping
             subs_name = "burn" + Path(a.ass).suffix.lower()
             shutil.copyfile(a.ass, tmp / subs_name)
+        titles_name = None
+        if title_items:                          # one file for the whole film, in the film's time
+            titles_name = "titles.ass"
+            title_lib.write_ass(tmp / titles_name, title_items, W, H, (edl.get("title_style") or {}).get("font"))
         gop = str(max(1, int(round(fps / 2))))
         names = []
         for i, p in enumerate(plan):
@@ -559,10 +577,12 @@ def main():
                   f"tpad=stop_mode=clone:stop_duration=1,{geo_s},setsar=1")
             if matched and p["id"] in matched["fixes"]:      # before the subtitles: the text keeps its own white
                 vf += ",format=yuv420p," + look.lut(matched["fixes"][p["id"]])
-            if subs_name:
+            burn = ([titles_name] if titles_name and title_lib.overlapping(title_items, p["start_s"], p["dur_s"]) else []) \
+                + ([subs_name] if subs_name else [])
+            if burn:
                 # after the fps filter one PTS tick is one frame: shift by whole frames, so a cue that starts on
                 # frame k is drawn from frame k (a seconds-based offset lands a hair early and loses a frame)
-                vf += f",setpts=PTS+{p['start_frame']},subtitles={subs_name},setpts=PTS-STARTPTS"
+                vf += f",setpts=PTS+{p['start_frame']}," + ",".join(f"subtitles={n}" for n in burn) + ",setpts=PTS-STARTPTS"
             vf += ",format=yuv420p"
             run(["ffmpeg", "-v", "error", "-y", "-i", str(resolve(s["video"]).resolve()), "-an", "-vf", vf,
                  "-frames:v", str(p["frames"]), "-c:v", "libx264", "-crf", str(a.crf), "-preset", a.preset,
@@ -639,6 +659,10 @@ def main():
                                                     f"take - hard to hear; re-roll the take, or add \"gain_db\": {min(12, round(top - l - 2))} to "
                                                     f"that line in the EDL (it lifts everything under the line too)")
                         raw = loud["dialogue_lufs"] - ref
+                    elif lines and edl.get("free_cut") and not any(heard(ln) for ln in lines):
+                        # a cut made by hand shows a part of the clip in which none of its lines is spoken
+                        ref, basis = whole_i, "no dialogue"
+                        raw = min(0.0, (loud["dialogue_lufs"] + 2.0) - whole_i)
                     elif lines:
                         ref, basis = whole_i, "whole take"
                         warnings.append(f"{p['id']}: level matched on the whole take (sound effects count as much as speech) - "
@@ -872,12 +896,14 @@ def main():
         if pre_meas is not None and integ is not None:
             checks["loudness_within_1LU"] = abs(integ - tgt_i) <= 1.0
             checks["true_peak_at_most_-1dBTP"] = peak is not None and peak <= -1.0 + 0.05
-        report = {"output": str(out), "fps": fps, "size": [W, H], "fit": a.fit, "total_frames": total_frames, "duration_s": round(total, 4),
+        report = {"output": str(out), "edl": str(edl_path), "fps": fps, "size": [W, H], "fit": a.fit, "total_frames": total_frames, "duration_s": round(total, 4),
                   "video_s": round(vdur, 4), "audio_s": round(adur, 4), "segments": seg_report,
                   "loudness": {"dialogue_target_lufs": loud["dialogue_lufs"], "target_lufs": tgt_i, "measured_lufs": integ,
                                "true_peak_dbfs": peak, "pre_master_lufs": pre_meas[0] if pre_meas else None,
                                "normalization": norm},
                   "music_duck_db": duck_db, "music_duck_method": duck_how, "subtitles_burned": bool(a.ass),
+                  "titles": len(title_items), "titles_signature": "" if a.no_titles else title_lib.signature(edl),
+                  "titles_left_out": bool(a.no_titles and title_lib.listed(edl)),
                   "match_scenes": ({"strength": a.match_strength, "fixes": matched["fixes"], "left_alone": matched["apart"]}
                                    if matched else None),
                   "cut_signature": edl_lib.cut_signature(edl), "clips_signature": edl_lib.clips_signature(edl, edl_path),

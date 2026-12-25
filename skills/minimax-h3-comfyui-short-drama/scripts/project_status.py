@@ -40,6 +40,7 @@ import edl as edl_lib  # noqa: E402
 import prompt_builder  # noqa: E402
 import signals  # noqa: E402
 import takes as take_records  # noqa: E402
+import titles as title_lib  # noqa: E402
 from storyboard import NotObservedYet, load_episode, voice_plan, missing_media, stale_join_problems  # noqa: E402
 
 FLOWS = HERE.parent / "assets" / "workflows"
@@ -675,7 +676,7 @@ def main():
             edl = json.loads(edl_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             edl = {}
-    entries = {s["id"]: s for s in edl.get("segments", [])}
+    entries = {s["id"]: s for s in edl.get("segments", []) if not title_lib.is_card(s)}   # a card is no segment of the storyboard
     # a second edit list of the episode (edit/ep01_9x16.edl.json, named ep01_9x16 by make_edl.py) is another film: its
     # subtitles and its mix have their own files, or the commands printed here would write over those of the first
     cut = name
@@ -688,6 +689,19 @@ def main():
     print(f"{ep.title} - {len(ep.segments)} segment(s), {total} s  ({ep_path})")
     print(f"  prompts {prompts} | takes {takes} | selects {selects} | edit list {edl_path}"
           + ("" if edl_path.exists() else " (not made yet)"))
+    before_it = raw.get("previous_episode") if isinstance(raw.get("previous_episode"), dict) else None
+    if before_it and before_it.get("storyboard"):                # an episode of a series: where the story stood
+        print(f"  follows {before_it['storyboard']}, which ended with {before_it.get('last_segment')}"
+              + (f": \"{str(before_it['ended_with'])[:140]}\" [{before_it.get('ended_with_source') or '?'}]"
+                 if before_it.get("ended_with") else ""))
+    if not ep.segments:
+        print(f"\nno segments yet: write them into {ep_path} (assets/agent-prompts/02-storyboard.md), then "
+              f"{py('validate_episode.py')} {cli(ep_path)}")
+        if a.json:
+            Path(a.json).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.json).write_text(json.dumps({"episode": str(ep_path), "voices": {}, "segments": [], "post": {}, "next": ""},
+                                               ensure_ascii=False, indent=1), encoding="utf-8")
+        return
     record = take_records.project_record()
     if record:                               # kept by hand, read by no other script: shown so that it is not dug for
         short = [f"{k}: {record[k][:60]}" for k in ("canvas", "commercial", "comfyui") if k in record]
@@ -873,9 +887,30 @@ def main():
             todo = f"{py('retime_subtitles.py')} {cli(edl_path)} --out {cli(Path('subs') / edl_lib.list_name(edl_path))}"
     else:
         absent = [r["id"] for r in reports if not r["edit"]]
-        print(f"     edit       {len(entries)} of {len(reports)} segment(s) in {edl_path}" + (f"; missing: {', '.join(absent)}" if absent else ""))
+        if edl.get("free_cut"):                               # a cut of its own (a trailer): what it holds, not what it lacks
+            _f, plan_, total_ = edl_lib.timeline(edl)
+            print(f"     edit       {edl_path} is a free cut: {len(plan_)} entr{'y' if len(plan_) == 1 else 'ies'} "
+                  f"({', '.join(str(p_['id']) for p_ in plan_[:8])}{', ...' if len(plan_) > 8 else ''}), {total_ / _f:.1f} s - cut by "
+                  f"hand in the file; the lines above are about the episode's takes")
+        else:
+            print(f"     edit       {len(entries)} of {len(reports)} segment(s) in {edl_path}" + (f"; missing: {', '.join(absent)}" if absent else ""))
+        words, cards = title_lib.listed(edl), [s for s in edl.get("segments", []) if title_lib.is_card(s)]
+        if words or cards:
+            _f, plan_, total_ = edl_lib.timeline(edl)
+            shown, unshown = title_lib.resolve(edl, plan_, _f, total_)
+            gone = [str(s.get("video")) for s in cards if not edl_lib.resolve(edl_path, str(s.get("video") or "")).is_file()]
+            amiss = title_lib.card_notes(edl, edl_path)
+            print(f"     titles     {len(shown)} text(s) on the picture" + (f", {len(cards)} card(s)" if cards else "")
+                  + " - drawn by mix_episode.py from the edit list (list them: " + f"{py('add_titles.py')} {cli(edl_path)} --list)"
+                  + (f"; !! {len(words) - len(shown)} of the edit list's titles cannot be shown: {unshown[0]}" if len(words) > len(shown) else "")
+                  + (f"; !! the clip of a card is not on disk ({', '.join(gone)}): add the card again" if gone else "")
+                  + "".join(f"; !! {x}" for x in amiss))
+            post["titles"], post["cards"] = len(shown), len(cards)
         sub = edl.get("subtitles")
-        lines = [ln for s in edl.get("segments", []) for ln in s.get("lines") or []]
+        free = bool(edl.get("free_cut"))
+        # in a cut made by hand a line that is not spoken inside the part its entry shows has no time on purpose
+        lines = [ln for s in edl.get("segments", []) for ln in s.get("lines") or []
+                 if not (free and ln.get("needs_review") == "not_heard" and ln.get("start") is None)]
         if not lines:
             post["subtitles"] = "no lines"
             print("     subtitles  the episode has no lines")
@@ -891,7 +926,8 @@ def main():
         elif any(ln.get("start") is None or ln.get("end") is None for ln in lines):
             # an entry rebuilt since (make_edl.py --pick / --overwrite): same clip and frames, its lines without their times
             bare = sorted({s["id"] for s in edl.get("segments", []) for ln in s.get("lines") or []
-                           if ln.get("start") is None or ln.get("end") is None})
+                           if (ln.get("start") is None or ln.get("end") is None)
+                           and not (free and ln.get("needs_review") == "not_heard")})
             post["subtitles"] = "stale"
             print(f"     subtitles  !! {len(bare)} segment(s) have lines without a time ({', '.join(bare[:6])}) - their entries were "
                   f"rebuilt after the subtitles were timed")
@@ -929,6 +965,23 @@ def main():
                     + (f" --match-scenes --match-strength {evened.get('strength', 0.7):g}" if evened and evened.get("fixes") else "")
                 if evened and evened.get("fixes"):       # ... and evened out between takes, if it was
                     post["mix_match_scenes"] = evened.get("strength")
+        # other films mixed from this edit list: another subtitle language, a version without burned text
+        for other in sorted(final.parent.glob("*.mix.report.json")) if final.parent.is_dir() else []:
+            if other.resolve() == report.resolve():
+                continue
+            try:
+                rep2 = json.loads(other.read_text(encoding="utf-8"))
+                same_list = isinstance(rep2, dict) and rep2.get("edl") and Path(rep2["edl"]).resolve() == Path(edl_path).resolve()
+            except (OSError, ValueError):
+                continue
+            film2 = Path(str(rep2.get("output") or "")) if same_list else None
+            if not film2 or not film2.exists():
+                continue
+            stale2 = edl_lib.mix_is_stale(edl, report_path=other, edl_path=edl_path)
+            burned2 = rep2.get("subtitles_file")
+            print(f"     also mixed {film2} (" + (f"subtitles {burned2}" if burned2 else "no burned subtitles") + ")"
+                  + (f" - !! {stale2}" if stale2 else " - belongs to this cut"))
+            post.setdefault("other_films", []).append({"file": str(film2), "subtitles": burned2, "state": "stale" if stale2 else "made"})
         by_size: dict = {}
         for sid_, e in entries.items():
             if e.get("src_size"):
@@ -985,6 +1038,7 @@ def main():
     undecided = [r["id"] for r in reports if not r["next"]
                  and (r["script_drift"] or any(level != "note" for level, _why in r.get("subtitle_text") or []))]
     behind = [k for k in ("subtitles", "mix") if post.get(k) in ("stale", "not timed", "not made")] \
+        + [f"the film {x['file']}" for x in post.get("other_films") or [] if x["state"] == "stale"] \
         + (["export"] if any(v != "current" for v in (post.get("exports") or {}).values()) else [])
     print(f"\n{len(reports) - len(open_segments) - len(undecided)} of {len(reports)} segment(s) need nothing more"
           + (f"; open: {', '.join(open_segments)}" if open_segments else "")

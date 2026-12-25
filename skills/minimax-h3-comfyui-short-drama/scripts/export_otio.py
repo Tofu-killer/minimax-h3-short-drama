@@ -27,6 +27,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
+import titles as title_lib  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -58,6 +59,8 @@ def main():
     edl_path = Path(a.edl)
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
     fps, plan, total_frames = edl_lib.timeline(edl)
+    title_items, _title_notes = title_lib.resolve(edl, plan, fps, total_frames)
+    titled: list = []
     RT, TR = otio.opentime.RationalTime, otio.opentime.TimeRange
 
     def url(p) -> str:
@@ -100,6 +103,15 @@ def main():
             clip.markers.append(otio.schema.Marker(name=f"{ln.get('name', '')}: {ln['text']}".strip(": "),
                                                    marked_range=TR(RT(at, rate), RT(dur, rate)),
                                                    color=otio.schema.MarkerColor.CYAN))
+        for t in title_lib.overlapping(title_items, p["start_s"], p["dur_s"]):
+            if not p["start_s"] <= t["start"] < p["start_s"] + p["dur_s"]:
+                continue                                     # marked once, on the clip it starts over
+            at = int(s["in_frame"]) + int(round((t["start"] - p["start_s"]) * rate))
+            dur = max(1, int(round((min(t["end"], p["start_s"] + p["dur_s"]) - t["start"]) * rate)))
+            clip.markers.append(otio.schema.Marker(name=f"{t['kind'].upper()}: {t['text']}" + (f" / {t['sub']}" if t.get("sub") else ""),
+                                                   marked_range=TR(RT(at, rate), RT(dur, rate)),
+                                                   color=otio.schema.MarkerColor.YELLOW))
+            titled.append(t)
         tracks["V1"].append(clip)
         if s.get("audio"):
             media = s["video"] if s["audio"] == "native" else s["audio"]
@@ -180,6 +192,10 @@ def main():
     if conformed:
         print(f"NOTE: {', '.join(conformed)} are not {fps:g} fps clips; the editor will conform them - check their length there")
     print("levels are not exported: use the master mix track or apply the gains from the mix report by hand")
+    if title_items:
+        print(f"NOTE: the {len(title_items)} title(s) of the edit list are not text in these formats: {len(titled)} yellow marker(s) on V1 "
+              f"say where each goes and what it reads (TITLE / CAPTION / CARD) - set them as text in the editor, or use the film, "
+              f"which has them drawn in")
     if placed:
         by_seg = {p["id"]: p["start_s"] for p in plan}
         print(f"NOTE: {len(placed)} recorded line(s) are on A5 where the mix puts them ("

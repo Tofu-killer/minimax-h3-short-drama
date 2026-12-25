@@ -20,7 +20,8 @@ import argparse, sys
 from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
-from storyboard import load_episode, validate_episode, rhythm_warnings, camera_advice, frames_for_seconds  # noqa: E402
+from storyboard import (StoryboardError, load_episode, validate_episode, rhythm_warnings, camera_advice,  # noqa: E402
+                        frames_for_seconds, frame_name_problems)
 
 
 def _utf8_console() -> None:
@@ -47,8 +48,22 @@ def main():
                          "line, wording a camera cannot film, two segments of one scene meeting at the same shot size) - "
                          "advice, never an error")
     a = ap.parse_args()
-    ep = load_episode(a.episode)
+    try:
+        ep = load_episode(a.episode)
+    except StoryboardError as e:             # not even readable as a storyboard: the first thing to repair
+        print(f"1 problem(s):\n - {e}")
+        print(f"NOT OK: {a.episode} cannot be read as a storyboard until this is repaired (other problems are found only "
+              f"after it)")
+        sys.exit(1)
     problems = validate_episode(ep)
+    try:                                     # frame pictures an earlier episode of the series already names
+        import json as _json
+        problems += frame_name_problems(a.episode, _json.loads(open(a.episode, encoding="utf-8").read()))
+    except (OSError, ValueError):
+        pass
+    if not ep.segments:                      # an episode started by new_episode.py, or a file that lost its segments
+        problems.append("episode: no segments yet - there is nothing to generate. Write them first "
+                        "(assets/agent-prompts/02-storyboard.md), then run this again")
     # Pictures and sounds the storyboard names but that are not on disk yet. Not a fault of the storyboard: at this
     # stage the first frames (often every picture) are still to be made - but prompts cannot be built without them,
     # and a prop or a face without its picture is exactly how hallucinated props and drifting faces happen.
@@ -87,7 +102,11 @@ def main():
         from catalog import check as check_catalog  # type: ignore
         problems += check_catalog(Path(a.episode), Path(a.catalog))
     # reference-slot budget: 9 images per segment (chars up to 3 each + scene + props); the builder would silently drop extras
+    known = {"scene": {s.id for s in ep.scenes}, "char": {c.id for c in ep.characters}, "prop": {p.id for p in ep.props}}
     for seg in ep.segments:
+        if seg.scene_id not in known["scene"] or any(c not in known["char"] for c in seg.character_ids) \
+                or any(p not in known["prop"] for p in seg.prop_ids):
+            continue                                       # an unknown id: already in the list of problems
         n = sum(min(3, len(ep.char(c, seg).reference_images)) for c in seg.character_ids)
         n += 1 if ep.scene(seg.scene_id).reference_images else 0
         n += sum(1 for p in seg.prop_ids if ep.prop(p).reference_images)

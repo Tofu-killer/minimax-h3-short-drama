@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
 import signals  # noqa: E402
 import speech  # noqa: E402
+import titles as title_lib  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -78,14 +79,9 @@ def ass_time(t: float) -> str:
 
 
 def default_font() -> str:
-    """Microsoft YaHei on Windows, PingFang SC on macOS, otherwise the first installed family that can draw Chinese
-    (Noto Sans CJK SC when nothing can be detected)."""
-    if sys.platform.startswith("win"):
-        return "Microsoft YaHei"
-    if sys.platform == "darwin":
-        return "PingFang SC"
-    have = signals.cjk_fonts()
-    return have[0] if have else "Noto Sans CJK SC"
+    """The font subtitles, titles and covers share unless told otherwise (h3lib/titles.py): Microsoft YaHei on Windows,
+    PingFang SC on macOS, otherwise the first installed family that can draw Chinese."""
+    return title_lib.default_font()
 
 
 def wrap(text: str, limit: int = 18, cap: int = 0) -> str:
@@ -177,6 +173,37 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return {**lay, "long": long}
 
 
+def write_ass_english(path: Path, cues: list[dict], w: int, h: int, margins: tuple | None = None) -> dict:
+    """The English text alone, where the single Chinese line sits: for a film with English subtitles only."""
+    lay = layout(w, h, False, margins)
+    k = lay["k"]
+    size = int(round(46 * k))
+    cap = max(12, min(42, int((w - lay["left"] - lay["right"]) / (size * 0.5))))        # letters one row holds
+    head = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {w}
+PlayResY: {h}
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: En,Arial,{size},&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,{max(1, round(3 * k))},{max(1, round(1 * k))},2,{lay["left"]},{lay["right"]},{lay["mv_zh"]},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    rows, long = [], []
+    for c in cues:
+        text = wrap_words(c["en"], cap)
+        if text.count(r"\N") > 1:
+            long.append(c)
+        rows.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},En,{c.get('name', '')},0,0,0,,{text}")
+    path.write_text(head + "\n".join(rows) + "\n", encoding="utf-8-sig")
+    return {"cap": cap, "size": size, "long": long}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("edl")
@@ -212,6 +239,8 @@ def main():
 
     edl_path = Path(a.edl)
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    import takes as take_records
+    en_taken, en_notes = take_records.english_from_storyboard(edl, edl_path)     # `en` added to the storyboard since
     fps, plan, total_frames = edl_lib.timeline(edl)
     frame = 1.0 / fps
     # two edit lists of one episode (16:9 and 9:16) have their own subtitle files: one written over the other's is found
@@ -225,6 +254,7 @@ def main():
                  f"{edl_path}, they would replace that film's subtitles. Nothing was written - give this edit list its own "
                  f"files: --out {own.as_posix()}" + (f"\n({copied})" if copied else ""))
     cues, review = [], 0
+    left_out: list[tuple] = []
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         for p in plan:
@@ -281,6 +311,11 @@ def main():
                             extra["adjusted_s"] = shift           # how far the recogniser's times were pulled to the voice
                         if conf is not None:
                             extra["confidence"] = conf
+                    elif edl.get("free_cut"):
+                        # a cut made by hand shows part of a clip: a line that is not spoken inside that part has no
+                        # subtitle there (in the episode's own list an unheard line keeps a place, to be looked at)
+                        left_out.append((seg["id"], i, ln["text"]))
+                        continue
                     else:
                         s = cursor
                         e = s + max(MIN_DUR, chars / 5.0)
@@ -291,6 +326,9 @@ def main():
                                  "text": ln["text"], **({"en": ln["en"]} if ln.get("en") else {}),
                                  "local_start": s, "local_end": e, "start": t0 + s, "end": t0 + e,
                                  "coverage": m["coverage"], **extra, **({"needs_review": flag} if flag else {})})
+    for sid_, _i, text_ in left_out:
+        print(f"note  {sid_}: \"{text_[:24]}\" is not spoken inside the part of the clip this entry shows - no subtitle for it "
+              f"(a free cut; move the entry's in / out frames to take the line in)")
     total = total_frames / fps
     cues.sort(key=lambda c: c["start"])
     for x, y in zip(cues, cues[1:]):                              # keep >= 2 frames between consecutive cues
@@ -308,12 +346,29 @@ def main():
     fw, fh = int(edl.get("width", 1920)), int(edl.get("height", 1080))
     lay = write_ass(Path(str(out) + ".ass"), cues, fw, fh, a.font, a.bilingual, margins)
     Path(str(out) + ".cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
+    english = [c for c in cues if c.get("en")]
+    en_files, en_lay = [], None
+    recorded = {str(Path(f)) for f in ((edl.get("subtitles") or {}).get("files") or [])}
+    if english:                                                   # the English text alone: a second film, or a caption track
+        Path(str(out) + ".en.srt").write_text(
+            "\n".join(f"{i}\n{srt_time(c['start'])} --> {srt_time(c['end'])}\n{c['en']}\n" for i, c in enumerate(english, 1)),
+            encoding="utf-8")
+        en_lay = write_ass_english(Path(str(out) + ".en.ass"), english, fw, fh, margins)
+        en_files = [str(out) + ".en.srt", str(out) + ".en.ass"]
+    else:                                                         # none any more: this script's earlier ones would be stale
+        for old in (str(out) + ".en.srt", str(out) + ".en.ass"):
+            if str(Path(old)) in recorded and Path(old).is_file():
+                Path(old).unlink()
     if not a.no_write_back:
         seg_start = {p["id"]: p["start_s"] for p in plan}
         by = {(c["segment"], c["line"]): c for c in cues}
         for seg in edl["segments"]:
             for i, ln in enumerate(seg.get("lines") or []):
                 c = by.get((seg["id"], i))
+                if (seg["id"], i) in {(x, y) for x, y, _t in left_out}:
+                    for key in ("start", "end", "coverage", "confidence", "adjusted_s", "previous_start", "locked"):
+                        ln.pop(key, None)
+                    ln["needs_review"] = "not_heard"         # not in this part of the clip: no time, no subtitle
                 if c:
                     ln["start"] = round(c["start"] - seg_start[seg["id"]], 3)
                     ln["end"] = round(c["end"] - seg_start[seg["id"]], 3)
@@ -327,7 +382,7 @@ def main():
             if seg.get("lines"):
                 seg["subtitles_in_frame"] = seg.get("in_frame")          # so the next run can tell "moved" from "re-cut"
         edl["subtitles"] = {"cut_signature": edl_lib.cut_signature(edl), "clips_signature": edl_lib.clips_signature(edl, edl_path),
-                            "files": [str(out) + ".srt", str(out) + ".ass"],
+                            "files": [str(out) + ".srt", str(out) + ".ass"] + en_files,
                             "aligner": a.aligner if a.aligner != "faster-whisper" else f"faster-whisper {a.model}"}
         edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
     for c in cues:
@@ -341,8 +396,30 @@ def main():
         print("WARN ", note)
     if copied:
         print("WARN ", copied)
+    # the second language
+    if en_taken:
+        print(f"note  English text of {en_taken} line(s) taken from the storyboard (it was added or changed there after the edit "
+              f"list was built)" + ("" if not a.no_write_back else " - not written to the edit list (--no-write-back)"))
+    for why in en_notes:
+        print("WARN ", why)
+    if english:
+        bare = [c for c in cues if not c.get("en")]
+        print(f"English: {len(english)} of {len(cues)} line(s) carry `en` text -> {out}.en.srt / .en.ass (English only, "
+              f"{en_lay['size']} px type). A film with English subtitles: mix_episode.py {edl_path} --out "
+              f"final/{edl_lib.list_name(edl_path)}_en.mp4 --ass {out}.en.ass ; as a caption track on an upload page: {out}.en.srt"
+              + ("" if a.bilingual else " ; both languages in one picture: run this again with --bilingual"))
+        if bare:
+            print(f"WARN  {len(bare)} line(s) have no `en` text and are missing from the English files: "
+                  + "; ".join(f"[{c['segment']}] {c['text'][:14]}" for c in bare[:6]) + (" ..." if len(bare) > 6 else "")
+                  + " - write \"en\" on the line in the storyboard (shots[].dialogue[].en), then run this again")
+        if en_lay["long"]:
+            print(f"WARN  {len(en_lay['long'])} English line(s) need three rows or more (a row holds {en_lay['cap']} letters): "
+                  + "; ".join(f"[{c['segment']}] {c['en'][:24]}..." for c in en_lay["long"][:4]) + " - shorten the translation")
+    elif a.bilingual and cues:
+        print("WARN  --bilingual: no line of this edit list carries English text, so the subtitles are Chinese only. Write "
+              "\"en\" on each dialogue line of the storyboard (shots[].dialogue[].en - it is subtitle text only, in no prompt), "
+              "then run this again")
     # the words: a subtitle shows this edit list's copy of a line - is that what the clip speaks, and what the storyboard says?
-    import takes as take_records
     for level, sid, why in take_records.subtitles_against_script(edl, edl_path):
         print(("note " if level == "note" else "WARN ") + f" {sid}: {why}")
     if fh > fw or margins is not None:

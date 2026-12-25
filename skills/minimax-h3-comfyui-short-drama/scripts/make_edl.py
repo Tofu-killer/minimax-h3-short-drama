@@ -58,6 +58,7 @@ sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
 import look  # noqa: E402
 import takes as take_records  # noqa: E402
+import titles as title_lib  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -239,6 +240,13 @@ def main():
     ap.add_argument("--pick", action="append", default=[], metavar="SEG=CLIP",
                     help="use this clip for this segment instead of looking in --selects (repeatable), e.g. --pick s03=takes/ep01/s03/s03_103/out.mp4")
     ap.add_argument("--overwrite", action="store_true", help="rebuild entries even if --out already has them")
+    ap.add_argument("--free-cut-from", metavar="EDIT_LIST",
+                    help="start a cut of your own (a trailer, a recap) from this edit list: --out gets its entries, a name of its "
+                         "own and the mark \"free_cut\": true. Which entries stay, in which order and from which frame to which "
+                         "is then set by hand in that file - this script never rebuilds it")
+    ap.add_argument("--storyboard-order", action="store_true",
+                    help="the segments were reordered in the storyboard after the edit list was made: put its entries in the "
+                         "new order (without this, a list in another order than the storyboard is left untouched)")
     a = ap.parse_args()
 
     ep_path = Path(a.episode)
@@ -279,8 +287,66 @@ def main():
         w, h = DELIVERY.get(str(ep.get("ratio") or ""), (1920, 1080))
         if (w, h) != (1920, 1080):
             print(f"delivery size {w}x{h} (the storyboard's ratio is {ep.get('ratio')}; --size sets another)")
+    if a.free_cut_from:
+        src_path = Path(a.free_cut_from)
+        if out_path.exists():
+            sys.exit(f"{out_path} is already there: a free cut is edited by hand and never built again. To start over, delete the "
+                     f"file first. Nothing was written.")
+        try:
+            src = json.loads(src_path.read_text(encoding="utf-8"))
+            taken = [json.loads(json.dumps(s)) for s in src["segments"] if not title_lib.is_card(s)]
+        except (OSError, ValueError, KeyError) as e:
+            sys.exit(f"cannot read the edit list {src_path}: {e}")
+        if out_path.resolve() == src_path.resolve():
+            sys.exit("--free-cut-from and --out are the same file")
+        for s in taken:                                      # line times belong to an in point: this cut sets its own
+            s.pop("subtitles_in_frame", None)
+            for ln in s.get("lines") or []:
+                for key in ("start", "end", "coverage", "confidence", "adjusted_s", "previous_start", "needs_review", "locked"):
+                    ln.pop(key, None)
+        cut = {"name": own_name, "free_cut": True, "title": src.get("title", ep.get("title", "")),
+               "fps": float(src.get("fps") or 24.0),
+               "width": w if a.size else int(src.get("width") or w), "height": h if a.size else int(src.get("height") or h),
+               "episode": str(ep_path), "segments": taken,
+               "ambience": src.get("ambience", {}), "music": src.get("music"),
+               "loudness": src.get("loudness", {"dialogue_lufs": -16, "program_lufs": -14, "true_peak": -1.5})}
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(cut, ensure_ascii=False, indent=1), encoding="utf-8")
+        _f, _p, total = edl_lib.timeline(cut)
+        print(f"wrote {out_path}: a free cut named {own_name}, {len(taken)} entr{'y' if len(taken) == 1 else 'ies'} from {src_path}, "
+              f"{total / _f:.3f}s as it stands. It is yours to cut, in the file itself:")
+        print("  - order: the film plays the entries in the order they stand in \"segments\"; take out the ones you do not want")
+        print("  - length: \"in_frame\" / \"out_frame\" count frames of the clip (out is exclusive); a trailer's shots are 1-3 s")
+        print("  - the same segment twice: copy its entry, give the copy another \"id\" (s02_b) and \"segment\": \"s02\"")
+        print("  - lines: an entry keeps its \"lines\"; retime_subtitles.py leaves out the ones not spoken inside the new range")
+        print("  - music: \"music\" of this file (the first list's was copied); titles and cards were not copied: add_titles.py")
+        print(f"  then: retime_subtitles.py {out_path} --out subs/{own_name} (if it has lines), mix_episode.py {out_path} --out "
+              f"final/{own_name}.mp4. make_edl.py leaves this file alone from now on.")
+        return
     a.fps = a.fps or float(prev.get("fps") or 24.0)
     before = {s["id"]: s for s in prev.get("segments", [])}
+    # a cut made by hand - marked as one, or recognisable as one - is not rebuilt: the storyboard's sequence would replace it
+    theirs = [str(s.get("id")) for s in prev.get("segments", []) if not title_lib.is_card(s)]
+    board = [str(s.get("id")) for s in ep.get("segments", [])]
+    twice = sorted({x for x in theirs if theirs.count(x) > 1})
+    known = [x for x in theirs if x in board]
+    if prev.get("free_cut"):
+        print(f"{out_path} is a free cut (\"free_cut\": true): its entries are chosen and ordered by hand, and building it "
+              f"again would put the storyboard's sequence in their place. Nothing was written. A clip that was replaced: set "
+              f"\"video\" (and the frames) of its entry by hand, or start the cut again with --free-cut-from.", file=sys.stderr)
+        sys.exit(2)
+    if twice:
+        print(f"{out_path} holds {', '.join(twice)} more than once: that is a cut made by hand, and building it again would keep "
+              f"one entry of each and put them in the storyboard's order. Nothing was written. If it is a cut of your own (a "
+              f"trailer), mark it - add \"free_cut\": true to the file, and give each repeated entry its own \"id\" (s02_b) plus "
+              f"\"segment\": \"s02\" - and this script leaves it alone.", file=sys.stderr)
+        sys.exit(2)
+    if known != [x for x in board if x in known] and not a.storyboard_order:
+        print(f"the entries of {out_path} are in another order ({', '.join(known)}) than the storyboard's segments "
+              f"({', '.join(x for x in board if x in known)}). Nothing was written. Were the segments reordered in the storyboard? "
+              f"Then run this again with --storyboard-order. Is this list a cut of your own (a trailer)? Then mark it - add "
+              f"\"free_cut\": true to the file - and this script leaves it alone.", file=sys.stderr)
+        sys.exit(2)
     old = {} if a.overwrite else before
 
     if not a.selects and not a.accepted:
@@ -450,6 +516,20 @@ def main():
         if not in_selects(clip) or len(candidates(selects, sid)) > 1:
             also_there(seg, clip)
 
+    # cards (add_titles.py) are no segments of the storyboard: each goes back behind the segment it stood after
+    for card in [s for s in prev.get("segments", []) if title_lib.is_card(s)]:
+        ids = [e["id"] for e in segments]
+        after = str(card["card"].get("after") or "")
+        if card["id"] == "card_end" or after not in ids:
+            if card["id"] != "card_end" and segments:
+                print(f"  note {card['id']}: the segment it stood after ({after}) is not in the edit list - the card is kept at the end; "
+                      f"move or remove it: add_titles.py {out_path} --list")
+            segments.append(card)
+        else:
+            segments.insert(ids.index(after) + 1, card)
+    for line in title_lib.card_notes({"segments": segments, "titles": prev.get("titles")}, out_path):
+        print(f"  WARN {line}")
+
     name = prev.get("name") or (own_name if second else ep_path.stem)
     if second and name == ep_path.stem:
         # a copy of the episode's first edit list, still carrying that list's name
@@ -475,6 +555,9 @@ def main():
            "loudness": prev.get("loudness", {"dialogue_lufs": -16, "program_lufs": -14, "true_peak": -1.5})}
     if prev.get("subtitles"):
         edl["subtitles"] = prev["subtitles"]
+    for key in ("titles", "title_style"):                    # words on the picture (add_titles.py): the project's, like the music
+        if prev.get(key):
+            edl[key] = prev[key]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
     _fps, _plan, total = edl_lib.timeline(edl)

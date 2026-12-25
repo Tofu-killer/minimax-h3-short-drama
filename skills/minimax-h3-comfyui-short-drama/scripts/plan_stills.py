@@ -203,8 +203,13 @@ def png_size(path) -> tuple | None:
 
 class Plan:
     def __init__(self, raw: dict, prompts: Path, rewrite: bool, script: str, t2i: str | None = None,
-                 canvas: tuple | None = None, forget: bool = False):
+                 canvas: tuple | None = None, forget: bool = False, episode: str = ""):
         self.raw, self.prompts, self.rewrite, self.script = raw, prompts, rewrite, script
+        # an episode that follows another one (new_episode.py wrote `previous_episode`) shares bible/ with it and counts
+        # its segments from s01 again. What this script names after a segment - the prompt file of a frame, its candidates
+        # folder, the crop of a scene for one segment - carries the episode's name there, so that the two episodes'
+        # files are different files. (The pictures themselves are named by the storyboard: validate_episode.py checks those.)
+        self.own = f"{episode}_" if episode and isinstance(raw.get("previous_episode"), dict) else ""
         self.record_file = prompts / ".stills_plan.json"      # what this script wrote, and which prompt each picture was made from
         try:
             self.record = json.loads(self.record_file.read_text(encoding="utf-8"))
@@ -513,7 +518,7 @@ class Plan:
                 got[n] = props[best].get("_pic") or f"<{best}>"
         m = re.search(r"(?:room|place|space|location|setting|street|scene|interior|exterior) is the one in Picture (\d)", text)
         if m and scene is not None:
-            got[int(m.group(1))] = (Path(scene["_dir"]) / f"{scene['id']}_{seg['id']}_crop.png").as_posix()
+            got[int(m.group(1))] = (Path(scene["_dir"]) / f"{scene['id']}_{self.own}{seg['id']}_crop.png").as_posix()
         nums = sorted({int(x) for x in re.findall(r"Picture (\d)", text)})
         for n in nums:
             if n not in got:
@@ -531,8 +536,14 @@ class Plan:
             self.notes.append(f"ratio {self.ratio}: this script knows the canvas of 16:9 and 9:16 only - set the size of {dest} by hand")
         if not prompt:
             field = "first_frame_prompt" if name.startswith("first_") else "keyframe_prompt"
-            self.notes.append(f"{seg['id']}: {dest} is named in the storyboard but there is no {field} to make it from - write it "
-                              f"(assets/agent-prompts/02-storyboard.md; template: assets/image-prompts.md section 6) and run this again")
+            if Path(dest).is_file():
+                # a picture that is there and was not made from a prompt of this plan: the last frame of the episode before
+                # (new_episode.py --last-frame), a frame cut from a take, a picture from another tool. Nothing to make
+                self.notes.append(f"{seg['id']}: {dest} is on disk and the storyboard gives no {field} for it - it is used as it "
+                                  f"is (nothing to generate; a picture this plan should be able to make again needs that prompt)")
+            else:
+                self.notes.append(f"{seg['id']}: {dest} is named in the storyboard but there is no {field} to make it from - write it "
+                                  f"(assets/agent-prompts/02-storyboard.md; template: assets/image-prompts.md section 6) and run this again")
             return
         steps = prompt if isinstance(prompt, list) else [prompt]
         carried = None
@@ -543,7 +554,7 @@ class Plan:
             if not images:
                 problems.append("the prompt names no Picture: a frame is made by the edit model from the character / prop / room "
                                 "pictures - start it with the Keep ... as Picture N sentences of the template")
-            out = f"first/candidates/{seg['id']}"
+            out = f"first/candidates/{self.own}{seg['id']}"
             tag = name if last else f"{name}_step{k}"
             target = dest if last else str(Path(dest).with_name(Path(dest).stem + f"_step{k}" + Path(dest).suffix).as_posix())
             pf = self.prompt_file(name if len(steps) == 1 else f"{name}_step{k}", text)
@@ -564,11 +575,11 @@ class Plan:
         for seg in self.raw.get("segments", []):
             shots = seg.get("shots") or [{}]
             if seg.get("first_frame"):
-                self.frame(seg, shots[0], seg["first_frame"], seg.get("first_frame_prompt"), f"first_{seg['id']}",
+                self.frame(seg, shots[0], seg["first_frame"], seg.get("first_frame_prompt"), f"first_{self.own}{seg['id']}",
                            f"{seg['id']}: first frame")
             for sh in shots[1:]:
                 if sh.get("keyframe"):
-                    self.frame(seg, sh, sh["keyframe"], sh.get("keyframe_prompt"), f"key_{seg['id']}_{sh.get('index', '?')}",
+                    self.frame(seg, sh, sh["keyframe"], sh.get("keyframe_prompt"), f"key_{self.own}{seg['id']}_{sh.get('index', '?')}",
                                f"{seg['id']}: keyframe of shot {sh.get('index', '?')}")
             for sh in shots:
                 framed = sh is shots[0] and seg.get("first_frame") or sh.get("keyframe")
@@ -717,7 +728,7 @@ def main():
     for who in a.side:
         extra.setdefault(who, set()).add("side")
     script = f"python {quoted(HERE / 'comfy_submit.py')}"
-    plan = Plan(raw, Path(a.prompts), a.rewrite, script, a.t2i, canvas, a.forget)
+    plan = Plan(raw, Path(a.prompts), a.rewrite, script, a.t2i, canvas, a.forget, episode=Path(a.episode).stem)
     for who, views in plan.views_before.items():              # a back / side view planned before stays planned
         fresh = [v for v in views if who in ids and v not in extra.get(who, set())]
         if fresh:

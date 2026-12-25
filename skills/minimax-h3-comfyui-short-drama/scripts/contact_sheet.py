@@ -128,6 +128,12 @@ def cut_sheet(edl_path: Path, out: Path | None, width: int, font) -> None:
         elif a.get("scene") and a.get("scene") == b.get("scene"):
             what = (f"same scene ({a.get('scene')}), not compared: " +
                     ('"match": false is set on one side' if False in (a.get("match"), b.get("match")) else "a clip could not be read"))
+        elif isinstance(a.get("card"), dict) or isinstance(b.get("card"), dict):
+            card = b if isinstance(b.get("card"), dict) else a
+            how = (card.get("card") or {}).get("background")
+            what = (f"{card['id']} is a card (add_titles.py, {how}): "
+                    + ("the two pictures should be the same frame, the card's darker" if how == "freeze" and card is b
+                       else "a cut to or from a plain card"))
         else:
             what = f"scene changes ({a.get('scene') or '?'} -> {b.get('scene') or '?'})"
         legend.append(f"  row {i}: {a['id']} -> {b['id']}  {what}")

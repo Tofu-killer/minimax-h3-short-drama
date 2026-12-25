@@ -145,7 +145,10 @@
 | `segments[].match` | 手写 `false`：这一段不和同场的邻段比亮度 / 色偏，`mix_episode.py --match-scenes` 也不动它（灯是故意灭的、同一场景回到夜里）；重建条目时保留 | 不写 = 参与 |
 | `segments[].lines[]` | 锁定的台词原文——**字幕文字只从这里来**。建条目时从分镜的 `dialogue[]` 抄来，之后分镜再改，这里不跟着变：用 `--pick` / `--overwrite` 重建条目才重新抄（上面「采纳之后又改了台词」）；在这里手改的字会被照着显示，脚本会提醒它和分镜、和片段念的词不一样。`start / end` = **从该段入点算起的秒数**，由 `retime_subtitles.py` 填；手改某句时间后加 `"locked": true`，之后重跑不再覆盖它；`"gain_db": 6` 单独抬高（或压低）这一句 | 取自分镜 `dialogue[]` |
 | `segments[].lines[].audio / audio_shift` | 这一句换成自己录的那个文件（只录这一句，不用和片段等长）：混音时把录音里人声的起点放到这一句的 `start` 上、电平对到对白目标，片段自己的声音只在这一句的时间里压掉，这一段其余的声音（别人的台词、房间声、音效）都留着。`audio_shift` = 再往后（正数）或往前（负数）挪的秒数。重建条目时按说话人 + 文字带过来。做法和限制见 `audio-and-post.md` §4b | 空 |
-| `segments[].lines[].en` | 可选的英文字幕文字，来自分镜台词的 `en` 字段；只有 `--bilingual` 时才用，不进提示词 | 空 |
+| `segments[].lines[].en` | 可选的英文字幕文字，来自分镜台词的 `en` 字段（每次跑 `retime_subtitles.py` 同步过来）；有它就另出只有英文的 `.en.srt` / `.en.ass`，`--bilingual` 时和中文排成两行；不进提示词（`publishing.md` §6） | 空 |
+| `titles[]{kind, text, sub, at, start, end, pos}`、`title_style{font}`（顶层） | 画在成片上、没人念的字：片头的剧名（`kind: title`，`sub` 是小一号的第二行）、某一段开头的一行字（`caption`）、卡片上的字（`card`）。`at` = `"start"` / `"end"` / 某个条目的 id，`start` / `end` 是从那一点起算的秒；`pos` = top / center / bottom。`scripts/add_titles.py` 写，手改也可以；`mix_episode.py` 每次都画（`--no-titles` 不画），不进 `.srt`（`publishing.md` §3） | 空 |
+| `segments[].card{text, seconds, background, after}` | 这个条目是一张卡片（片尾卡、段间卡），不是分镜里的段：它的 `video` 是 `add_titles.py` 做的片段（`cards/` 下，黑底或定格前一段的末帧），没有台词、没有声音；成片因此变长，加 / 删之后字幕要重新对时 | 没有 = 普通的段 |
+| `free_cut`（顶层）、`segments[].segment` | `"free_cut": true` = 自己剪的一份（预告、前情提要）：留哪些条目、什么顺序、从哪帧到哪帧都是手定的，`make_edl.py` 不再按分镜重建它，分镜里有而这里没有的段也不算缺；同一段用两次时副本的 `id` 另取（`s02_b`），用 `"segment": "s02"` 说明它是哪一段的。用 `make_edl.py … --free-cut-from <正片的剪辑单>` 起头（`publishing.md` §5） | 没有 = 按分镜顺序的正片 |
 | `ambience{场景: {file, gain_db}}` | 每个场景一条循环环境声底，带限 150–6500 Hz | 空；`gain_db` 默认 −34 |
 | `music{file, gain_db, fade_in, fade_out, loop, duck{depth_db, …}}` | 全集配乐；按每句台词的起止时间自动压低（增益包络，不受片段里音效影响） | 空；默认压 9 dB。EDL 里没有台词时间时退回 sidechain（真实对白上只有约 3–6 dB） |
 | `loudness{dialogue_lufs, program_lufs, true_peak}` | 响度目标 | −16 / −14 LUFS / −1.5 dBTP |
@@ -226,21 +229,23 @@
 project/
 ├── project.yaml           # 给人和 agent 看的项目记录（脚本不靠它干活，只把它抄出来、对两处），见下
 ├── workflows/             # 只有自己改过 / 自己导出的工作流才放这里；默认直接用 skill 附带的 assets/workflows/
-├── bible/                 # 角色 / 场景 / 道具图 + 音色样本（+ 多集共用的资产表）
+├── bible/                 # 角色 / 场景 / 道具图 + 音色样本；整部剧共用（handover/ = 上一集最后一帧，new_episode.py --last-frame 存的）
 ├── episodes/ep01.json     # 分镜：资产表（characters / scenes / props）+ stagings + segments
 ├── prompts/ep01/          # 每段提示词 + .media.json + planned_cues.srt（计划的台词时间，只供预览，不是字幕）
 ├── takes/ep01/s03/        # comfy_submit.py 的输出：每个候选一个文件夹（mp4 + run.json）
 ├── selects/ep01/          # 精修 / 超分后的中选片段，文件名带段 id
-├── edit/ep01.edl.json     # 剪辑单（+ 导出的 .otio / .xml；ep01_rough.edl.json = 采纳的草稿直接出的粗剪，
+├── edit/ep01.edl.json     # 剪辑单（+ 导出的 .otio / .xml；ep01_rough.edl.json = 采纳的草稿直接出的粗剪，ep01_9x16 / ep01_trailer = 同一集的另一份，
 │                          #   ep01_cuts.png / ep01_rough_cuts.png = 每个切点两侧并排的那张图）
-├── subs/ep01.srt|.ass     # 字幕
+├── subs/ep01.srt|.ass     # 字幕（.en.srt / .en.ass = 只有英文的那一份，分镜台词上写了 en 才有）
+├── cards/                 # add_titles.py 做的卡片片段（片尾卡、段间卡）
+├── covers/                # make_cover.py 出的封面
 ├── audio/ep01/            # 配乐、环境声、导出的 stem
 ├── final/ep01.mp4         # 成片 + .mix.wav + .mix.report.json
 ├── qc/                    # probe / dialogue / identity 报告、观测表、联络表、review.md
 └── logs/takes.csv         # 每个 take 一行：耗时、seed、帧数、设置摘要（分辨率 / 步数 / 模型 / LoRA）、评分
 ```
 
-- **资产表放哪**：就是分镜 JSON 里的 `characters` / `scenes` / `props`，这是唯一被脚本读取的一份。多集共用时另存一份 `bible/series_bible.json` 当母本，新一集从它复制——目前没有脚本做合并，改了母本要自己同步到各集。
+- **资产表放哪**：就是分镜 JSON 里的 `characters` / `scenes` / `props`，这是唯一被脚本读取的一份。多集时每一集的分镜各带一份完整的资产表：下一集用 `scripts/new_episode.py episodes/ep01.json --out episodes/ep02.json` 起头（原样带过资产、不带任何段和采纳记录），之后 `new_episode.py episodes/ep01.json --check episodes/ep02.json` 列出两集里对不上的资产——改了一集的资产要自己同步到另一集，没有脚本替你合并（`storyboard-and-assets.md` §7）。
 - **「采纳的片段」是哪个文件**：选片在草稿阶段做，采纳的就是 `takes/…/` 里那条草稿 mp4；`observe_take.py` 观测的也是它（记下路径和 sha256，连同它旁边 `run.json` 里的 seed、提示词与参考的指纹、它是从上一段的哪个状态开场的）。采纳之前脚本会拿这份记录对一遍，三种情况不收：① 这条片段是给别的段做的；② 帧数和这一段对不上（这两种加 `--force` 才收）；③ 它是按**旧的**提示词或参考抽的——上一段后来观测到的结尾和计划不一样、挂了音色样本、换了某张图，都会让提示词变。③ 的正路是按现在的提示词重抽；如果你把这条和上一段采纳的片段放在一起看过、确实接得上，加 `--stale-ok` 采纳它。这样采纳的片段，精修要用**它当时的**提示词和参考：`comfy_submit.py` 在每条片段的文件夹里留了 `prompt.txt` 和 `media.json`（参考清单，提示词指向旁边的 `prompt.txt`），精修时把 `--media` 换成 `<那条片段的文件夹>/media.json`，再加 `--from-latent <同一个文件夹>`（没存 latent 就 `--seed <它的 seed>`）；用现在的 `prompts/…/<段>.media.json` 的话，`--from-latent` 的预览会警告「二采会被另一份文字牵着走」，`--seed` 重跑出来的则是按新提示词的另一条。脚本不收的时候也会说变的是什么：提示词、哪张图内容变了、后来挂上的音色样本。④ 比草稿画布小的片段（快速预览用的 864×480 之类）也不收：预览不是二采要接的那一条，确实就按这个尺寸做才加 `--small-ok`。反过来，前一段后来换了采纳的片段或改了结尾，后面已经采纳的段不会被自动推翻——`observe_take.py` 当场提示 `CHECK THE CUT`，`validate_episode.py` 和 `project_status.py` 此后每次都提醒，直到你确认这一刀或者重做后一段。两种情况都算：结尾的描述变了（后一段的提示词是照旧描述开场的）；描述一个字没变、但采纳的换成了另一条片段（文字说不到一只手、一个肩膀具体在哪，切点两侧的画面换了）。确认的办法是看过切点之后对后一段的片段再跑一次 `observe_take.py`：描述变了的要加 `--stale-ok`，只换了片段的照常 `--as-planned` / `--write` 即可。只有采纳时记下了「挨着前一段的哪条片段」的段才查得出第二种——这个版本之前采纳的段，对它再跑一次 `observe_take.py` 就补上了。之后的 latent 二采（LBH 放大 + σ 0.45）不改构图，末态不变；换步数、关 Turbo 或换分辨率重跑出来的是一条新片段，要对它重新选片、重新观测。精修 / 超分后的文件放进 `selects/`，剪辑单用的是 `selects/` 里的。
 - **`project.yaml`** 记下这个项目固定不变的东西，换机器或隔了几周回来能照着重建。它是手记的：脚本不从它取设置（出片命令沿用已有片段的做法，出图的选择记在出图清单的记录里），但 `project_status.py` 会把里面的 `canvas` / `commercial` / `comfyui` / `draft_*` / `refine` 抄在总览最上面，`plan_stills.py` 发现它写着 `commercial: true` 而清单还在用研究许可的模型、或者它记的 `canvas` 和清单用的尺寸不一样时会提醒（所以这几项写成一行一个的 `键: 值`）。没有固定格式，建议至少这些：
 

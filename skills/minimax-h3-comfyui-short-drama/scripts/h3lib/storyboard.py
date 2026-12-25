@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field, asdict, fields, replace
+from dataclasses import MISSING, dataclass, field, asdict, fields, replace
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +17,21 @@ from takes import text_sha as _state_sha      # one definition of the fingerprin
 
 CHARS_PER_SECOND = 4.5      # huobao rule: dialogue chars / 4.5 + 2 s acting margin
 ACTING_MARGIN = 2.0
+
+
+class StoryboardError(ValueError):
+    """The file cannot be read as a storyboard, or names something it does not hold: a required field is missing, a
+    list holds something that is not an object, a segment refers to an id that is in none of the lists. Scripts print
+    it as one line (h3lib/guard.py); validate_episode.py lists it as a problem."""
+
+
+def _named(items, wanted: str, kind: str):
+    found = next((x for x in items if x.id == wanted), None)
+    if found is None:
+        have = ", ".join(str(x.id) for x in items) or "none"
+        raise StoryboardError(f"the storyboard refers to the {kind} \"{wanted}\", which is not in its \"{kind}s\" list (it holds: "
+                              f"{have}) - a mistyped id, or an entry that was never added")
+    return found
 
 
 @dataclass
@@ -137,12 +152,13 @@ class Episode:
     props: list[Prop] = field(default_factory=list)
     synopsis: str = ""
     stagings: list[dict] = field(default_factory=list)   # opening positions per scene visit, see blocking_sentence()
+    previous_episode: dict = field(default_factory=dict)  # written by new_episode.py: where the episode before this one ended
 
     # -- helpers ------------------------------------------------------------
     def char(self, cid: str, seg: "Segment | None" = None) -> Character:
         """The character - as dressed in `seg` when the segment's `wardrobe` puts one of the character's variants on:
         the variant's phrases and pictures in place of the entry's own, everything else (name, voice) unchanged."""
-        c = next(c for c in self.characters if c.id == cid)
+        c = _named(self.characters, cid, "character")
         worn = getattr(seg, "wardrobe", None) if seg is not None else None
         # a `wardrobe` or `variants` that is not an object is the validator's to report (wardrobe_problems), not a crash here
         look = c.variants.get(worn.get(cid) or "") if isinstance(worn, dict) and isinstance(worn.get(cid), str) \
@@ -152,10 +168,10 @@ class Episode:
         return replace(c, **{k: look[k] for k in ("identity_phrase", "short_phrase", "reference_images") if look.get(k)})
 
     def scene(self, sid: str) -> Scene:
-        return next(s for s in self.scenes if s.id == sid)
+        return _named(self.scenes, sid, "scene")
 
     def prop(self, pid: str) -> Prop:
-        return next(p for p in self.props if p.id == pid)
+        return _named(self.props, pid, "prop")
 
     def total_duration(self) -> int:
         return sum(s.duration for s in self.segments)
@@ -163,9 +179,48 @@ class Episode:
 
 # ---------------------------------------------------------------- (de)serialisation
 
-def _from_dict(cls, d):
+def _from_dict(cls, d, where: str = ""):
+    what = cls.__name__.lower()
+    where = where or what
+    if not isinstance(d, dict):
+        raise StoryboardError(f"{where}: a {what} is an object ({{ ... }}), found {type(d).__name__} ({str(d)[:40]!r})")
     names = {f.name for f in fields(cls)}
+    need = [f.name for f in fields(cls) if f.default is MISSING and f.default_factory is MISSING]
+    lacking = [n for n in need if n not in d]
+    if lacking:
+        raise StoryboardError(f"{where}: required field(s) missing: {', '.join(lacking)} (a {what} needs "
+                              f"{', '.join(need)}; assets/episode.schema.json describes each)")
+    for f in fields(cls):                   # a number written as text, one id where a list of ids belongs: said in words
+        if f.name not in d:
+            continue
+        v, kind = d[f.name], str(f.type).replace("Optional[", "").rstrip("]") if str(f.type).startswith("Optional[") else str(f.type)
+        if v is None and str(f.type).startswith("Optional["):
+            continue
+        ok, want = True, ""
+        if kind == "str":
+            ok, want = isinstance(v, str), "text"
+        elif kind == "int":
+            ok, want = (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and v == int(v)), "a whole number"
+        elif kind == "float":
+            ok, want = isinstance(v, (int, float)) and not isinstance(v, bool), "a number"
+        elif kind == "bool":
+            ok, want = isinstance(v, bool), "true or false"
+        elif kind == "list[str]":
+            ok, want = isinstance(v, list) and all(isinstance(x, str) for x in v), "a list of texts ([\"...\", ...])"
+        if not ok:
+            raise StoryboardError(f"{where}: \"{f.name}\" is {want}, found {type(v).__name__} ({json.dumps(v, ensure_ascii=False)[:40]})")
     return cls(**{k: v for k, v in d.items() if k in names})
+
+
+def _list(raw: dict, key: str, where: str, required: bool = True) -> list:
+    """raw[key] as a list - missing (when required) or of another type is said in words."""
+    if key not in raw or raw[key] is None:
+        if required:
+            raise StoryboardError(f"{where}: required field missing: {key}")
+        return []
+    if not isinstance(raw[key], list):
+        raise StoryboardError(f"{where}: \"{key}\" is a list ([ ... ]), found {type(raw[key]).__name__}")
+    return raw[key]
 
 
 def _resolve(base: Path, src: Optional[str]) -> Optional[str]:
@@ -196,7 +251,8 @@ def unknown_fields(raw: dict) -> list[str]:
                        + (" - did you mean " + " or ".join(repr(x) for x in near) + "?" if near else ""))
 
     names = lambda cls: {f.name for f in fields(cls)}          # noqa: E731
-    check("episode", raw, {"title", "ratio", "style", "synopsis", "characters", "scenes", "props", "segments", "stagings"})
+    check("episode", raw, {"title", "ratio", "style", "synopsis", "characters", "scenes", "props", "segments", "stagings",
+                           "previous_episode"})
     for c in raw.get("characters", []) or []:
         check(f"character {c.get('id', '?')}", c, names(Character))
         for vname, look in (c.get("variants") or {}).items() if isinstance(c.get("variants"), dict) else []:
@@ -219,9 +275,17 @@ def load_episode(path: str | Path) -> Episode:
     path = Path(path)
     base = path.parent
     raw = json.loads(path.read_text(encoding="utf-8"))
-    characters = [_from_dict(Character, c) for c in raw["characters"]]
-    scenes = [_from_dict(Scene, s) for s in raw["scenes"]]
-    props = [_from_dict(Prop, p) for p in raw.get("props", [])]
+    if not isinstance(raw, dict):
+        raise StoryboardError(f"{path} is not a storyboard: the file holds a {type(raw).__name__}, not an object with "
+                              f"title / ratio / characters / scenes / segments")
+    lacking = [k for k in ("title", "ratio") if k not in raw]
+    if lacking:
+        raise StoryboardError(f"episode: required field(s) missing: {', '.join(lacking)} - is {path} a storyboard? (an edit list "
+                              f"and a ComfyUI workflow are other files)")
+    label = lambda kind, x: f"{kind} {x.get('id', '?') if isinstance(x, dict) else '?'}"          # noqa: E731
+    characters = [_from_dict(Character, c, label("character", c)) for c in _list(raw, "characters", "episode")]
+    scenes = [_from_dict(Scene, s, label("scene", s)) for s in _list(raw, "scenes", "episode")]
+    props = [_from_dict(Prop, p, label("prop", p)) for p in _list(raw, "props", "episode", required=False)]
     for obj in (*characters, *scenes, *props):
         obj.reference_images = [_resolve(base, i) for i in obj.reference_images]
     for c in characters:                               # the pictures of a character's other looks
@@ -231,18 +295,25 @@ def load_episode(path: str | Path) -> Episode:
     for c in characters:
         c.voice_reference = _resolve(base, c.voice_reference)
     segments = []
-    for s in raw["segments"]:
+    for s in _list(raw, "segments", "episode"):
+        seg_at = label("segment", s)
+        if not isinstance(s, dict):
+            raise StoryboardError(f"{seg_at}: a segment is an object ({{ ... }}), found {type(s).__name__} ({str(s)[:40]!r})")
         s = {**s, "first_frame": _resolve(base, s.get("first_frame")), "last_frame": _resolve(base, s.get("last_frame"))}
         s.pop("first_frame_prompt", None)   # LLM-stage field, not needed at generation time
         s.setdefault("style", raw.get("style", "Live-action, cinematic"))   # episode style is the default for every segment
         shots = []
-        for sh in s["shots"]:
-            dl = [_from_dict(Dialogue, d) for d in sh.get("dialogue", [])]
-            shots.append(_from_dict(Shot, {**sh, "dialogue": dl, "keyframe": _resolve(base, sh.get("keyframe"))}))
-        segments.append(_from_dict(Segment, {**s, "shots": shots}))
+        for n, sh in enumerate(_list(s, "shots", seg_at), 1):
+            shot_at = f"{seg_at} shot {sh.get('index', n) if isinstance(sh, dict) else n}"
+            if not isinstance(sh, dict):
+                raise StoryboardError(f"{shot_at}: a shot is an object ({{ ... }}), found {type(sh).__name__} ({str(sh)[:40]!r})")
+            dl = [_from_dict(Dialogue, d, f"{shot_at} dialogue") for d in _list(sh, "dialogue", shot_at, required=False)]
+            shots.append(_from_dict(Shot, {**sh, "dialogue": dl, "keyframe": _resolve(base, sh.get("keyframe"))}, shot_at))
+        segments.append(_from_dict(Segment, {**s, "shots": shots}, seg_at))
     ep = Episode(title=raw["title"], ratio=raw["ratio"], style=raw.get("style", "Live-action, cinematic"),
                  characters=characters, scenes=scenes, props=props, segments=segments,
-                 synopsis=raw.get("synopsis", ""), stagings=raw.get("stagings", []) or [])
+                 synopsis=raw.get("synopsis", ""), stagings=raw.get("stagings", []) or [],
+                 previous_episode=raw["previous_episode"] if isinstance(raw.get("previous_episode"), dict) else {})
     ep.unknown = unknown_fields(raw)            # reported by validate_episode(); not part of the stored episode
     return ep
 
@@ -255,6 +326,79 @@ def dump_episode(ep: Episode) -> str:
 
 OBSERVED = "@observed"
 PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_\u4e00-\u9fff-]+)\}")
+
+
+def _across_episodes(ep: "Episode") -> str:
+    """What to write instead of "@observed" in the first segment of an episode that follows another one."""
+    before = ep.previous_episode or {}
+    if not before.get("ended_with"):
+        return ""
+    return (f" - it reaches back inside one episode only. To go on where {before.get('storyboard') or 'the earlier episode'} "
+            f"ended, write that state as text: \"continuity\": \"{str(before['ended_with'])[:300]}\"")
+
+
+def frames_of_earlier_episodes(episode_path, raw: dict) -> dict:
+    """{picture path as written: (segment id, the earlier storyboard, that frame's prompt)} for every first_frame,
+    last_frame and keyframe of the episodes this one follows (`previous_episode.storyboard`, and the one before that
+    ...). The episodes of a series share bible/ and each counts its segments from s01: a frame picture named the
+    same in two of them is ONE file. An earlier storyboard that cannot be read contributes nothing."""
+    import json as _json
+    out: dict = {}
+    here, seen = Path(episode_path), set()
+    before = raw.get("previous_episode") if isinstance(raw, dict) else None
+    for _ in range(60):
+        name = before.get("storyboard") if isinstance(before, dict) else None
+        if not name:
+            break
+        found = next((c for c in (Path(str(name)), here.parent / Path(str(name)).name) if c.is_file()), None)
+        if found is None or found.resolve() in seen or found.resolve() == here.resolve():
+            break
+        seen.add(found.resolve())
+        try:
+            earlier = _json.loads(found.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            break
+        if not isinstance(earlier, dict):
+            break
+        for seg in earlier.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            frames = [(seg.get("first_frame"), seg.get("first_frame_prompt")), (seg.get("last_frame"), None)]
+            frames += [(sh.get("keyframe"), sh.get("keyframe_prompt")) for sh in seg.get("shots") or [] if isinstance(sh, dict)]
+            for pic, prompt in frames:
+                if isinstance(pic, str) and pic:
+                    out.setdefault(Path(pic).as_posix(), (str(seg.get("id", "?")), str(name), prompt))
+        here, before = found, earlier.get("previous_episode")
+    return out
+
+
+def frame_name_problems(episode_path, raw: dict) -> list[str]:
+    """A frame picture of this episode that an earlier episode of the series names for a frame of its own, with another
+    prompt (or one of the two made without a prompt): made for this episode it replaces the earlier one's picture, and
+    each run of plan_stills.py for one of the two then calls the other's frame out of date."""
+    taken = frames_of_earlier_episodes(episode_path, raw)
+    if not taken:
+        return []
+    stem = Path(episode_path).stem
+    flat = lambda x: " ".join(str(x).split()) if not isinstance(x, list) else " ".join(" ".join(str(i).split()) for i in x)  # noqa: E731
+    out = []
+    for seg in raw.get("segments") or []:
+        if not isinstance(seg, dict):
+            continue
+        mine = [("first_frame", seg.get("first_frame"), seg.get("first_frame_prompt")), ("last_frame", seg.get("last_frame"), None)]
+        mine += [(f"shot {sh.get('index', '?')} keyframe", sh.get("keyframe"), sh.get("keyframe_prompt"))
+                 for sh in seg.get("shots") or [] if isinstance(sh, dict)]
+        for what, pic, prompt in mine:
+            if not isinstance(pic, str) or Path(pic).as_posix() not in taken:
+                continue
+            sid, where, theirs = taken[Path(pic).as_posix()]
+            if prompt and theirs and flat(prompt) == flat(theirs):
+                continue                                     # the same picture, wanted again: one file is right
+            own = Path(pic).with_name(f"{stem}_{Path(pic).name}").as_posix()
+            out.append(f"segment {seg.get('id', '?')}: {what} {pic} is a frame picture of {sid} in {where} - the episodes of a "
+                       f"series share bible/, and this one's picture made under that name replaces the earlier episode's. "
+                       f"Give it a name of its own, e.g. {own}")
+    return out
 
 
 class NotObservedYet(ValueError):
@@ -276,7 +420,7 @@ def effective_continuity(ep: "Episode", seg: "Segment", allow_planned: bool = Fa
     extra = raw[len(OBSERVED):].strip()
     i = next(k for k, x in enumerate(ep.segments) if x is seg)
     if i == 0:
-        raise ValueError(f"segment {seg.id}: '{OBSERVED}' needs a previous segment")
+        raise ValueError(f"segment {seg.id}: '{OBSERVED}' needs a previous segment" + _across_episodes(ep))
     prev = ep.segments[i - 1]
     if prev.observed_end_state.strip() and prev.status.startswith("accepted"):
         base, src = prev.observed_end_state.strip(), f"observed:{prev.id}"
@@ -568,7 +712,7 @@ def staging_problems(ep: "Episode") -> list[str]:
                     if words and not any(w in desc for w in words):
                         out.append(f"{tag}: WARN {pl.get('at')!r} is not mentioned in the scene description - anchor positions "
                                    f"to things the scene master actually shows")
-                except StopIteration:
+                except (StopIteration, StoryboardError):
                     pass
         missing = [c for c in seg.character_ids if c not in placed and c not in later]
         if missing:
@@ -959,7 +1103,7 @@ def reference_count(ep: "Episode", seg: "Segment") -> tuple[int, int]:
     for cid in seg.character_ids:
         try:
             c = ep.char(cid, seg)
-        except StopIteration:
+        except (StopIteration, StoryboardError):
             continue
         n = min(3, len(c.reference_images), int((seg.character_refs or {}).get(cid, 3)))
         pics += n
@@ -968,12 +1112,12 @@ def reference_count(ep: "Episode", seg: "Segment") -> tuple[int, int]:
     try:
         if ep.scene(seg.scene_id).reference_images and seg.use_scene_reference:
             pics += 1
-    except StopIteration:
+    except (StopIteration, StoryboardError):
         pass
     for pid in seg.prop_ids:
         try:
             pics += 1 if ep.prop(pid).reference_images else 0
-        except StopIteration:
+        except (StopIteration, StoryboardError):
             pass
     return min(pics, 9), min(audio, 3)
 
@@ -1051,7 +1195,7 @@ def identity_problems(ep: "Episode") -> list[str]:
         for cid in seg.character_ids:
             try:
                 d = designation_of(ep.char(cid, seg))
-            except StopIteration:
+            except (StopIteration, StoryboardError):
                 continue
             for other, od in seen.items():
                 if d == od or d.startswith(od + " ") or od.startswith(d + " "):
@@ -1082,7 +1226,7 @@ def restated_look_problems(ep: "Episode") -> list[str]:
                         continue
                     try:
                         c = ep.char(cid, seg)
-                    except StopIteration:
+                    except (StopIteration, StoryboardError):
                         continue
                     own = set(_LOOK_WORD.findall(f"{c.identity_phrase} {c.short_phrase}".lower())) - _LOOK_STOP
                     if len(set(_LOOK_WORD.findall(m.group(2).lower())) & own) >= 2:
@@ -1185,7 +1329,7 @@ def validate_episode(ep: Episode) -> list[str]:
                             f"(a segment that opens a new scene may give a `stagings` entry instead)")
         if seg.continuity.strip().startswith(OBSERVED):
             if i == 0:
-                problems.append(f"segment {seg.id}: '{OBSERVED}' needs a previous segment")
+                problems.append(f"segment {seg.id}: '{OBSERVED}' needs a previous segment" + _across_episodes(ep))
             elif ep.segments[i - 1].scene_id != seg.scene_id:
                 problems.append(f"segment {seg.id}: WARN '{OBSERVED}' points at {ep.segments[i - 1].id}, which is a different scene")
         if seg.status not in ("planned", "generated", "accepted", "accepted_with_deviation", "rejected"):

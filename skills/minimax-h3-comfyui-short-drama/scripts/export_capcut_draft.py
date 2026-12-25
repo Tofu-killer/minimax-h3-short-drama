@@ -53,6 +53,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
+import titles as title_lib  # noqa: E402
 
 
 def _utf8_console() -> None:
@@ -150,6 +151,7 @@ def main():
     edl_path = Path(a.edl)
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
     fps, plan, total_frames = edl_lib.timeline(edl)
+    title_items, _title_notes = title_lib.resolve(edl, plan, fps, total_frames)
     if abs(fps - round(fps)) > 1e-6:
         print(f"NOTE: timeline is {fps:g} fps; the draft is created at {round(fps)} fps (剪映 drafts take whole numbers)")
     drafts = Path(a.drafts)
@@ -203,7 +205,7 @@ def main():
     shutil.rmtree(drafts / building, ignore_errors=True)
     script = lib.DraftFolder(str(drafts)).create_draft(building, W, H, fps=int(round(fps)), allow_replace=False)
     notes: list[str] = []
-    said: dict[str, list] = {"filled": [], "focused": [], "barred": [], "unknown_shape": [], "recorded": [], "muted": [], "unmuted": []}
+    said: dict[str, list] = {"filled": [], "focused": [], "barred": [], "unknown_shape": [], "recorded": [], "muted": [], "unmuted": [], "titles": []}
 
     def add_track(kind: str, track: str, mute: bool = False) -> None:
         ttype = getattr(lib.TrackType, kind)
@@ -275,6 +277,8 @@ def main():
             add_track("audio", "master_mix", mute=True)
         if not a.no_subtitles:
             add_track("text", "subtitle")
+        if title_items:
+            add_track("text", "titles")
 
         stem_i = 0
         for i, p in enumerate(plan):
@@ -402,6 +406,24 @@ def main():
                 script.add_segment(lib.TextSegment(text, lib.trange(st, en - st), style=style, clip_settings=place,
                                                    border=border), "subtitle")
                 cues += 1
+        if title_items:
+            # the mix draws these into the film; here they are editable text, sized against the subtitle (7.0 = its type)
+            lay = title_lib.layout(W, H)
+            rows = sorted(([int(round(t["start"] * SEC)), int(round(t["end"] * SEC)), t] for t in title_items), key=lambda r: r[0])
+            for x, y in zip(rows, rows[1:]):                           # segments on one track may not overlap
+                x[1] = min(x[1], y[0])
+            for st, en, t in rows:
+                en = min(en, total_us)
+                if en - st < 100_000:
+                    continue
+                type_px = lay[t["kind"]]
+                edge = {"top": 1.0 - (lay["top"] + 0.6 * type_px) / (H / 2.0), "center": 0.0,
+                        "bottom": -1.0 + (lay["bottom"] + 0.6 * type_px) / (H / 2.0)}[t["pos"]]
+                tstyle = lib.TextStyle(size=round(7.0 * type_px / (58 * lay["k"]), 1), color=(1.0, 1.0, 1.0), align=1)
+                script.add_segment(lib.TextSegment(t["text"] + (f"\n{t['sub']}" if t.get("sub") else ""), lib.trange(st, en - st),
+                                                   style=tstyle, clip_settings=lib.ClipSettings(transform_y=round(edge, 2)),
+                                                   border=lib.TextBorder(color=(0.06, 0.06, 0.06), width=30.0)), "titles")
+                said["titles"].append(t)
         return cues, untimed, where
 
     out_dir = drafts / name
@@ -450,6 +472,10 @@ def main():
         if small:
             print(f"  {len(small)} clip(s) are a few pixels off the canvas shape ({', '.join(sorted({f'{cw}x{ch}' for _i, cw, ch, _s in small}))}): "
                   f"enlarged by {(max(x[3] for x in small) - 1) * 100:.1f} % to fill it, as the mix crops them")
+    if said["titles"]:
+        print(f"  titles: {len(said['titles'])} text(s) on a track of their own (`titles`), editable there - type size and place "
+              f"follow what mix_episode.py draws, by the library's description; not opened in the editor here: compare the first "
+              f"one with the film")
     if said["barred"]:
         print(f"  {len(said['barred'])} clip(s) are another shape than the {W}x{H} canvas and are left whole, with bars (contain - "
               f"as the film was mixed, or as --fit asked)")
