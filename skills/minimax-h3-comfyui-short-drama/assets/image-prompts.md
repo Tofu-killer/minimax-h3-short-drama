@@ -131,6 +131,14 @@ Keep everything in Picture 1 exactly as it is: the same two people, their faces,
 text, watermark, caption, collage, split panels, extra person, extra fingers, waxy skin
 ```
 
+**封面 / 海报用的竖构图剧照**（不是首帧，不进分镜；`../references/publishing.md` §4）——和首帧同一条流程，两处不同：画布竖过来，用这条流程里编辑模型用过的竖尺寸 **1024×1536**（`--set 170:300.width=1024 --set 170:300.height=1536`，就是正面全身图那一档）；`image2` 给场景母版或它的一个裁切。字不画进图里——标题由 `make_cover.py` 加，所以给它留一块干净的地方：
+
+```text
+Keep exactly the same person as Picture 1: same face, hairstyle and clothes ({LOOK, verbatim}). The place is the one in Picture 2: same walls, furniture and light direction. New photo: a vertical poster-style film still from a {GENRE} drama, shot on Kodak Vision3 500T film with an anamorphic 50mm lens at f/2. {WHO} fills the lower two thirds of the frame, {waist-up / full figure}, {POSE, EXPRESSION, where the eyes go}. The upper third of the frame is calm and dark: {plain wall / night sky / deep shadow}. Exactly {N} people in the frame. {ONE LIGHT SOURCE, direction, color}.
+```
+
+漫剧把 `New photo:` 之后换成：`a vertical key visual of a 2D anime series, {STYLE LOCK}. {WHO} fills the lower two thirds of the frame, {POSE, EXPRESSION}. The upper third of the frame is calm and plain: {sky / wall / darkness}. Exactly {N} characters in the frame.` 负向和首帧用同一句（`--set "170:149.prompt=text, watermark, caption, …"`）。两个人就用 `qwen_edit2511_3ref`（两张脸 + 场景）。（这个模板是照首帧模板的写法定的，没有在真模型上为封面跑过——真实测试环境没了；命令的预览在没有服务器的情况下跑过，尺寸、输入图、提示词都被认出来。）
+
 ## 7. 换装 / 年龄子资产（编辑已冻结的单视图）
 
 _Qwen-Image-Edit-2511，Picture 1 = 已冻结的正面全身；侧 / 背再用 §2 从变体全身派生，每套变体也是一组单人单视图。分镜里在角色的 `variants` 下登记了变体（`outfit` = 下面的 `{NEW OUTFIT}`）之后，`plan_stills.py` 会照这一句写提示词、排命令_

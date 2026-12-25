@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Check this machine can run the skill's QC and post-production scripts - no GPU, no models, a minute or two.
+"""Check this machine can run the skill's QC and post-production scripts - no GPU, no models, some minutes.
+
+(About seven minutes on a four-core machine; a line is printed as each step ends, so a long run is not a stuck one.)
 
     python selfcheck.py                # everything that needs only ffmpeg
     python selfcheck.py --keep work    # keep the generated files to look at
@@ -632,6 +634,22 @@ def case_vertical(root: Path, url: str) -> list[str]:
                 or not text_y or any(y is None or not -0.65 < y < -0.3 for y in text_y) or "not opened in the editor" not in out.stdout or "moved by focus_x" not in out.stdout:
             notes.append(f"the editor draft of the tall list: exit {out.returncode}, clips {clips} (enlarged by {grow:.4f}, focus_x 0.8 on the "
                          f"first), subtitles at y {text_y}: {(out.stderr.strip() or out.stdout.strip())[-300:]}")
+        # a title on the tall list: the film centres it between side margins that differ on an upright frame (8 % left,
+        # 13 % right - the buttons), so it stands left of the middle; the draft's text is shifted the same way
+        kept_list = tall.read_bytes()
+        run([py, str(HERE / "add_titles.py"), "edit/ep01_9x16.edl.json", "--title", "霜刃"], root)
+        out = run([py, str(HERE / "export_capcut_draft.py"), "edit/ep01_9x16.edl.json", "--drafts", "drafts", "--name", "ep01_9x16_t"], root)
+        try:
+            draft = json.loads((root / "drafts/ep01_9x16_t/draft_content.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            draft = {}
+        title_x = [(s.get("clip") or {}).get("transform", {}).get("x") for tr in draft.get("tracks") or []
+                   if tr.get("name") == "titles" for s in tr["segments"]]
+        if out.returncode != 0 or title_x != [-0.05] or "shifted 2.5 % to the left" not in out.stdout:
+            notes.append(f"a title in the editor draft of the tall list: exit {out.returncode}, transform x {title_x} (the film "
+                         f"draws it 2.5 % left of the middle = -0.05): "
+                         f"{[ln.strip()[:200] for ln in out.stdout.splitlines() if 'titles:' in ln][:1]}")
+        tall.write_bytes(kept_list)                              # the rest of this case goes on with the list as it was
     # a second pass of a portrait take with the workflow's own landscape target is not queued
     turn = [py, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va_refine.api.json"), "--media", "prompts/ep01/s01.media.json",
             "--out", "takes/ep01/s01", "--tag", "s01_tall_refine", "--seed", "1002", "--server", url, "--no-preflight", "--dry-run",
@@ -1770,6 +1788,51 @@ def case_free_cut(root: Path) -> list[str]:
     if "edit/ep01_trailer.edl.json is a free cut: 2 entries (s02, s02_b)" not in seen or "timed for this cut" not in seen \
             or "final/ep01_trailer.mp4 belongs to this cut" not in seen or "lines without a time" in seen:
         notes.append(f"the overview of a free cut: {seen.strip()[-420:]}")
+    # the segment the trailer leaves out is not open work, and make_edl.py - which never builds a free cut again - is
+    # not proposed for it: a trailer could never reach "N of N" otherwise
+    last = seen.strip().splitlines()[-1] if seen.strip() else ""
+    score = next((ln for ln in seen.splitlines() if ln.strip().startswith("music")), "")
+    if "not in this cut" not in seen or "put it into the edit" in seen or "open:" in last \
+            or "2 of 2 segment(s) need nothing more" not in last \
+            or "The cut is 2.5 s" not in score or "--out audio/ep01_trailer --tag score" not in score:
+        notes.append(f"the overview of a free cut that leaves s01 out: s01 is "
+                     f"{'named as not in this cut' if 'not in this cut' in seen else 'NOT named as left out'}, make_edl.py is "
+                     f"{'PROPOSED' if 'put it into the edit' in seen else 'not proposed'}: {last[:200]!r}; the score for this "
+                     f"cut (2.5 s, its own folder): {score.strip()[:160]!r}")
+    # a recording on the line: laid where the line is spoken (the first entry); the entry that does not hold the line is
+    # mixed without it - a note, not a refusal - and the editor draft counts that line apart from lines nobody timed
+    (root / "audio").mkdir(exist_ok=True)
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1250:sample_rate=48000:duration=0.6", "-af",
+         "volume=0.5", "audio/trailer_line.wav"], root)
+    cut = json.loads(cut_path.read_text(encoding="utf-8"))
+    for s in cut["segments"]:
+        s["lines"][0]["audio"] = "audio/trailer_line.wav"
+    cut_path.write_text(json.dumps(cut, ensure_ascii=False, indent=1), encoding="utf-8")
+    dub = run([py, str(HERE / "mix_episode.py"), "edit/ep01_trailer.edl.json", "--ass", "subs/ep01_trailer.ass", "--preset",
+               "ultrafast", "--out", "final/ep01_trailer.mp4"], root)
+    told = dub.stdout + dub.stderr
+    if dub.returncode != 0 or "s02_b: the line" not in told or "is not spoken in the part of the clip this entry shows" not in told \
+            or "is not laid here" not in told or "has a recording (audio/trailer_line.wav) but no time" in told:
+        notes.append(f"a recorded line in a free cut, one entry of which does not hold the line: exit {dub.returncode}: "
+                     f"{told.strip()[-300:]}")
+    if importlib.util.find_spec("pyJianYingDraft"):
+        (root / "drafts_trailer").mkdir(exist_ok=True)
+        out = run([py, str(HERE / "export_capcut_draft.py"), "edit/ep01_trailer.edl.json", "--drafts", "drafts_trailer"], root)
+        if out.returncode != 0 or "1 line(s) are not spoken in the part of the clip this cut shows" not in out.stdout \
+                or "run retime_subtitles.py first" in out.stdout:
+            notes.append(f"the editor draft of a free cut with a line that is cut away: exit {out.returncode}: "
+                         f"{(out.stderr.strip() or out.stdout.strip())[-300:]}")
+    # a line taken out of an entry by hand is the maker's choice in a free cut: a note, and no advice to run make_edl.py
+    cut = json.loads(cut_path.read_text(encoding="utf-8"))
+    cut["segments"][1]["lines"] = []
+    cut_path.write_text(json.dumps(cut, ensure_ascii=False, indent=1), encoding="utf-8")
+    bare = run([py, str(HERE / "retime_subtitles.py"), "edit/ep01_trailer.edl.json", "--out", "subs/ep01_trailer", "--aligner", "units",
+                "--units-dir", "units_trailer"], root)
+    about = [ln for ln in bare.stdout.splitlines() if "s02_b:" in ln and "the storyboard has" in ln]
+    if bare.returncode != 0 or not about or not about[0].startswith("note") or "the maker's choice" not in about[0] \
+            or "make_edl.py" in about[0]:
+        notes.append(f"a line taken out of an entry of a free cut by hand: exit {bare.returncode}: "
+                     f"{(about[0] if about else bare.stdout.strip())[-300:]}")
     # the episode's own list and film are untouched by all of it
     seen = run([py, str(HERE / "project_status.py"), "episodes/ep01.json"], root).stdout
     if "2 of 2 segment(s) in edit/ep01.edl.json" not in seen or "final/ep01.mp4 belongs to this cut" not in seen \
@@ -1867,6 +1930,21 @@ def case_english(root: Path) -> list[str]:
             or (root / "subs/ep01.en.srt").exists():
         notes.append(f"a line worded by hand in the edit list: {(hand.stderr.strip() or hand.stdout.strip())[-300:]}; the English "
                      f".srt of the run before {'is still there' if (root / 'subs/ep01.en.srt').exists() else 'was removed'}")
+    # ... beside a line that has its English text: the list of lines without one says for each WHERE to write it - a line
+    # worded by hand gets nothing from the storyboard, so "write it into the storyboard" was the wrong advice for it
+    ep = json.loads(ep_path.read_text(encoding="utf-8"))
+    ep["segments"][1]["shots"][0]["dialogue"].append({"speaker": "hero", "language": "Chinese", "text": "走吧", "en": "Let us go."})
+    ep_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+    edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    edl["segments"][1]["lines"].append({"speaker": "hero", "name": "Hero", "text": "走吧", "shot": 1, "start": 2.9, "end": 3.4,
+                                        "locked": True})
+    edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+    two = run(sub, root)
+    lacking = next((ln for ln in two.stdout.splitlines() if "have no `en` text" in ln), "")
+    if two.returncode != 0 or "开始罢" not in lacking or "write \"en\" on that line in the edit list" not in lacking \
+            or "in the storyboard (shots[].dialogue[].en)" in lacking \
+            or "Let us go." not in ((root / "subs/ep01.en.srt").read_text(encoding="utf-8") if (root / "subs/ep01.en.srt").is_file() else ""):
+        notes.append(f"a line worded by hand beside a line with English text: exit {two.returncode}: {lacking.strip()[:300]!r}")
     return notes
 
 
@@ -1901,6 +1979,29 @@ def case_cover(root: Path) -> list[str]:
             or none.returncode != 1 or "give one source" not in none.stderr:
         notes.append(f"a frame from final/: exit {final.returncode} ({final.stdout.strip()[-120:]}); --at past the end: exit "
                      f"{late.returncode}; no source: exit {none.returncode}")
+    # the size can be chosen (the page that asks for 3840x2160 is quoted in the documents); a cover that is there is
+    # written over and that is said; a picture of the cover's own shape that is merely small is told so - not that a
+    # still "made in this shape" would be sharper; a size that is no size is refused
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=540x960", "-frames:v", "1", "covers/small_9x16.png"], root)
+    big = run(cover + ["--from", clip, "--at", "1.0", "--out", "covers/ep01", "--shapes", "16x9", "--short-side", "2160"], root)
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+             "covers/ep01_16x9.jpg"], root)
+    small = run(cover + ["--image", "covers/small_9x16.png", "--out", "covers/small", "--shapes", "9x16"], root)
+    odd = run(cover + ["--from", clip, "--out", "covers/odd", "--short-side", "99"], root)
+    if big.returncode != 0 or r.stdout.strip() != "3840x2160" or "(it was there: written over)" not in big.stdout \
+            or "(it was there: written over)" in made.stdout or small.returncode != 0 \
+            or "the picture has this shape and is smaller than the cover" not in small.stdout \
+            or "a still made in this shape is sharper" in small.stdout or "a still made in this shape is sharper" not in made.stdout \
+            or odd.returncode != 1 or "--short-side 99" not in odd.stderr or list((root / "covers").glob("odd_*")):
+        notes.append(f"--short-side 2160 over a cover that was there: exit {big.returncode}, {r.stdout.strip()}, "
+                     f"{big.stdout.strip()[:160]!r}; a small picture of the cover's shape: {small.stdout.strip()[:200]!r}; "
+                     f"--short-side 99: exit {odd.returncode}")
+    # a font that is not installed: the renderer would take another one without a word - the cover tool says so
+    font = run(cover + ["--from", clip, "--at", "1.0", "--title", "霜刃", "--font", "No Such Font H3", "--out", "covers/font",
+                        "--shapes", "16x9"], root)
+    if font.returncode != 0 or ("font \"No Such Font H3\" is not installed" not in font.stdout
+                                and "no font with Chinese glyphs was found" not in font.stdout):
+        notes.append(f"a cover in a font that is not installed: exit {font.returncode}: {font.stdout.strip()[:260]!r}")
     return notes
 
 
@@ -2122,6 +2223,14 @@ def case_broken_storyboard(root: Path) -> list[str]:
               "segment s01: unknown scene_id nowhere", 2),
              ("unknown_prop", lambda e: e["segments"][0].__setitem__("prop_ids", ["sword"]),
               "segment s01: unknown prop_id sword", 2),
+             # three more of the same kind: one picture written as a list of pictures, the stagings as one object, a voice
+             # sample that is no text - each used to end in a traceback in the validator or in the tool behind it
+             ("frame_list", lambda e: e["segments"][0].__setitem__("first_frame", ["bible/a.png"]),
+              "segment s01: \"first_frame\" is one file path (a text in quotes), found list", 2),
+             ("stagings_object", lambda e: e.__setitem__("stagings", {"scene_id": "room", "segment": "s01"}),
+              "episode: \"stagings\" is a list of objects", 2),
+             ("voice_list", lambda e: e["characters"][0].__setitem__("voice_reference", ["audio/hero.wav"]),
+              "character hero: \"voice_reference\" is text, found list", 2),
              ("no_segments", lambda e: e.__setitem__("segments", []), "episode: no segments yet", 0))
     for name, change, said, status_code in slips:
         v, s = broken(name, change)
@@ -2291,6 +2400,48 @@ def case_next_episode(root: Path) -> list[str]:
     if "is a frame picture of" in same.stdout + own.stdout:
         notes.append(f"a frame picture shared on purpose (the same prompt) / named for this episode: "
                      f"{[ln for ln in (same.stdout + own.stdout).splitlines() if 'is a frame picture of' in ln][:2]}")
+    # the opening positions of the earlier episode are bound to ITS segments: they stay behind and that is said - carried
+    # over, the staging of that episode's s02 would have gone into this episode's s02 without a word. (Bound to a
+    # segment that goes on from the one before it, a staging is two statements about one moment: the validator says so.)
+    staged = json.loads(was.decode("utf-8"))
+    staged["stagings"] = [{"scene_id": "room", "segment": "s02",
+                           "places": [{"character": "hero", "at": "by the window", "side": "left", "posture": "stands"}]}]
+    (root / "episodes/ep01s.json").write_text(json.dumps(staged, ensure_ascii=False, indent=1), encoding="utf-8")
+    left = run([py, str(HERE / "new_episode.py"), "episodes/ep01s.json", "--out", "episodes/ep02s.json"], root)
+    got = json.loads((root / "episodes/ep02s.json").read_text(encoding="utf-8")) if (root / "episodes/ep02s.json").is_file() else {}
+    held = run([py, str(HERE / "validate_episode.py"), "episodes/ep01s.json"], root)
+    if left.returncode != 0 or not got or "stagings" in got or got.get("characters") != staged["characters"] \
+            or "not carried: the 1 staging(s) of ep01s.json (room / s02)" not in left.stdout \
+            or "s02 goes on from s01 in the same scene" not in held.stdout:
+        notes.append(f"an earlier episode with a staging: exit {left.returncode}, the new storyboard "
+                     f"{'CARRIES' if 'stagings' in got else 'has no'} stagings: {left.stdout.strip()[:260]!r}; the validator on a "
+                     f"staging bound to a segment that goes on from the one before: {held.stdout.strip()[-260:]!r}")
+    # a take of the earlier episode is not a take of this one, though both have a segment s01: refused, nothing written
+    theirs_take = json.loads(was.decode("utf-8"))["segments"][0]["accepted_take"]["path"]
+    kept = next_path.read_bytes()
+    wrong = run([py, str(HERE / "observe_take.py"), theirs_take, "--episode", "episodes/ep02.json", "--segment", "s01",
+                 "--as-planned"], root)
+    if wrong.returncode != 1 or "it is a take of another storyboard" not in wrong.stderr + wrong.stdout \
+            or next_path.read_bytes() != kept:
+        notes.append(f"a take of the earlier episode given as a take of this one (both count from s01): exit {wrong.returncode}, "
+                     f"the storyboard {'as it was' if next_path.read_bytes() == kept else 'CHANGED'}: "
+                     f"{(wrong.stderr.strip() or wrong.stdout.strip())[-260:]}")
+    # a file of the other kind ends in one line that says which file was meant, and nothing is written
+    board_was = first_path.read_bytes()
+    as_board = run([py, str(HERE / "new_episode.py"), "edit/ep01.edl.json", "--out", "episodes/from_edl.json"], root)
+    as_list = run([py, str(HERE / "add_titles.py"), "episodes/ep01.json", "--title", "X"], root)
+    if as_board.returncode == 0 or "is not a storyboard" not in as_board.stderr or "Traceback" in as_board.stderr \
+            or (root / "episodes/from_edl.json").exists() or as_list.returncode == 0 \
+            or "is not an edit list" not in as_list.stderr or "Traceback" in as_list.stderr or first_path.read_bytes() != board_was:
+        notes.append(f"an edit list given to new_episode.py: exit {as_board.returncode}, {as_board.stderr.strip()[-160:]!r}; a "
+                     f"storyboard given to add_titles.py: exit {as_list.returncode}, {as_list.stderr.strip()[-160:]!r}, the "
+                     f"storyboard {'as it was' if first_path.read_bytes() == board_was else 'CHANGED'}")
+    # a name with a space in it: the commands printed for the next steps can be run as they stand
+    spaced = run(new + ["--out", "episodes/ep 02.json"], root)
+    if spaced.returncode != 0 or 'validate_episode.py "episodes/ep 02.json"' not in spaced.stdout \
+            or '--out "prompts/ep 02"' not in spaced.stdout or '--check "episodes/ep 02.json"' not in spaced.stdout:
+        notes.append(f"a storyboard name with a space: exit {spaced.returncode}, the printed commands "
+                     f"{[ln.strip()[:160] for ln in spaced.stdout.splitlines() if 'ep 02' in ln][-2:]}")
     return notes
 
 
@@ -2494,11 +2645,27 @@ def case_texts_that_meet(root: Path) -> list[str]:
         seg["in_frame"], seg["out_frame"] = a, b
         edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    # the defaults collide: a title shows from 0.6 to 3.0 s, a caption on the first segment from 0 to 2 s
-    run(add + ["--title", "霜刃", "--sub", "第 1 集", "--caption", "s01", "三年前"], root)
+    # the defaults collide: a title shows from 0.6 to 3.0 s, a caption on the first segment from 0 to 2 s. (They are set
+    # in a font this machine does not have: the renderer takes another one without a word, so the tools say it.)
+    named = run(add + ["--title", "霜刃", "--sub", "第 1 集", "--caption", "s01", "三年前", "--font", "No Such Font H3"], root)
+    run(sub, root)
+    mixed = run(mix, root)
+    missing = ("title font \"No Such Font H3\" is not installed", "no font with Chinese glyphs was found")
+    if not any(m in named.stdout for m in missing) or not any(m in mixed.stdout + mixed.stderr for m in missing):
+        notes.append(f"titles in a font that is not installed: add_titles.py "
+                     f"{[ln.strip()[:140] for ln in named.stdout.splitlines() if ln.startswith('WARN')]}, mix_episode.py "
+                     f"{[ln.strip()[:140] for ln in (mixed.stdout + mixed.stderr).splitlines() if 'font' in ln][:2]}")
+    # one --time cannot be the time of a title (seconds of the film) and of a caption (seconds of its segment): refused,
+    # nothing written - it used to go to the title alone, the caption keeping 0 to 2 s. --pos is said on each text it moves
+    held = edl_path.read_bytes()
+    both = run(add + ["--title", "霜刃", "--caption", "s02", "三年后", "--time", "0,4"], root)
+    low = run(add + ["--caption", "s02", "三年后", "--time", "0.5,1.5", "--pos", "bottom", "--dry-run"], root)
+    if both.returncode == 0 or "--time with --title and --caption in one run" not in both.stderr or edl_path.read_bytes() != held \
+            or "shows from 0.5 to 1.5 s of s02, placed at the bottom" not in low.stdout:
+        notes.append(f"--time with a title and a caption in one run: exit {both.returncode}, the edit list "
+                     f"{'as it was' if edl_path.read_bytes() == held else 'CHANGED'}: {both.stderr.strip()[:120]!r}; a caption with "
+                     f"--time and --pos: {[ln.strip()[:120] for ln in low.stdout.splitlines() if '三年后' in ln][:1]}")
     if importlib.util.find_spec("pyJianYingDraft"):
-        run(sub, root)
-        run(mix, root)
         (root / "drafts").mkdir(exist_ok=True)
         out = run([py, str(HERE / "export_capcut_draft.py"), "edit/ep01.edl.json", "--drafts", "drafts", "--report",
                    "final/ep01.mix.report.json", "--overwrite"], root)
@@ -2513,6 +2680,13 @@ def case_texts_that_meet(root: Path) -> list[str]:
             notes.append(f"a title and a caption at the same time in the editor draft: exit {out.returncode}, text tracks {spans} "
                          f"(the film shows the caption for 2 s and the title for 2.4 s): "
                          f"{[ln.strip()[:150] for ln in out.stdout.splitlines() if 'titles:' in ln]}")
+        # the draft carries the titles as texts of its own: a title changed afterwards leaves it behind, like the film
+        status = [py, str(HERE / "project_status.py"), "episodes/ep01.json"]
+        fresh = next((ln for ln in run(status, root).stdout.splitlines() if ln.strip().startswith("export")), "")
+        run(add + ["--title", "霜刃二"], root)
+        behind = next((ln for ln in run(status, root).stdout.splitlines() if ln.strip().startswith("export")), "")
+        if "made from this cut" not in fresh or "a title (its words, time, place or font) changed since it was exported" not in behind:
+            notes.append(f"the editor draft after a title was changed: before {fresh.strip()[:120]!r}, after {behind.strip()[:200]!r}")
     # a title in Latin letters: broken between words, never inside one that fits; its second line is wrapped too
     edl_path.write_bytes(base)
     sys.path.insert(0, str(HERE / "h3lib"))

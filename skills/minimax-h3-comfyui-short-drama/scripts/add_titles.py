@@ -123,8 +123,10 @@ def main():
     ap.add_argument("--end-card", metavar="TEXT", help="a card after the last picture")
     ap.add_argument("--card-after", nargs=2, action="append", metavar=("SEGMENT", "TEXT"), default=[],
                     help="a card between this segment and the next; may be given several times")
-    ap.add_argument("--time", metavar="START,END", help="when --title / --caption show, in seconds from the start of the film / "
-                                                        "of the segment (default 0.6,3.0 for the title, 0,2 for a caption)")
+    ap.add_argument("--time", metavar="START,END", help="when the --title shows, in seconds from the start of the film, or when "
+                                                        "the --caption(s) of this run show, in seconds from the start of their "
+                                                        "segment (default 0.6,3.0 for the title, 0,2 for a caption). One of the "
+                                                        "two per run: with --title and --caption together it is refused")
     ap.add_argument("--seconds", type=float, default=2.0, help="length of a card (default %(default)s)")
     ap.add_argument("--background", choices=["black", "freeze"], default="black",
                     help="what a card shows behind its text: black, or the last frame of the segment before it, held")
@@ -199,6 +201,14 @@ def main():
             said.append(f"removed title {n} (\"{gone.get('text')}\")")
 
     # ---- the title -----------------------------------------------------------------------------------------------
+    if a.time and a.title and a.caption:
+        # a title counts from the start of the film, a caption from the start of its segment: one --time cannot be both,
+        # and giving it to the title alone left the caption at 0 to 2 s without a word
+        die("--time with --title and --caption in one run: it is the time of one of them. Run it once for the title "
+            "(--title ... --time START,END, in seconds of the film) and once for the caption (--caption SEGMENT TEXT "
+            "--time START,END, in seconds from the start of that segment); a run without --time gives each its usual "
+            "time (title 0.6 to 3 s, caption 0 to 2 s)")
+    placed = f", placed at the {a.pos}" if a.pos else ""       # --pos is for every text of the run: say it on each
     if a.title:
         s0, s1 = pair(a.time, "--time") if a.time else (0.6, 3.0)
         new = {"kind": "title", "text": a.title, **({"sub": a.sub} if a.sub else {}), "at": "start", "start": s0, "end": s1,
@@ -207,13 +217,13 @@ def main():
         for t in had:
             titles.remove(t)
         titles.insert(0, new)
-        said.append((f"the title \"{a.title}\"" + (f" / \"{a.sub}\"" if a.sub else "") + f" shows from {s0:g} to {s1:g} s of the film")
+        said.append((f"the title \"{a.title}\"" + (f" / \"{a.sub}\"" if a.sub else "") + f" shows from {s0:g} to {s1:g} s of the film{placed}")
                     + (f" (it replaces \"{had[0].get('text')}\")" if had else ""))
 
     # ---- captions ------------------------------------------------------------------------------------------------
     for sid, text in a.caption:
         need_segment(sid, "--caption")
-        s0, s1 = pair(a.time, "--time") if a.time and not a.title else (0.0, 2.0)
+        s0, s1 = pair(a.time, "--time") if a.time else (0.0, 2.0)
         new = {"kind": "caption", "text": text, "at": sid, "start": s0, "end": s1, **({"pos": a.pos} if a.pos else {})}
         had = [t for t in titles if t.get("kind") == "caption" and str(t.get("at")) == sid]
         for t in had:
@@ -221,7 +231,7 @@ def main():
         titles.append(new)
         entry = next(s for s in segments if str(s.get("id")) == sid)
         long = edl_lib.seg_times(entry, fps)["frames"] / fps          # a caption ends with its entry
-        said.append(f"the caption \"{text}\" shows from {s0:g} to {min(s1, long):g} s of {sid}"
+        said.append(f"the caption \"{text}\" shows from {s0:g} to {min(s1, long):g} s of {sid}{placed}"
                     + (f" ({sid} is {long:g} s long: a caption ends with its entry - asked for was {s1:g} s)" if s1 > long + 1e-6 else "")
                     + (f" (it replaces \"{had[0].get('text')}\")" if had else ""))
 
@@ -276,12 +286,16 @@ def main():
         length = frames / fps
         titles.append({"kind": "card", "text": text, "at": cid, "start": round(min(0.25, length / 4), 3),
                        "end": round(length - min(0.15, length / 8), 3), **({"pos": a.pos} if a.pos else {})})
-        said.append(f"the card \"{text}\" ({length:g} s, {a.background}) stands after {after}: entry {cid}, clip {dest.as_posix()}"
+        said.append(f"the card \"{text}\" ({length:g} s, {a.background}) stands after {after}: entry {cid}, clip {dest.as_posix()}{placed}"
                     + (" - it replaces the card that was there" if had_entry is not None else ""))
 
     if a.font:
         edl["title_style"] = {**title_lib.style(edl), "font": a.font}
         said.append(f"the titles of this edit list are set in {a.font}")
+    import signals
+    words = "".join(str(t_.get("text") or "") + str(t_.get("sub") or "") for t_ in titles)
+    asked = title_lib.style(edl).get("font")
+    font_note = signals.subtitle_font_note(str(asked), signals.has_cjk(words), "title") if asked and titles else None
     if titles or "titles" in edl:
         edl["titles"] = titles
 
@@ -302,6 +316,8 @@ def main():
                   + ("" if Path(edl_lib.resolve(edl_path, p["seg"].get("video") or "")).is_file() else "  <- NOT ON DISK: add the card again"))
     for w in problems:
         print(f"WARN  {w}")
+    if font_note:                                # the film would be set in some other font, and nobody would be told
+        print(f"WARN  {font_note}")
     for t in items:                                          # a line too long for the frame is broken - say so once
         main, sub = title_lib.rows(t, W, H)
         if main > 1:

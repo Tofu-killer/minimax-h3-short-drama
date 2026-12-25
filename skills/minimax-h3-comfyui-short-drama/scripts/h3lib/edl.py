@@ -308,8 +308,10 @@ def note_export(edl: dict, edl_path, kind: str, target: str) -> None:
         rec = _json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         rec = {}
+    import titles as _titles
     rec[kind] = {"path": str(target), "at": round(_time.time(), 1), "cut_signature": cut_signature(edl),
-                 "clips_signature": clips_signature(edl, edl_path), "sound_signature": sound_signature(edl, edl_path)}
+                 "clips_signature": clips_signature(edl, edl_path), "sound_signature": sound_signature(edl, edl_path),
+                 "titles_signature": _titles.signature(edl)}     # an editor project carries the titles as texts of its own
     try:
         f.write_text(_json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
     except OSError:
@@ -319,6 +321,7 @@ def note_export(edl: dict, edl_path, kind: str, target: str) -> None:
 def exports_state(edl: dict, edl_path) -> list[tuple[str, str, str]]:
     """[(kind, path, '' or why it is out of date)] for the exports recorded beside the edit list."""
     import json as _json
+    import titles as _titles
     try:
         rec = _json.loads(exports_file(edl_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -334,6 +337,9 @@ def exports_state(edl: dict, edl_path) -> list[tuple[str, str, str]]:
             why = "a clip was replaced under the same name since it was exported"
         elif e.get("sound_signature") and e["sound_signature"] != sound_signature(edl, edl_path):
             why = "the music, a level or the time of a line changed since it was exported"
+        elif e.get("titles_signature") is not None and e["titles_signature"] != _titles.signature(edl):
+            # absent in a record written before titles were noted: nothing can be said about those
+            why = "a title (its words, time, place or font) changed since it was exported - it still shows the old ones"
         out.append((kind, str(e.get("path") or ""), why))
     return out
 

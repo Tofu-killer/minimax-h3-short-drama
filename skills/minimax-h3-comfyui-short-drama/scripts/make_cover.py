@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """A cover picture with the title on it, in the shapes the platforms ask for - from a frame of a clip or from a still.
 
-    python make_cover.py --from takes/ep01/s03/s03_refine_1001/refined.mp4 --at 2.5 --title "霜刃" --sub "第 1 集" --out covers/ep01
+    python make_cover.py --from takes/ep01/s03/s03_refine_1001/h3_ref2va_refine_00001_.mp4 --at 2.5 --title "霜刃" --sub "第 1 集" --out covers/ep01
     python make_cover.py --image bible/key_art.png --title "霜刃" --out covers/series --shapes 16x9,9x16,3x4
 
+(The clip is the one the film uses for that segment: its name is the "video" of the segment's entry in the edit list.)
+
 Writes <out>_16x9.jpg (1920x1080) and <out>_9x16.jpg (1080x1920) unless --shapes names others (also 3x4 = 1080x1440,
-4x3 = 1440x1080, 1x1 = 1080x1080). Each is cut from the middle of the picture so that it fills the shape; --focus-x /
---focus-y keep another part (0 = the left / top edge, 1 = the right / bottom edge). The title uses the type of
-add_titles.py, larger (a cover is read at the size of a thumbnail), and sits at the top unless --pos says otherwise; in
-an upright shape it keeps clear of what a phone platform draws over the picture.
+4x3 = 1440x1080, 1x1 = 1080x1080); --short-side 2160 writes them twice as large (3840x2160, 2160x3840 ...), which is
+worth it for a still of that size and adds nothing to a frame of a 1080p clip. Each is cut from the middle of the
+picture so that it fills the shape; --focus-x / --focus-y keep another part (0 = the left / top edge, 1 = the right /
+bottom edge). The title uses the type of add_titles.py, larger (a cover is read at the size of a thumbnail), and sits
+at the top unless --pos says otherwise; in an upright shape it keeps clear of what a phone platform draws over the
+picture. A cover that is already there is written over (the script says so).
 
 Take the frame from a CLIP (a take, or its second pass) - the finished film has subtitles and titles burned in, and
 they would be part of the cover. A cover cut from a picture of another shape shows only part of it, enlarged: the
-script says how much. A still made for the cover in its own shape (references/image-stage.md) is sharper.
+script says how much. A still made for the cover in its own shape (references/publishing.md section 4) is sharper.
 
 Needs ffmpeg and ffprobe on PATH. Standard library only.
 """
@@ -30,7 +34,14 @@ sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import titles as title_lib  # noqa: E402
 from guard import run as _guarded  # noqa: E402   a wrong path ends in one line, not in a traceback
 
-SHAPES = {"16x9": (1920, 1080), "9x16": (1080, 1920), "3x4": (1080, 1440), "4x3": (1440, 1080), "1x1": (1080, 1080)}
+SHAPES = {"16x9": (16, 9), "9x16": (9, 16), "3x4": (3, 4), "4x3": (4, 3), "1x1": (1, 1)}
+
+
+def size_of(shape: str, short: int) -> tuple[int, int]:
+    """(width, height) of a shape whose short side is `short` pixels: 16x9 at 1080 = 1920x1080."""
+    a, b = SHAPES[shape]
+    long = int(round(short * max(a, b) / min(a, b) / 2)) * 2
+    return (long, short) if a >= b else (short, long)
 TYPE_SCALE = 1.45
 
 
@@ -69,6 +80,9 @@ def main():
     ap.add_argument("--title", metavar="TEXT", help="the title on the cover (without it the pictures are cut and nothing is drawn)")
     ap.add_argument("--sub", metavar="TEXT", help="a smaller second line under --title")
     ap.add_argument("--shapes", default="16x9,9x16", help=f"which shapes to write, of {', '.join(SHAPES)} (default %(default)s)")
+    ap.add_argument("--short-side", type=int, default=1080, metavar="PIXELS",
+                    help="the short side of every cover (default %(default)s: 1920x1080, 1080x1920 ...); 2160 writes 3840x2160 / "
+                         "2160x3840 - for a still of that size; a frame of a 1080p clip only gets enlarged")
     ap.add_argument("--pos", choices=title_lib.POSITIONS, default="top", help="where the title sits (default %(default)s)")
     ap.add_argument("--focus-x", type=float, default=0.5, help="which part stays when the sides are cut: 0 left .. 1 right (default 0.5)")
     ap.add_argument("--focus-y", type=float, default=0.5, help="which part stays when top and bottom are cut: 0 top .. 1 bottom (default 0.5)")
@@ -86,6 +100,9 @@ def main():
             die(f"{name} {v:g}: a number from 0 to 1")
     if not 0 <= a.dim < 1:
         die(f"--dim {a.dim:g}: a number from 0 (the picture as it is) to below 1")
+    if not 360 <= a.short_side <= 4320 or a.short_side % 2:
+        die(f"--short-side {a.short_side}: an even number of pixels from 360 to 4320 (1080 = 1920x1080 and 1080x1920; 2160 = "
+            f"3840x2160 and 2160x3840)")
     shapes = [s.strip().lower() for s in a.shapes.split(",") if s.strip()]
     bad = [s for s in shapes if s not in SHAPES]
     if bad or not shapes:
@@ -120,9 +137,14 @@ def main():
         out = Path(a.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         font = a.font or title_lib.default_font()
+        if a.font and a.title:                   # a cover set in some other font than the one asked for: say so
+            import signals
+            note = signals.subtitle_font_note(a.font, signals.has_cjk(a.title + (a.sub or "")), "title")
+            if note:
+                print(f"WARN  {note}")
         print(f"source: {src}" + (f" at {a.at:g} s" if a.clip else "") + f", {sw}x{sh}")
         for shape in shapes:
-            w, h = SHAPES[shape]
+            w, h = size_of(shape, a.short_side)
             grow = max(w / sw, h / sh)
             kept = min(1.0, (w / h) / (sw / sh)) if sw / sh > w / h else min(1.0, (sw / sh) / (w / h))
             vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,"
@@ -141,14 +163,19 @@ def main():
                         ([f"the title is drawn on {main} lines (broken {'between words' if ' ' in item['text'] else 'between characters'})"]
                          if main > 1 else []) + ([f"the second line on {sub} lines"] if sub > 1 else [])))
             dest = Path(f"{out}_{shape}.{'png' if a.png else 'jpg'}")
+            was_there = dest.is_file()
             run(["ffmpeg", "-v", "error", "-y", "-i", "still.png", "-vf", vf, "-frames:v", "1", *([] if a.png else ["-q:v", "2"]),
                  str(dest.resolve())], f"writing {dest}", cwd=tmp)
-            said = f"wrote {dest}  {w}x{h}"
+            said = f"wrote {dest}  {w}x{h}" + (" (it was there: written over)" if was_there else "")
             if kept < 0.98:
                 side = "width" if sw / sh > w / h else "height"
                 said += f" - shows {kept * 100:.0f} % of the picture's {side}"
-            if grow > 1.15:
-                said += f", enlarged {grow:.2f}x (a still made in this shape is sharper)"
+            if grow > 1.15:                      # what would be sharper: a picture of this shape, or simply a larger one
+                said += f"{',' if kept < 0.98 else ' -'} enlarged {grow:.2f}x " + (
+                    "(a still made in this shape is sharper)" if kept < 0.98 else
+                    "(the picture has this shape and is smaller than the cover: a larger one"
+                    + (" - the second pass of this take, when it has one -" if a.clip else "") + " is sharper"
+                    + (", or --short-side 1080" if a.short_side > 1080 and max(size_of(shape, 1080)[0] / sw, size_of(shape, 1080)[1] / sh) <= 1.15 else "") + ")")
             print(said)
     for line in broken:
         print(f"note  {line} - look at the picture: a cover is read small, and a shorter text (or the title alone) reads better")
@@ -156,7 +183,9 @@ def main():
         print("note: the frame comes from a file under final/ - a finished film carries its subtitles and titles in the picture, and "
               "they are part of this cover now. A take's own clip is clean.")
     print("upload sizes change: check the platform's page. Read on 2026-12-25 - YouTube: 16:9 for videos, 9:16 for Shorts, JPG or PNG, "
-          "a custom picture at least 640 px wide (videos) or 640 px high (Shorts), a verified account needed; cover sizes of 抖音 / B 站 were not found in an official text - their upload pages crop what they are given.")
+          "a custom picture at least 640 px wide (videos) or 640 px high (Shorts), 3840x2160 / 2160x3840 recommended (--short-side 2160 "
+          "writes that size; it is sharper only when the source is that large), a verified account needed; cover sizes of 抖音 / B 站 "
+          "were not found in an official text - their upload pages crop what they are given.")
 
 
 if __name__ == "__main__":

@@ -5,9 +5,12 @@
     python new_episode.py episodes/ep01.json --check episodes/ep02.json
 
 The first form writes a storyboard for the next episode that carries what a series shares - `ratio`, `style`, every
-character, scene, prop and staging exactly as the earlier episode has them (identity phrases, reference pictures, voice
+character, scene and prop exactly as the earlier episode has them (identity phrases, reference pictures, voice
 samples, other looks) - and NO segments: none of the earlier episode's shots, acceptance records or takes come along
-(a plain copy of the file would bring them, and the overview would call the new episode's segments accepted). It also
+(a plain copy of the file would bring them, and the overview would call the new episode's segments accepted). The
+`stagings` stay behind too: each one says where people stand when ONE segment of that episode opens, and the new
+episode counts its segments from s01 again - carried over, it would put those positions into whichever segment of
+the new episode happens to have the same number. It also
 notes where the story stands, as `previous_episode` in the new file: the last segment, the state it ended in (as
 observed on its accepted take when that was done, else as planned), and - with --last-frame - that segment's last
 picture, saved under bible/handover/ for a first segment that goes on in the same moment.
@@ -30,7 +33,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 from guard import quoted, run as _guarded  # noqa: E402   a wrong path or a broken file ends in one line, not in a traceback
-SHARED = ("characters", "scenes", "props", "stagings")
+SHARED = ("characters", "scenes", "props")
 
 
 def _utf8_console() -> None:
@@ -208,6 +211,13 @@ def main():
     counts = ", ".join(f"{len(new.get(k) or [])} {k}" for k in SHARED if new.get(k))
     print(f"wrote {out}: {counts or 'no assets'} carried over from {prev_path} exactly as they are; no segments "
           f"({len(segs)} of the earlier episode stay where they are - their takes, picks and edit list are not touched)")
+    left = [st for st in prev.get("stagings") or [] if isinstance(st, dict)]
+    if left:
+        print(f"not carried: the {len(left)} staging(s) of {prev_path.name} ("
+              + ", ".join(f"{st.get('scene_id')} / {st.get('segment')}" for st in left[:6]) + (" ..." if len(left) > 6 else "")
+              + ") - each says where people stand when that segment of the earlier episode opens. Write the opening positions "
+                "of this episode's scenes anew in \"stagings\", bound to its own segments (validate_episode.py asks for one "
+                "where a scene opens with two or more people)")
     # what the next episode will lean on: do the files exist, does everyone who spoke have a voice sample?
     talk = speakers(prev)
     for c in new.get("characters") or []:

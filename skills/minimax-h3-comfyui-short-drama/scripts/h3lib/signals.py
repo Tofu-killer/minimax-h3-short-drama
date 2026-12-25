@@ -430,18 +430,26 @@ def cjk_fonts() -> list[str]:
     return found
 
 
-def subtitle_font_note(requested: str, text_has_cjk: bool = True) -> str | None:
+def subtitle_font_note(requested: str, text_has_cjk: bool = True, what: str = "subtitle") -> str | None:
     """None when the font the subtitles ask for is installed (or nothing can be checked). Otherwise one sentence
-    saying what the renderer will do instead - before a file full of empty boxes is rendered and accepted."""
+    saying what the renderer will do instead - before a file full of empty boxes is rendered and accepted.
+    `what` names the text ("subtitle", "title"): titles and covers are drawn by the same renderer."""
     if not text_has_cjk:
         return None
     have = cjk_fonts()
     if requested in have:
         return None
+    drawn = "burned subtitles" if what == "subtitle" else f"the {what}s"
     if not have:
-        return (f"no font with Chinese glyphs was found on this machine (asked for \"{requested}\"): burned subtitles would show "
+        return (f"no font with Chinese glyphs was found on this machine (asked for \"{requested}\"): {drawn} would show "
                 f"empty boxes. Install one (Linux: fonts-noto-cjk) or pass --font with an installed family")
-    return f"subtitle font \"{requested}\" is not installed: the renderer falls back to another font - use --font \"{have[0]}\" to choose it yourself"
+    return (f"{what} font \"{requested}\" is not installed: the renderer falls back to another font - "
+            + (f"use --font \"{have[0]}\" to choose it yourself" if what == "subtitle" else
+               f"install it first, or name one that is installed (--font \"{have[0]}\")"))
+
+
+def has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
 def stamped_sheet(path: Path, samples: list[tuple[float, str]], sheet: Path, width: int = 480, cols: int = 4,

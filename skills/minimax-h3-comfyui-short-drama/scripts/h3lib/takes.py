@@ -734,7 +734,7 @@ def script_drift(seg: dict, episode: Path, entry: dict | None = None) -> str:
               "--segment <id> --lines-ok")
 
 
-def subtitle_text_notes(entry: dict, seg: dict, episode: Path) -> list[tuple[str, str]]:
+def subtitle_text_notes(entry: dict, seg: dict, episode: Path, free_cut: bool = False) -> list[tuple[str, str]]:
     """What the subtitles of one edit-list entry will show, against what its clip speaks and what the storyboard says
     now. The text of a subtitle is the entry's own copy of the line (`lines[].text`), taken from the storyboard when
     the entry is built - so the three can come apart:
@@ -744,7 +744,11 @@ def subtitle_text_notes(entry: dict, seg: dict, episode: Path) -> list[tuple[str
                      has not reached the subtitles; or the entry's text is neither (changed in the edit list by hand)
       ('note', ...)  the same words by sound, spelled differently in the storyboard now
     A line with its own recording (`audio`) is left out: the recording speaks it. [] when the take's lines cannot be
-    read (a clip made elsewhere)."""
+    read (a clip made elsewhere).
+
+    `free_cut`: the entry is one of a cut made by hand (a trailer, a recap). make_edl.py never rebuilds such a list, so
+    the way on is a hand edit of the entry - and a line of the storyboard the entry shows no subtitle for is the
+    maker's choice there (a note), not an entry that fell behind."""
     made = lines_of_take(seg, episode)
     if made is None:
         return []
@@ -753,6 +757,9 @@ def subtitle_text_notes(entry: dict, seg: dict, episode: Path) -> list[tuple[str
     prompted = (lines_of_take(seg, episode, confirmed=False) or []) if heard else []
     shown = [(" ".join(str(ln.get("text") or "").split()), bool(ln.get("audio"))) for ln in entry.get("lines") or []]
     again = f"make_edl.py ... --pick {entry.get('id')}={entry.get('video')}, then retime_subtitles.py"
+    if free_cut:                                             # make_edl.py refuses to build a free cut again
+        again = (f"edit the \"lines\" of entry {entry.get('id')} by hand in the edit list (a free cut is not rebuilt by "
+                 f"make_edl.py), then retime_subtitles.py")
     out: list[tuple[str, str]] = []
     left_made, left_now = list(made), list(now)
     unheard, _ = _apart(made, [x for x, _d in shown])          # lines of the take that no subtitle of this entry shows
@@ -797,8 +804,14 @@ def subtitle_text_notes(entry: dict, seg: dict, episode: Path) -> list[tuple[str
                             + ", which is what the clip speaks. The change is not in the film: project_status.py names the ways on "
                               "(make the take again, or put the line back)"))
     elif left_now and not any(level != "note" for level, _ in out):
-        out.append(("WARN", "the storyboard has " + " / ".join(f'"{b[:60]}"' for b in left_now) + ", and no subtitle of this entry "
-                            f"shows it (a line written after the entry was built). Rebuild the entry: {again}"))
+        if free_cut:
+            out.append(("note", "the storyboard has " + " / ".join(f'"{b[:60]}"' for b in left_now) + ", and this entry shows no "
+                                "subtitle for it - in a cut made by hand that is the maker's choice (the line was taken out of "
+                                "the entry, or written after the cut was made). To show it: add the line to the entry's "
+                                "\"lines\" in the edit list, then retime_subtitles.py"))
+        else:
+            out.append(("WARN", "the storyboard has " + " / ".join(f'"{b[:60]}"' for b in left_now) + ", and no subtitle of this entry "
+                                f"shows it (a line written after the entry was built). Rebuild the entry: {again}"))
     return out
 
 
@@ -818,12 +831,13 @@ def storyboard_of(edl: dict, edl_path: Path) -> tuple[dict | None, Path | None]:
     return None, None
 
 
-def english_from_storyboard(edl: dict, edl_path: Path) -> tuple[int, list[str]]:
+def english_from_storyboard(edl: dict, edl_path: Path, differing: list | None = None) -> tuple[int, list[str]]:
     """Bring the second-language text (`en`) of every line of an edit list up to the storyboard's: (lines changed,
     sentences to print). `en` is subtitle text only - it is in no prompt and no clip speaks it -, so the storyboard's
     wording can be taken whenever the Chinese line is still the same line. A line worded differently in the edit list
-    than in the storyboard is left alone and named. Changes `edl` in place; nothing happens when the storyboard cannot
-    be read."""
+    than in the storyboard is left alone and named - and added to `differing` as (entry id, its text), for the caller
+    that has to say WHERE its English text is to be written. Changes `edl` in place; nothing happens when the
+    storyboard cannot be read."""
     raw, _ep_path = storyboard_of(edl, edl_path)
     if raw is None:
         return 0, []
@@ -838,6 +852,8 @@ def english_from_storyboard(edl: dict, edl_path: Path) -> tuple[int, list[str]]:
         for ln in entry.get("lines") or []:
             same = next((d for d in left if str(d.get("text") or "").strip() == str(ln.get("text") or "").strip()), None)
             if same is None:
+                if differing is not None:
+                    differing.append((str(entry.get("id")), str(ln.get("text") or "")))
                 if any(d.get("en") for d in said) and not ln.get("en"):
                     notes.append(f"{entry.get('id')}: \"{str(ln.get('text'))[:16]}\" is worded differently in the storyboard, so its "
                                  f"English text was not taken from there - write \"en\" on this line in the edit list")
@@ -862,7 +878,8 @@ def subtitles_against_script(edl: dict, edl_path: Path) -> list[tuple[str, str, 
         seg = by_id.get(entry.get("segment") or entry.get("id"))       # "segment": a second entry cut from one segment
         if seg is None or not str(seg.get("status") or "").startswith("accepted"):
             continue
-        out += [(level, str(entry.get("id")), why) for level, why in subtitle_text_notes(entry, seg, ep_path)]
+        out += [(level, str(entry.get("id")), why)
+                for level, why in subtitle_text_notes(entry, seg, ep_path, bool(edl.get("free_cut")))]
     return out
 
 

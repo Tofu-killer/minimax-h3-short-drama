@@ -159,7 +159,7 @@ scripts/new_episode.py episodes/ep01.json --out episodes/ep02.json --title "霜�
 scripts/new_episode.py episodes/ep01.json --check episodes/ep02.json        # 两集共有的资产还是不是一字不差
 ```
 
-- **带过来的**：`ratio`、`style`、全部 `characters` / `scenes` / `props` / `stagings`，原样——身份短语、参考图、音色样本、`variants` 都在里面。**不带**：第 1 集的任何一段、任何采纳记录、任何片段。所以不要用「复制 ep01.json 再删改」起头：复制出来的文件里每一段都还写着「已采纳」，指向第 1 集的片段。`--out` 已经存在时不覆盖。
+- **带过来的**：`ratio`、`style`、全部 `characters` / `scenes` / `props`，原样——身份短语、参考图、音色样本、`variants` 都在里面。**不带**：第 1 集的任何一段、任何采纳记录、任何片段，**也不带 `stagings`**——每条开场站位绑的是第 1 集的某一段（`"segment": "s05"`），新一集的段号从 s01 重新数：带过来要么校验报「unknown segment」，要么正好落在新一集同号的段上、把第 1 集的站位悄悄写进它的提示词。脚本会列出没带的那几条；新一集的场景开场站位照 §5b「开场站位写成数据」重新登记（多人开场而没登记，校验器会提醒；登记在「接着上一段演」的段上，校验器也会警告）。所以不要用「复制 ep01.json 再删改」起头：复制出来的文件里每一段都还写着「已采纳」，指向第 1 集的片段。`--out` 已经存在时不覆盖。
 - **沿用什么、怎么沿用**：H3 的一致性是「短语 + 参考图 + 音色样本」锁的，三样都在资产表里，一个词、一张图都不要改；画风是 `style` 那一句；出片的做法（工作流、画布、蒸馏 LoRA 的版本、挂的 LoRA）不在分镜里——`project_status.py episodes/ep02.json` 给出的草稿命令在这一集还没有片段时，沿用的是第 1 集已采纳片段的做法（命令后面写着 `as in the accepted take … of ep01`），`project.yaml` 是给人看的那一份。seed 不需要沿用。
 - **音色**：角色在第 1 集开过口而资产表里没有 `voice_reference` 时，`new_episode.py` 会 `WARN`——跨集没有任何东西管住嗓音。先从第 1 集已采纳的片段里截一段样本（`audio-and-post.md` §2「从片段里截音色样本的具体做法」），写进**两集**的分镜，再开始第 2 集。
 - **`previous_episode`**：新文件里记着上一集停在哪——最后一段是谁、它结束时的状态（采纳片段上观测到的；没观测过就是计划的 `end_state`，会注明 `planned`）、`--last-frame` 存下的最后一帧 `bible/handover/ep01_<段>_last.png`（取成片实际用的那一帧：剪辑单里这一段的片段和出点）。总览第一屏有一行 `follows episodes/ep01.json, which ended with …`。

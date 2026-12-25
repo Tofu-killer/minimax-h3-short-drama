@@ -189,7 +189,8 @@ def saved_crf(rec: dict):
     return next((str(o).split(" ", 1)[1] for o in rec.get("overrides") or [] if str(o).startswith("--crf ")), "")
 
 
-def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: Path, entry: dict | None) -> dict:
+def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: Path, entry: dict | None,
+                   free_cut: bool = False) -> dict:
     rep: dict = {"id": seg.id, "seconds": seg.duration, "mode": seg.mode, "status": seg.status}
     rep["missing_files"] = missing_files(ep, seg, ep_path.resolve().parent)
     rep["prompt"], rep["prompt_note"] = prompt_state(ep, seg, prompts)
@@ -295,7 +296,8 @@ def segment_report(ep, seg, raw_seg: dict, ep_path: Path, prompts: Path, takes: 
                 rep["edit"]["is_the_take"] = False
     rep["script_drift"] = take_records.script_drift(raw_seg, ep_path, entry) if accepted else ""
     # the subtitles of this entry: its own copy of the lines against what the clip speaks and what the storyboard says
-    rep["subtitle_text"] = [list(x) for x in take_records.subtitle_text_notes(entry, raw_seg, ep_path)] if accepted and entry else []
+    rep["subtitle_text"] = [list(x) for x in take_records.subtitle_text_notes(entry, raw_seg, ep_path, free_cut)] \
+        if accepted and entry else []
     return rep
 
 
@@ -364,6 +366,11 @@ def voice_first(voices: list[dict]) -> str:
             parts.append(f"{v['character']} first speaks in {v['first']}, which is not accepted yet - accept it and cut the voice "
                          f"sample there (the block at the top)")
     return "; ".join(parts)
+
+
+# what next_step() says when a segment's clip is to go into the edit list - the steps a free cut does not have
+EDIT_STEPS = ("put it into the edit:", "the edit list holds another clip", "the edit list does not use the second pass yet",
+              "refine the accepted take:")
 
 
 def next_step(rep: dict, ep_path: Path, prompts: Path, takes: Path, selects: Path, edl_path: Path, prev: dict | None,
@@ -677,6 +684,7 @@ def main():
         except (OSError, json.JSONDecodeError):
             edl = {}
     entries = {s["id"]: s for s in edl.get("segments", []) if not title_lib.is_card(s)}   # a card is no segment of the storyboard
+    free_cut = bool(edl.get("free_cut"))                 # a trailer, a recap: cut by hand, never built from the storyboard
     # a second edit list of the episode (edit/ep01_9x16.edl.json, named ep01_9x16 by make_edl.py) is another film: its
     # subtitles and its mix have their own files, or the commands printed here would write over those of the first
     # The name is the FILE's (as make_edl.py prints its commands): a recap edit/ep02_recap.edl.json or "ep01 trailer" is
@@ -796,12 +804,21 @@ def main():
     from_plan = any((b.continuity or "").strip().startswith("@observed") and not a_.status.startswith("accepted")
                     for a_, b in zip(ep.segments, ep.segments[1:]))
     for seg, raw_seg in zip(ep.segments, raw["segments"]):
-        rep = segment_report(ep, seg, raw_seg, ep_path, prompts, takes, entries.get(seg.id))
+        rep = segment_report(ep, seg, raw_seg, ep_path, prompts, takes, entries.get(seg.id), free_cut)
         rep["first_check"] = first_checks.get(seg.id)
         rep["join"] = joins.get(seg.id, "")
         rep["unread_shot"] = unread.get(seg.id, "")
         rep["next"] = next_step(rep, ep_path, prompts, takes, selects, edl_path, prev, from_plan,
                                 [v for v in voices if seg.id in v["later"]], {**ways, "ratio": raw.get("ratio")})
+        if free_cut and "make_edl.py" in rep["next"] and (rep["next"].startswith(EDIT_STEPS) or not rep["edit"]):
+            # a cut made by hand holds what its maker put into it: a segment it leaves out is not open work, and
+            # make_edl.py - which these steps name - never builds a free cut again
+            rep.pop("pick", None)
+            rep["next"] = "" if not rep["edit"] or rep["edit"]["level"] != "WARN" else (
+                f"this cut still shows another clip of {seg.id} than the accepted one (the edit line below): set that entry's "
+                f"\"video\" by hand in {edl_path}, or make the cut again from the episode's edit list (delete the file, then "
+                f"{py('make_edl.py')} {cli(ep_path)} --free-cut-from <the episode's edit list> --out {cli(edl_path)}) - "
+                f"make_edl.py does not rebuild a free cut")
         reports.append(rep)
         acc = rep["accepted"]
         head = (f"accepted{' with a deviation' if acc['deviation'] else ''}: {acc['take']}"
@@ -852,6 +869,10 @@ def main():
             e = rep["edit"]
             what = {"": "the accepted take or a second pass of it", "note": "a file that cannot be traced to a take"}.get(e["level"], "!! " + e["note"][:200])
             print(f"     edit       {e['clip']}" + (f" {e['size']}" if e["size"] else "") + f" - {what}")
+        elif edl and free_cut:
+            under = [str(e.get("id")) for e in edl.get("segments", []) if str(e.get("segment") or "") == seg.id]
+            print(f"     edit       in this cut as {', '.join(under)}" if under else
+                  "     edit       not in this cut (a free cut holds the entries its maker gave it)")
         elif edl:
             print("     edit       not in the edit list")
         for level, why in rep["subtitle_text"]:
@@ -1032,13 +1053,13 @@ def main():
                 fps_cut, _plan, n_frames = edl_lib.timeline(edl)
             except (KeyError, ValueError, TypeError):
                 fps_cut, n_frames = 24.0, 0
-            if absent or not n_frames:
+            if (absent and not edl.get("free_cut")) or not n_frames:
                 print("     music      none in the edit list (optional) - make a score once every segment is in the cut: the cut's length "
                       "is the length to ask for")
             else:
                 print(f"     music      none in the edit list (optional). The cut is {n_frames / fps_cut:.1f} s; a score for it: "
                       f"{py('comfy_submit.py')} {cli(FLOWS / 'acestep15_music.api.json')} --set \"94.tags=<genre, instruments, mood>\" "
-                      f"--set 120.value={max(10, math.ceil(n_frames / fps_cut) + 2)} --out {cli(Path('audio') / name)} --tag score --dry-run; "
+                      f"--set 120.value={max(10, math.ceil(n_frames / fps_cut) + 2)} --out {cli(Path('audio') / cut)} --tag score --dry-run; "
                       f"then name the file under \"music\" in {edl_path} and mix again (references/audio-and-post.md §2)")
     if todo and not any(r["next"] for r in reports):
         print(f"     next       {todo}")

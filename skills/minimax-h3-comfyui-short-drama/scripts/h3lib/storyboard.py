@@ -301,10 +301,7 @@ def load_episode(path: str | Path) -> Episode:
         for look in (c.variants or {}).values() if isinstance(c.variants, dict) else []:
             if isinstance(look, dict) and isinstance(look.get("reference_images"), list):
                 look["reference_images"] = [_resolve(base, i) for i in look["reference_images"]]
-    for c in characters:
-        if c.voice_reference is not None and not isinstance(c.voice_reference, str):
-            raise StoryboardError(f"character {c.id}: \"voice_reference\" is one file path (a text in quotes), found "
-                                  f"{type(c.voice_reference).__name__} ({str(c.voice_reference)[:40]!r})")
+    for c in characters:                               # (a voice_reference that is no text was refused by _from_dict above)
         c.voice_reference = _resolve(base, c.voice_reference)
     segments = []
     for s in _list(raw, "segments", "episode"):
@@ -736,6 +733,15 @@ def staging_problems(ep: "Episode") -> list[str]:
         if missing:
             out.append(f"{tag}: WARN {', '.join(missing)} {'is' if len(missing) == 1 else 'are'} in segment {seg.id} but "
                        f"{'has' if len(missing) == 1 else 'have'} neither an opening position nor an enters_later entry")
+        # positions for a segment that goes on from the one before it in the same scene: two statements about one moment
+        # (the staging's "At the start ..." and where the earlier segment left everyone) - e.g. a staging left bound to
+        # the segment number of another episode
+        at = ep.segments.index(seg)
+        if at > 0 and ep.segments[at - 1].scene_id == seg.scene_id and seg.continuity.strip():
+            out.append(f"{tag}: WARN {seg.id} goes on from {ep.segments[at - 1].id} in the same scene (it has a continuity), and "
+                       f"this staging puts \"At the start ...\" positions into its prompt as well - two statements about the "
+                       f"same moment. Opening positions belong to the segment that opens the scene: bind the staging to that "
+                       f"one, or remove it")
     # a scene with two or more people that opens without positions is where left / right mix-ups start
     current = None
     for seg in ep.segments:

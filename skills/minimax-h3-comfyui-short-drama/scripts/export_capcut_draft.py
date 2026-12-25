@@ -205,7 +205,7 @@ def main():
     shutil.rmtree(drafts / building, ignore_errors=True)
     script = lib.DraftFolder(str(drafts)).create_draft(building, W, H, fps=int(round(fps)), allow_replace=False)
     notes: list[str] = []
-    said: dict[str, list] = {"filled": [], "focused": [], "barred": [], "unknown_shape": [], "recorded": [], "muted": [], "unmuted": [],
+    said: dict = {"filled": [], "focused": [], "barred": [], "unknown_shape": [], "recorded": [], "muted": [], "unmuted": [],
                              "titles": [], "title_tracks": [], "titles_left": [], "cut_away": []}
     total_us_plan = int(round(total_frames / fps * SEC))
 
@@ -431,13 +431,17 @@ def main():
         if title_rows:
             # the mix draws these into the film; here they are editable text, sized against the subtitle (7.0 = its type)
             lay = title_lib.layout(W, H)
+            # the film centres a title between its side margins, and on an upright frame those differ (the row of buttons
+            # at the right): the same shift here, as for the subtitles - transform_x counts in half canvas widths
+            title_x = round((lay["left"] - lay["right"]) / W, 3)
+            said["title_x"] = title_x
             for st, en, t, lane in title_rows:
                 type_px = lay[t["kind"]]
                 edge = {"top": 1.0 - (lay["top"] + 0.6 * type_px) / (H / 2.0), "center": 0.0,
                         "bottom": -1.0 + (lay["bottom"] + 0.6 * type_px) / (H / 2.0)}[t["pos"]]
                 tstyle = lib.TextStyle(size=round(7.0 * type_px / (58 * lay["k"]), 1), color=(1.0, 1.0, 1.0), align=1)
                 script.add_segment(lib.TextSegment(t["text"] + (f"\n{t['sub']}" if t.get("sub") else ""), lib.trange(st, en - st),
-                                                   style=tstyle, clip_settings=lib.ClipSettings(transform_y=round(edge, 2)),
+                                                   style=tstyle, clip_settings=lib.ClipSettings(transform_x=title_x, transform_y=round(edge, 2)),
                                                    border=lib.TextBorder(color=(0.06, 0.06, 0.06), width=30.0)), title_tracks[lane])
                 said["titles"].append(t)
         return cues, untimed, where
@@ -493,8 +497,10 @@ def main():
         print(f"  titles: {len(said['titles'])} text(s) on "
               + (f"{len(title_tracks)} tracks of their own ({', '.join('`' + x + '`' for x in title_tracks)}: texts that show at the same "
                  f"time stand on different tracks, each for its whole time)" if many else "a track of their own (`titles`)")
-              + ", editable there - type size and place follow what mix_episode.py draws, by the library's description; not opened "
-                "in the editor here: compare the first one with the film")
+              + ", editable there - type size and place follow what mix_episode.py draws"
+              + (f" (shifted {abs(said['title_x']) / 2 * 100:.1f} % to the {'left' if said['title_x'] < 0 else 'right'}, as the film "
+                 f"keeps clear of the buttons at the side)" if abs(said.get("title_x") or 0) > 0.004 else "")
+              + ", by the library's description; not opened in the editor here: compare the first one with the film")
     for t in said["titles_left"]:
         print(f"  NOTE the {t['kind']} \"{t['text'][:16]}\" ({t['start']:.2f}-{t['end']:.2f} s) is shorter than a tenth of a second "
               f"inside the film and was left out of the draft - the film mixed by mix_episode.py shows it for those frames")

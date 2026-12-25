@@ -973,6 +973,12 @@ def main():
                     warnings.append(note)
             except OSError:
                 pass
+        if title_items and title_lib.style(edl).get("font"):        # ... and the one the titles ask for (add_titles.py --font)?
+            import signals                                           # (the import above runs with --ass only)
+            note = signals.subtitle_font_note(str(title_lib.style(edl)["font"]), signals.has_cjk(
+                "".join(str(t_.get("text") or "") + str(t_.get("sub") or "") for t_ in title_items)), "title")
+            if note:
+                warnings.append(note)
         # written last: the report carries every warning, also the ones found after the encode
         wrong_clips = [w_ for w_ in warnings if "checked against the storyboard as it is now" in w_ or "found by make_edl.py" in w_]
         not_spoken = [w_ for w_ in warnings if "the film would show words nobody says" in w_]

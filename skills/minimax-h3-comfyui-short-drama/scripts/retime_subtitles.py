@@ -217,7 +217,8 @@ def main():
     ap.add_argument("--units-dir", help="folder with <segment_id>.units.json for --aligner units")
     ap.add_argument("--bilingual", action="store_true", help="add the lines' `en` text as a second ASS line")
     ap.add_argument("--font", default=default_font(),
-                    help="font for the Chinese line in the .ass (default by platform: Microsoft YaHei / PingFang SC / Noto Sans CJK SC)")
+                    help="font for the Chinese line in the .ass (default: Microsoft YaHei on Windows, PingFang SC on macOS, elsewhere the "
+                         "first installed family that can draw Chinese; on this machine: %(default)s)")
     ap.add_argument("--margins", metavar="BOTTOM,LEFT,RIGHT",
                     help="where the line sits in the .ass, as fractions of the frame, e.g. 0.06,0.08,0.08. Default: for a landscape "
                          "film the 1080p style (0.06 up from the bottom, 0.083 in from each side); for a portrait film 0.24,0.05,0.13 "
@@ -241,7 +242,8 @@ def main():
     edl_path = Path(a.edl)
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
     import takes as take_records
-    en_taken, en_notes = take_records.english_from_storyboard(edl, edl_path)     # `en` added to the storyboard since
+    en_differing: list = []                                   # lines the edit list words differently: their `en` lives there
+    en_taken, en_notes = take_records.english_from_storyboard(edl, edl_path, en_differing)     # `en` added to the storyboard since
     fps, plan, total_frames = edl_lib.timeline(edl)
     frame = 1.0 / fps
     # two edit lists of one episode (16:9 and 9:16) have their own subtitle files: one written over the other's is found
@@ -415,9 +417,17 @@ def main():
               f"final/{edl_lib.list_name(edl_path)}_en.mp4 --ass {out}.en.ass ; as a caption track on an upload page: {out}.en.srt"
               + ("" if a.bilingual else " ; both languages in one picture: run this again with --bilingual"))
         if bare:
+            # where the English text of a line is written: in the storyboard - unless the edit list words the line
+            # differently (it was edited there), in which case nothing is taken from the storyboard for it
+            here = [c for c in bare if (str(c["segment"]), str(c["text"])) in en_differing]
+            there = [c for c in bare if c not in here]
+            names = lambda cs: "; ".join(f"[{c['segment']}] {c['text'][:14]}" for c in cs[:6]) + (" ..." if len(cs) > 6 else "")  # noqa: E731
             print(f"WARN  {len(bare)} line(s) have no `en` text and are missing from the English files: "
-                  + "; ".join(f"[{c['segment']}] {c['text'][:14]}" for c in bare[:6]) + (" ..." if len(bare) > 6 else "")
-                  + " - write \"en\" on the line in the storyboard (shots[].dialogue[].en), then run this again")
+                  + " ; ".join(x for x in (
+                      f"{names(there)} - write \"en\" on the line in the storyboard (shots[].dialogue[].en)" if there else "",
+                      f"{names(here)} - worded differently in the edit list than in the storyboard: write \"en\" on that line "
+                      f"in the edit list" if here else "") if x)
+                  + ", then run this again")
         if en_lay["long"]:
             print(f"WARN  {len(en_lay['long'])} English line(s) need three rows or more (a row holds {en_lay['cap']} letters): "
                   + "; ".join(f"[{c['segment']}] {c['en'][:24]}..." for c in en_lay["long"][:4]) + " - shorten the translation")
