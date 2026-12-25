@@ -85,8 +85,14 @@ def need(mod: str):
         sys.exit(f"missing dependency: pip install {'opencv-python-headless' if mod == 'cv2' else mod}")
 
 
-cv2 = need("cv2")
-np = need("numpy")
+cv2 = None               # loaded in main(), after the arguments are read: --help has to work on a machine without OpenCV
+np = None
+
+
+def load_dependencies() -> None:
+    global cv2, np
+    cv2 = need("cv2")
+    np = need("numpy")
 
 
 # ----------------------------------------------------------------------------- models / io
@@ -401,6 +407,7 @@ def main():
     ap.add_argument("--offline", action="store_true", help="never download models")
     ap.add_argument("--strict", action="store_true", help="exit 1 when any target fails")
     a = ap.parse_args()
+    load_dependencies()
 
     if a.episode and not a.ref:           # look before downloading models: no pictures means there is nothing to compare with
         ep_chars = json.loads(Path(a.episode).read_text(encoding="utf-8")).get("characters", [])
