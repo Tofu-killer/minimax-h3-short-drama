@@ -36,7 +36,7 @@
 | **0.44.0** | `MiniMaxH3ContextWindows`（官方滑窗长视频：context_length 124、context_overlap 39、fuse pyramid、freenoise 开、`split_conds_to_windows` 每窗一条提示词）、`MiniMaxH3LatentUpscaleWithModel`、`PH3ImageConditioning` |
 | **0.45.0** | `MiniMaxH3ImageConditioning`、`RelayVSRConditioning`（像素超分 ×2 / ×4） |
 | **0.48.0** | `MiniMaxH3ContextWindows` 多了两个可选输入：`sequential_steps`（默认 0 = 每一步都各窗联合采样；填 N = 前 N 步逐窗采样，每一窗从上一窗的结尾接着走，之后再联合收尾——节点说明：让长的文生视频镜头保持连续，并取代 FreeNoise）和 `carry_frames`（默认 5，必须是 17n + 5：逐窗阶段每一窗保持不动的上一窗尾帧数，填到不小于重叠就是保住整个重叠）。`BlockSparseAttention` 多了 `spark-attn` 方法，`sink_conditioning` 多了 `text_and_audio`（0.37.2 有 `sol-attn` / `sla` / `vsa` 三种方法和 `exact_kv` / `exact_kv_and_rows` / `off`）。0.47.0 没有新的 H3 节点 |
-| **0.50.0** | `ForecastCache`（界面名 Forecast Cache）：按前几步的走势外推、跳过一部分步，默认 `reuse_threshold 0.2`、`start_percent 0.15`、`end_percent 0.9`、`max_skip 2`（它自己的说明：外推超过两步会把视频里运动的部分抹糊）——又一种有损的跳步缓存，规矩同 EasyCache。同一版开始，**不带 `/api` 前缀的接口地址被标为弃用**（每个地址打印一次 `[DEPRECATION WARNING] … was called without the /api prefix`，并预告移除）；本 skill 的脚本一律用 `/api/...`，0.37.2 上同样有效（它的每个接口本来就同时注册在 `/api` 下）。0.49.0 没有新的 H3 节点 |
+| **0.50.0** | `ForecastCache`（界面名 Forecast Cache）：按前几步的走势外推、跳过一部分步，默认 `reuse_threshold 0.2`、`start_percent 0.15`、`end_percent 0.9`、`max_skip 2`（它自己的说明：外推超过两步会把视频里运动的部分抹糊）——又一种有损的跳步缓存，规矩同 EasyCache。同一版开始，**不带 `/api` 前缀的接口地址被标为弃用**（每个地址打印一次 `[DEPRECATION WARNING] … was called without the /api prefix`，并预告移除）；本 skill 的脚本一律用 `/api/...`，0.37.2 上同样有效（它的每个接口本来就同时注册在 `/api` 下）。0.49.0 没有新的 H3 节点（多的是 ACE Music v1 Flash 的三个配乐节点，见 `audio-and-post.md` §2） |
 
 **权重文件从哪个版本开始能加载**（同样是逐 tag 对着 `comfy/sd.py`、`comfy/quant_ops.py`、`comfy/model_detection.py` 查的，2026-11-23；这类文件在旧版本上不是「缺节点」，而是加载时报错或者悄悄出坏图）：
 

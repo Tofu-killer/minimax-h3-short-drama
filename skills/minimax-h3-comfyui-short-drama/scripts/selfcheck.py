@@ -562,6 +562,49 @@ def main():
                         and "--set 136.width=960 --set 136.height=544" in r_other.stdout and "!! 1 take(s) above carry a WARNING" in r_other.stdout
                         and "124 frames long and the H3 node is now set to 73" in r_len.stdout):
                     notes.append(f"--from-latent, canvas / length from the take: {r_auto.stdout.strip()[-200:]} | {r_other.stdout.strip()[-160:]}")
+                # a second pass is compared with its draft by the first-pass settings. The nodes --anchor and --lora add get other
+                # ids in a refine workflow than in the draft workflow: the settings name them by the option that added them
+                sys.path.insert(0, str(HERE / "h3lib"))
+                import takes as sig_records  # noqa: E402
+                spec = importlib.util.spec_from_file_location("_selfcheck_submit_sig", HERE / "comfy_submit.py")
+                submit_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(submit_mod)
+                seg = work / "takes/sig/s03"
+                (seg / "s03_7").mkdir(parents=True, exist_ok=True)
+                both = ["--server", "http://127.0.0.1:9", "--media", "prompts/s03.media.json", "--out", str(seg), "--seed", "7", "--anchor", "--dry-run"]
+                lora = ["--lora", "h3-realism-people-t2v-i2v-r2v:0.5"]
+                sig_draft = [sys.executable, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va_sage.api.json")] + both
+                sig_refine = [sys.executable, str(HERE / "comfy_submit.py"), str(flows / "h3_ref2va_sage_refine.api.json")] + both
+                run(sig_draft + lora + ["--write-workflow", "qc/sig_draft.api.json"], work)
+                drawn = json.loads((work / "qc/sig_draft.api.json").read_text(encoding="utf-8"))
+                made_with = submit_mod.first_pass_signature({k: v for k, v in drawn.items() if isinstance(v, dict) and "class_type" in v})
+                here = os.getcwd()
+                os.chdir(work)                      # the references of a .media.json are relative to the project root
+                try:
+                    sent = sig_records.media_inputs_sha(Path("prompts/s03.media.json"))
+                finally:
+                    os.chdir(here)
+                rec = {"status": "success", "seed": 7, "frames": 124, "first_pass": made_with, "inputs_sha": sent}
+                (seg / "s03_7/run.json").write_text(json.dumps(rec), encoding="utf-8")
+                r_same, r_less = run(sig_refine + lora, work), run(sig_refine, work)
+                before = made_with.replace("[--anchor]", "[1207]").replace("[--lora 1]", "[2201]")       # as a take made before listed them
+                (seg / "s03_7/run.json").write_text(json.dumps(dict(rec, first_pass=before)), encoding="utf-8")
+                r_before = run(sig_refine + lora, work)
+                for n in ("h3_video_00001_.latent", "h3_audio_00001_.latent"):
+                    (seg / "s03_7" / n).write_bytes(b"selfcheck")
+                r_kept = run(sig_refine + lora + ["--from-latent", str(seg / "s03_7")], work)
+                r_kept_less = run(sig_refine + ["--from-latent", str(seg / "s03_7")], work)
+                if not (sent and "[--anchor]: pins a picture at frame 0" in made_with and "[--lora 1]: h3-realism-people-t2v-i2v-r2v.safetensors @ 0.5" in made_with
+                        and before != made_with
+                        and all("the same first-pass settings: this repeats that take" in r.stdout and "WARNING" not in r.stdout
+                                for r in (r_same, r_before))
+                        and "will NOT repeat that take" in r_less.stdout and "that take: LoraLoaderModelOnly [--lora 1]" in r_less.stdout
+                        and "the same --anchor and --lora" in r_less.stdout
+                        and "continues the take in s03_7" in r_kept.stdout and "it was sampled with" not in r_kept.stdout
+                        and "it was sampled with --lora h3-realism-people-t2v-i2v-r2v.safetensors @ 0.5 and this run has none" in r_kept_less.stdout
+                        and "(--lora h3-realism-people-t2v-i2v-r2v.safetensors:0.5)" in r_kept_less.stdout):
+                    notes.append(f"a draft and its second pass, --anchor and --lora on both: {r_same.stdout.strip()[-200:]} | "
+                                 f"{r_less.stdout.strip()[-160:]} | {r_kept_less.stdout.strip()[-160:]}")
                 # a take keeps what it was made from (prompt.txt + media.json): submitting from that copy files beside that take
                 made = work / "takes/keep/s03/s03_7"
                 made.mkdir(parents=True, exist_ok=True)

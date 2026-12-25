@@ -511,6 +511,10 @@ def first_pass_latent(wf: dict):
     return None
 
 
+EXTRA_LORA = "extra LoRA: "                                   # title of a node --lora adds
+ANCHOR_TITLE = re.compile(r"(the first frame|keyframe of shot .+) anchor")     # title of a node --anchor adds
+
+
 def new_ids(wf: dict, n: int) -> list[str]:
     start = max([int(k) for k in wf if str(k).isdigit()] + [0]) + 2000          # clear of exported ids and of --media's
     return [str(start + i) for i in range(n)]
@@ -584,7 +588,7 @@ def add_loras(wf: dict, specs: list[str]) -> list[str]:
             name += ".safetensors"
         if not math.isfinite(strength) or abs(strength) > 4:
             die(f"--lora {spec!r}: strength {strength:g} is out of range (the usual range is 0.3 to 1.0)")
-        wf[nid] = {"class_type": "LoraLoaderModelOnly", "_meta": {"title": f"extra LoRA: {name}"},
+        wf[nid] = {"class_type": "LoraLoaderModelOnly", "_meta": {"title": EXTRA_LORA + name},
                    "inputs": {"lora_name": name, "strength_model": strength, "model": last}}
         last = [nid, 0]
         lines.append(f"one more LoRA on the model: {name} @ {strength:g} (node {nid}, right after "
@@ -747,9 +751,11 @@ def settings_summary(wf: dict) -> list[str]:
     """What this workflow will actually run with - for the batch preview."""
     out = []
     h3_graph = any(v.get("class_type") in (H3_REF, H3_I2V, H3_EMPTY) for v in wf.values())
+    extra_loras = 0
     for k, v in wf.items():
         cls, inp = v.get("class_type", ""), v.get("inputs", {})
         lit = literals(wf, inp)
+        title = str(v.get("_meta", {}).get("title", ""))
         if cls in (H3_REF, H3_I2V, H3_EMPTY) and not {"width", "height"} <= set(lit):
             refs = sum(1 for n in inp if n.startswith("ref_images.")), sum(1 for n in inp if n.startswith("ref_audios."))
             out.append(f"{cls} [{k}]: canvas is computed inside the workflow (not readable here), {lit.get('length', '?')} frames"
@@ -781,8 +787,10 @@ def settings_summary(wf: dict) -> list[str]:
             out.append(f"{cls} [{k}]: sampler {lit['sampler_name']}")
         elif cls in ("CFGGuider", "DualCFGGuider") and "cfg" in lit:
             out.append(f"{cls} [{k}]: cfg {lit['cfg']}")
-        elif "lora_name" in lit:
-            out.append(f"{cls} [{k}]: {lit['lora_name']} @ {lit.get('strength_model', lit.get('strength', '?'))}")
+        elif "lora_name" in lit:                 # one that --lora added is named by its place on the command line: its
+            extra_loras += title.startswith(EXTRA_LORA)          # node id depends on the workflow it was added to
+            out.append(f"{cls} [{f'--lora {extra_loras}' if title.startswith(EXTRA_LORA) else k}]: {lit['lora_name']} @ "
+                       f"{lit.get('strength_model', lit.get('strength', '?'))}")
         elif "unet_name" in lit:
             out.append(f"{cls} [{k}]: {lit['unet_name']}")
         elif "shift_video" in lit:
@@ -798,7 +806,8 @@ def settings_summary(wf: dict) -> list[str]:
             detail = ", ".join(f"{n} {x}" for n, x in lit.items() if n in ("sage_attention", "head_chunks", "chunks", "seq_threshold"))
             out.append(f"{cls} [{k}]" + (f": {detail}" if detail else ""))
         elif cls == H3_GUIDE:
-            out.append(f"{cls} [{k}]: pins " + ("a picture" if isinstance(inp.get("image"), list) else "audio only")
+            out.append(f"{cls} [{'--anchor' if ANCHOR_TITLE.fullmatch(title) else k}]: pins "
+                       + ("a picture" if isinstance(inp.get("image"), list) else "audio only")
                        + f" at frame {lit.get('frame_idx', '?')}")
         elif cls == "MMH3SplitUpscale":
             sig = literal(wf, wf.get(str(inp.get("sigmas", ["", 0])[0]), {}).get("inputs", {}).get("sigmas")) if isinstance(inp.get("sigmas"), list) else None
@@ -820,6 +829,14 @@ def settings_summary(wf: dict) -> list[str]:
 
 
 SECOND_PASS = (H3_HIRES, "MMH3SplitUpscale", "H3LatentUpscaleLBH", "MinimaxH3LatentUpscaler", "ManualSigmas")
+
+
+comparable = take_records.comparable_settings      # first-pass lines in the form they are compared in
+
+
+def extra_loras_of(first_pass: str) -> list[str]:
+    """The LoRAs --lora put on the model, as a take's first-pass lines list them: ['name @ strength', ...]."""
+    return [m.group(1) for m in (re.match(r"\S+ \[--lora \d+\]: (.+)", line) for line in comparable(first_pass)) if m]
 
 
 def first_pass_signature(wf: dict) -> str:
@@ -1173,8 +1190,8 @@ def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str
             return f"; {rj.parent.name} has the same seed (made by an earlier version of this script: prompt and references cannot be compared)"
         if r["inputs_sha"] == inputs_sha:
             theirs = r.get("first_pass")
-            if theirs and first_pass and theirs != first_pass:
-                mine, other = first_pass.split("; "), theirs.split("; ")
+            mine, other = comparable(first_pass), comparable(str(theirs or ""))
+            if theirs and first_pass and mine != other:
                 gone = [x for x in other if x not in mine]
                 added = [x for x in mine if x not in other]
                 diff = f"that take: {'; '.join(gone) or 'nothing more'} | this run: {'; '.join(added) or 'nothing more'}"
@@ -1183,7 +1200,7 @@ def same_seed_note(out: Path, dest: Path, seed, inputs_sha: str, first_pass: str
                             f"take, not a repeat of that one - choose and observe it like a new draft")
                 return (f"; WARNING: same prompt and references as {rj.parent.name}, but the first pass is set up differently - "
                         f"this run will NOT repeat that take ({diff}). Use the workflow of the same family (h3_..._sage_refine for a "
-                        f"h3_..._sage draft, the same Turbo switch, the same --anchor), or continue from its kept latent with --from-latent")
+                        f"h3_..._sage draft, the same Turbo switch, the same --anchor and --lora), or continue from its kept latent with --from-latent")
             return (f"; same prompt and references as {rj.parent.name}"
                     + (" and the same first-pass settings: this repeats that take" if theirs and first_pass
                        else ": with the same first-pass settings this repeats that take"))
@@ -1266,6 +1283,11 @@ def kept_latent_note(folder: Path, inputs_sha: str, frames: int = 0, first_pass:
     if frames and r.get("frames") and int(r["frames"]) != int(frames):
         wrong.append(f"it is {r['frames']} frames long and the H3 node is now set to {frames} - the latent keeps its own length, "
                      f"the conditioning would be built for the other")
+    had, has = extra_loras_of(str(r.get("first_pass") or "")), extra_loras_of(first_pass)
+    if r.get("first_pass") and first_pass and sorted(had) != sorted(has):
+        wrong.append(f"it was sampled with {('--lora ' + ', '.join(had)) if had else 'no --lora'} and this run has "
+                     f"{('--lora ' + ', '.join(has)) if has else 'none'} - the second pass would rework it with another model than "
+                     f"the one that made it (" + (" ".join(f"--lora {x.replace(' @ ', ':')}" for x in had) if had else "leave --lora out") + ")")
     if wrong:
         return f"; WARNING: continues the take in {folder.name}, but " + "; ".join(wrong)
     same = (["same prompt and references"] if r.get("inputs_sha") else []) + (["same canvas"] if then and now else []) \

@@ -78,7 +78,9 @@
 
 `MiniMax-AI/MiniMax-H3`、`MiniMax-AI/awesome-minimax-h3-integration`（除新增条目外）、`ModelTC/Minimax-H3-Turbo`、`tazmannner/ComfyUI-H3-ResCascade`、`LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler`、`nkxx188/ComfyUI-MiniMaxH3-Easy`、`seesee75-commits/ComfyUI-MiniMaxH3-Director`、`HM-RunningHub/ComfyUI_RH_MinMaxH3`。
 
-没有读的（判断价值低）：VideoHelperSuite 的一次安全加固提交、ACE Music V1 Flash 的细节、i2v / t2v 两个模板除开关之外的细节。
+没有读的（判断价值低）：VideoHelperSuite 的一次安全加固提交、i2v / t2v 两个模板除开关之外的细节。
+
+**补读：ACE Music v1 Flash**（`ACE-Music/ACE-Music-V1-Flash`，代码 Apache-2.0；和 skill 的配乐一步有关）。ComfyUI 0.49.0 起核心自带三个节点（`AceMusicFlashGenerateABC`、`TextEncodeAceMusicFlash`、`EmptyAceMusicFlashLatentAudio`；逐 tag 看 `comfy_extras/nodes_ace.py`，0.48.0 没有）和模板 `audio_ace_music_flash`（另有翻唱版和接 YuE2 的版本）；一个 6.92 GB 的 checkpoint（`Comfy-Org/ACE-Music-V1-Flash`）；一条最长 600 s、48 kHz 立体声、30 种语言，歌词留空 = 纯器乐；模板说明写明不支持参考音频、音色翻唱、局部重画。权重按 ACE Music v1 Flash Community License 发布（读了 HF 上的全文）：允许商用，年总收入超过 50 万美元要另谈授权，对产出不主张权利、成片不要求署名，可接受使用政策禁止模仿真实歌手。**去向**：`audio-and-post.md` §2 记成「升级之后的另一个选择」；0.37.2 上没有这些节点，附带的配乐工作流仍然是 ACE-Step 1.5。作者自己的评测分数没有采用。
 
 ## 这一轮脚本里加了什么
 

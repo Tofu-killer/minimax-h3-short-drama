@@ -113,6 +113,20 @@ def what_changed(rec: dict, media_json: Path, take_folder: Optional[Path] = None
     return out
 
 
+def comparable_settings(first_pass: str) -> list:
+    """A take's first-pass lines (`first_pass` of its run.json) as they are compared with another take's. Records made
+    before 2026-12-25 list the nodes --anchor and --lora add by their ids, which are other numbers in a draft workflow
+    than in its refine workflow: here they are named the way the lines name them now."""
+    out, n = [], 0
+    for line in (first_pass or "").split("; "):
+        line = re.sub(r"^MiniMaxH3AddGuide \[\d{4,}\]", "MiniMaxH3AddGuide [--anchor]", line)
+        if re.match(r"LoraLoaderModelOnly \[\d{4,}\]", line):
+            n += 1
+            line = re.sub(r"\[\d+\]", f"[--lora {n}]", line, count=1)
+        out.append(line)
+    return out
+
+
 def take_record(take: Path) -> Optional[dict]:
     """run.json of the take a clip belongs to (the clip, or its _trimmed copy, lies in the take's folder)."""
     try:
@@ -434,9 +448,9 @@ def provenance(seg: dict, clip: Path, episode: Path) -> tuple[str, str]:
                 or "_refine" in made_in
             if not second:                                   # same prompt and seed, no second pass: the same settings too?
                 base = accepted_record(acc, episode) or {}
-                mine, theirs = str(rec.get("first_pass") or ""), str(base.get("first_pass") or "")
-                if mine and theirs and mine != theirs:
-                    other = [x for x in mine.split("; ") if x not in theirs.split("; ")]
+                mine, theirs = comparable_settings(str(rec.get("first_pass") or "")), comparable_settings(str(base.get("first_pass") or ""))
+                if rec.get("first_pass") and base.get("first_pass") and mine != theirs:
+                    other = [x for x in mine if x not in theirs]
                     return "WARN", (f"{made_in} has the prompt, the references and the seed of the accepted take ({was}) but was made "
                                     f"with other settings ({'; '.join(other)[:200] or 'see its run.json'}): with other steps, sampler or "
                                     f"canvas the same seed gives another take, not a second pass of the accepted one. If this is the "
