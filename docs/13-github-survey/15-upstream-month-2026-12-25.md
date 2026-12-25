@@ -110,6 +110,10 @@
 
 所以结论分两半：**接口上**附带的工作流在 0.50.0 上按理能通过校验（没有在真实的 0.50 上跑过）；**结果上**同一个 seed 跨版本不保证出同一个画面。留下的 latent 仍然是有效的数据。脚本现在在片段记录的版本和服务器版本不同时多打一句 Note。
 
+### 脚本调用的八个接口（源码核对）
+
+把 `server.py` 里每个接口的处理函数从两棵源码树里切出来按文本比：`GET /system_stats`、`GET /object_info`、`GET /queue`、`GET /history/{prompt_id}`、`POST /free` 一字不差。有改动的三个：`POST /prompt` 多了工作流元数据的处理和一处「无界面使用」的标记，返回的仍是 `prompt_id` / `number` / `node_errors`；`POST /upload/image` 的返回在原来的 `name` / `subfolder` / `type` 之外多了一个 `asset` 字段；`GET /view` 只在按哈希取文件的分支里多了一个判断。脚本发送和读取的字段都在。`SaveVideo` 的嵌套输入（`format` → `codec` → `encoding` → `crf`）名字和范围没变，界面默认值 23 → 18；`comfy_api/latest/_io.py` 里解析嵌套输入的 `DynamicCombo` 没有改动（新增的是另一种 `DynamicGroup`）。
+
 ### 三个节点包在 0.50.0 上（源码核对，没有运行）
 
 做法：取三个包当天最新的代码，用 `ast` 把每个文件里引用的 ComfyUI 模块、函数、类列出来，到 v0.37.2 和 v0.50.0 两棵源码树里逐个找；被调用的函数和类再比参数表。
