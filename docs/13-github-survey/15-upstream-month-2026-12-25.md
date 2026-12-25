@@ -110,6 +110,20 @@
 
 所以结论分两半：**接口上**附带的工作流在 0.50.0 上按理能通过校验（没有在真实的 0.50 上跑过）；**结果上**同一个 seed 跨版本不保证出同一个画面。留下的 latent 仍然是有效的数据。脚本现在在片段记录的版本和服务器版本不同时多打一句 Note。
 
+### 三个节点包在 0.50.0 上（源码核对，没有运行）
+
+做法：取三个包当天最新的代码，用 `ast` 把每个文件里引用的 ComfyUI 模块、函数、类列出来，到 v0.37.2 和 v0.50.0 两棵源码树里逐个找；被调用的函数和类再比参数表。
+
+| 包 | 版本 | 引用的 ComfyUI 名字 | 结果 |
+|----|------|---------------------|------|
+| `tazmannner/ComfyUI-H3-ResCascade` | 0.1.1，提交 `7d744ca`（2026-10-24） | 23 个（`comfy.sample.prepare_noise`、`comfy.samplers.beta_scheduler` / `sampler_object`、`Guider_Basic`、`latent_preview.prepare_callback`、`NestedTensor`、`CallbacksMP.ON_PREPARE_STATE` 等） | 两个版本里都在，参数表相同。`H3HiresFix` 认的条件字段 `minimax_keyframes` / `minimax_refs`：名字相同，核心里构造首尾帧条目的那段代码两版一字不差 |
+| `LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler` | 提交 `f34cadb`（2026-11-10） | 61 个（`comfy.samplers.CFGGuider`、`comfy.sample.fix_empty_latent_channels`、`unload_model_and_clones`、`comfy.ldm.minimax.model.FRAME_PER_TOKEN` / `FRAME_RESCALE`、V3 节点接口 `comfy_api.latest.io` 的十几个类型） | 都在，参数表相同，两个常量的值相同 |
+| `kijai/ComfyUI-KJNodes` | 1.5.6，提交 `01cec8f`（2026-12-15） | 整个包 318 个 | 用到的两个节点：`PathchSageAttentionKJ` 写的是 `transformer_options["optimized_attention_override"]`，两个版本的 `wrap_attn` 都先看这个口（0.50.0 新增的 `preferred_attention` 在调用替换函数之前就从参数里取走了）；`MiniMaxH3MemoryEfficientSageAttentionPatch` 把 `diffusion_model.blocks[i].attn.forward` 换成自己的实现，它用到的 `qkv_proj` / `q_norm` / `k_norm` / `out_proj` / `heads` / `head_dim` 和 `forward(x, rope_freqs, transformer_options)` 在 0.50.0 的 `Attention` 类里都没变，`comfy.quant_ops.ck.rms_rope_split_half_` 两版都在用。包里别的节点有两处只在一个版本里有的名字：`model_management.is_directml_enabled`（0.50.0 里没有了，只有 RifleX 的一个函数用）、`MiniMaxH3ImageConditioning`（0.37.2 里没有，在函数内部才导入，注释写着「旧版 ComfyUI 没有」）——都不在加载路径上，也不是本 skill 用的节点 |
+
+附带核对：ComfyUI 自己钉的 comfy-kitchen 版本，0.37.2 是 0.2.35，0.50.0 是 0.2.45；PyAV 的下限从 17.0.0 提到 17.1.0。
+
+这份核对的边界：只看了「名字在不在、参数表一不一样」。函数内部的行为变了（比如显存管理）、节点包读对象上更深的属性，这样的差别看不出来；所以结论只是「按源码看加载和调用不该报错」，速度和画面要在真实的 0.50 上验收。
+
 ### Windows 便携包（源码核对）
 
 - `.github/workflows/release-stable-all.yml`：两个版本的默认 NVIDIA 包都是 `cu130`、Python 3.13.14；PyTorch 没有钉版本，是打包当时那个索引里最新的——所以两份便携包里的 PyTorch 不一定相同，SageAttention 的 wheel 要按各自的重新挑。

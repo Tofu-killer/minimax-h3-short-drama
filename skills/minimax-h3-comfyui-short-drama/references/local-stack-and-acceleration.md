@@ -162,6 +162,7 @@
 |--------|--------------------------|----------------------|
 | 脚本和 ComfyUI 之间的接口 | 脚本只用带 `/api` 前缀的地址，两个版本都认。0.50 起不带前缀的写法会在控制台刷 `[DEPRECATION WARNING]`——那是别的工具或自己写的脚本，本 skill 的脚本没有这种写法 | 不用改 |
 | 附带工作流用到的节点 | 19 个工作流一共用到 46 种节点。其中 40 种是核心节点：34 种的输入定义一字不差；另外 6 种（`CLIPLoader`、`VAELoader`、`CreateVideo`、`SaveVideo`、`SaveImageAdvanced`、`FluxKontextMultiReferenceLatentMethod`）只是多了选项或可选输入，工作流里填的值都还在。没有哪个输入被改名或删掉。剩下 6 种来自节点包（KJNodes 的两个 Sage 节点、ResCascade、LBH），要看节点包自己 | 预检按理能过；节点包在 0.50 上能不能加载没有验证 |
+| 片段存盘的质量 | 不设置时：0.37.2 按 H.264 CRF 23 存，0.39.0 起改成 18（0.50.0 的源码：没给质量时 H.264 取 18）。`--crf` 写的那几个输入（`format` → `codec` → `encoding` → `crf`）在 0.50.0 里名字和取值范围都没变，只是界面上的默认值从 23 变成 18、多了一个 ProRes 选项 | 新版本上不加 `--crf` 存出来的草稿比旧版本的好一些；要进成片的片段照旧加 `--crf 16`（成片阶段用的就是 16）。旧版本上已经存好的片段不会因为升级而变——要补 CRF 的还是照 `quality-pipeline.md` §2 重跑二采 |
 | 节点底下的模型代码 | 改动大：H3 的模型、视频 VAE、文本编码器、采样和显存管理都动过（`comfy/ldm/minimax/model.py` 784 → 918 行、`vae.py` 805 → 1057 行，`model_management.py` 有三百多行不同、`model_patcher.py` 一百多行） | **同一个 seed 在两个版本上不保证出同一个画面**；耗时和显存占用也可能和记下的不一样 |
 
 **什么时候升**：两集之间。一集做到一半不要升——已经采纳的草稿是旧版本采的：
@@ -183,6 +184,7 @@
    ```
    这五行是附带工作流用到的全部种类；还有别的模型要共用（`checkpoints`、`upscale_models` 等），照示例文件的写法再加一行。示例文件里的 `custom_nodes:` 一行不要抄——节点包的依赖是装在各自那份 Python 里的，两份不能共用。启动日志里出现 `Adding extra search path loras D:\…` 这样的行，就是读到了；`fetch_models.py --comfyui <原来那份的 ComfyUI 目录>` 照旧指向放模型的那一份。
 3. **节点包在新的那份里重新装**：KJNodes、ResCascade、LBH（§0b 的装法）。SageAttention 的 wheel 要按**新的那份**的 PyTorch 重新挑（§0b 那三步）：两个版本的默认 NVIDIA 便携包都是 Python 3.13 + CUDA 13.0 的构建，但 PyTorch 是打包当时的版本，两份不一定相同——以 `python_embeded\python.exe -c "import torch; print(torch.__version__)"` 的输出为准。
+   这三个包在 0.50.0 上能不能用，2026-12-25 按源码核对过（没有运行）：拿三个包当天最新的代码（KJNodes 1.5.6、ResCascade 0.1.1、LBH 2026-11-10 的提交），把它们引用的 ComfyUI 函数和类逐个到两份源码里找——ResCascade 23 个、LBH 61 个，在 0.50.0 里都在，参数也没变；精修节点认的条件字段（首尾帧 `minimax_keyframes`、参考 `minimax_refs`）名字和结构没变。两个 Sage 节点里，`PathchSageAttentionKJ` 走的是 ComfyUI 留给节点包的注意力替换口，两个版本都认；`MiniMaxH3MemoryEfficientSageAttentionPatch` 是把 H3 每一层自注意力的计算整个换掉，它依赖的那个类在 0.50.0 里属性和调用方式没变。**这只说明加载和调用时不该报错，不说明速度和画面和旧版本一样**——所以下面验收的第 11 项和第 7 项不能省。
 4. **一次只开一份**：一块 4090 放不下两套模型。先关旧的再开新的；端口都是 8188，脚本和项目文件夹不用动。原来那份的启动参数（`run_nvidia_gpu.bat` 里加过的）记得照样加到新的那份（§5b）。
 5. **验收**（都在新的那份上，照 `assets/first-run-checklist.md` 的编号）：
    - 第 1 项 `check_setup.py`：开头 `ComfyUI <版本>, Python …, PyTorch …` 一行是新的版本号；`h3_ref2va.api.json` 是 `READY`；「to look at」下面没有带 `!` 的行。节点包没装好在这里就会看出来。
