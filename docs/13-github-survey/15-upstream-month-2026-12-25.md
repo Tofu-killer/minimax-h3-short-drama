@@ -94,6 +94,48 @@
 | `--set` 能写选项带出来的输入（`92.format.codec.encoding.crf`）；连着服务器时预检按节点定义检查这类输入：选项值写错、带出来的必填项没给、写了没人读的名字 | 这类输入写错时 ComfyUI 不报错：值写错 → 整个子选项悄悄退回 `auto`；名字没人读 → 直接丢掉 | **执行了源码**：把 0.37.2 的 `comfy_api/latest/_io.py` 单独加载，对 `SaveVideo` 的定义跑了它自己的展开函数（`get_finalized_class_inputs` / `build_nested_inputs`），六种写法各看了服务器会读哪些输入、节点最后拿到什么；0.50.0 的同一段代码结果相同（只多一个 `mov` 容器）。自检里替身服务器报的 `SaveVideo` 定义和这段代码产出的逐项相同 |
 | `comfy_submit.py --crf N`：把保存节点设成 H.264 重编码、质量 N（默认不设 = 原来的行为） | 0.37.2 默认按 CRF 23 存片段 | 上一行的展开结果：节点拿到 `{'codec': 'h264', 'encoding': {'encoding': 're-encode', 'crf': 16}}`；另用本机的 PyAV 照 0.37.2 的写法编码同一组帧：不传质量参数与 CRF 23 的文件一样大，`"16.0"` 这种写法编码器接受、文件明显变大。**真实的 ComfyUI 上没有写出过文件**，所以默认不开，首次上机清单加了第 2a 项让用户先用无模型的连通测试试一次 |
 
+## 当天补查：独立测试带出来的七个问题
+
+第 17 轮独立测试（`skills/minimax-h3-comfyui-short-drama/evals/results/iteration-17-mid-production-questions.md`）问了七件用户做到一半会问的事，其中几件 skill 里答不上来。下面是为了把它们答准，当天又去一手来源查到的东西。
+
+### 0.37.2 升到 0.50.0，附带的工作流会不会坏（源码核对）
+
+做法：两棵完整的源码树（tag `v0.37.2`、`v0.50.0`），把声明每个节点的那个类从源码里切出来，分「输入输出声明」和「整个类」两层按文本比。附带的 19 个工作流一共用到 46 种节点，6 种来自节点包（`H3HiresFix`、`H3LatentUpscaleLBH`、`MMH3SplitUpscale`、`MMH3TemporalSplitParamsV10`、`MiniMaxH3MemoryEfficientSageAttentionPatch`、`PathchSageAttentionKJ`），40 种是核心节点。
+
+| 层 | 结果 |
+|----|------|
+| 40 种核心节点的输入声明 | 34 种一字不差。6 种只增不减：`CLIPLoader`（`type` 的选项变多）、`VAELoader`（多了 `taeqi2_1`）、`CreateVideo`（多了可选的 `chroma_subsampling` 等）、`SaveVideo`（多了 `prores` 编码和 `mov` 容器）、`SaveImageAdvanced`（多了可选的 `channels`；EXR 的位深多了 16 位浮点并成为默认；多了 `linear ACEScg`）、`FluxKontextMultiReferenceLatentMethod`（多两个选项）。工作流里填的值（`minimax` / `lumina2` / `qwen_image`、`format auto`、`codec auto`、`png` / `8-bit` / `sRGB`、`index_timestep_zero`、fps 24）在 0.50.0 里都还是合法值 |
+| 整个类的文本 | 40 种里 8 种不同（上面 6 种，加 `ConditioningZeroOut`、`EmptyAceStep1.5LatentAudio`）；H3 的几个节点类、采样器节点、`UNETLoader`、`LoraLoaderModelOnly` 一字不差 |
+| 节点底下的代码 | 改动大：`comfy/ldm/minimax/model.py` 784 → 918 行（404 行不同）、`vae.py` 805 → 1057 行（410 行）、`text_encoders/minimax.py` 91 行不同、`comfy_extras/nodes_minimax_h3.py` 631 → 837 行、`samplers.py` 36、`k_diffusion/sampling.py` 46、`model_patcher.py` 175、`model_management.py` 335、`sd.py` 292、`ops.py` 528；`audio_vae.py`、`sample.py`、`nodes_custom_sampler.py` 没变 |
+
+所以结论分两半：**接口上**附带的工作流在 0.50.0 上按理能通过校验（没有在真实的 0.50 上跑过）；**结果上**同一个 seed 跨版本不保证出同一个画面。留下的 latent 仍然是有效的数据。脚本现在在片段记录的版本和服务器版本不同时多打一句 Note。
+
+### Windows 便携包（源码核对）
+
+- `.github/workflows/release-stable-all.yml`：两个版本的默认 NVIDIA 包都是 `cu130`、Python 3.13.14；PyTorch 没有钉版本，是打包当时那个索引里最新的——所以两份便携包里的 PyTorch 不一定相同，SageAttention 的 wheel 要按各自的重新挑。
+- `.ci/windows_nvidia_base_files/run_nvidia_gpu.bat`（两版相同）：第一行 `.\python_embeded\python.exe -s ComfyUI\main.py --windows-standalone-build`，后面是一行 `echo` 和 `pause`——启动参数接在第一行末尾。
+- `extra_model_paths.yaml`：`main.py` 读的是和它同一个文件夹里的这个文件；示例文件两版相同；`comfyui:` 一节用 `base_path` 加各类模型的子目录；读到时日志打印 `Adding extra search path <类别> <路径>`。示例里有 `custom_nodes:` 一行，两份安装共用模型时不应该照抄。
+- `comfy/cli_args.py`（0.37.2）：`--vram-headroom` 的说明是「DynamicVRAM 在默认之上额外保持空闲的显存（GB），连别的程序占的也算」；`--reserve-vram`、`--disable-dynamic-vram`、`--fast-disk` / `--disable-fast-disk` 都在。启动日志里 `DynamicVRAM support detected and enabled` 表示这条加载路径开着。
+
+### 照视频换人（模型卡、作者的仓库）
+
+- `akatz-ai/MiniMax-H3-Character-Swap-LoRA`（HF，2026-12-17 更新）：许可是 MiniMax H3 社区许可（`license: other`，仓库里带 `LICENSE` 和 `NOTICE`）；`versions.json` 推荐 V1.5（`h3_character_swap_v1.5.safetensors`，155,110,792 字节，sha256 `8f2c3c3e…`），V1 是 `h3_character_swap_pro4500_1000.safetensors`。模型卡的用法：参考视频作 `<Video 1>`、人像作 `<Picture 1>`，「描述要换的人和参考身份」，从一个 24 fps 的短的连续镜头开始；例句 `Replace the selected person in <Video 1> with the character in <Picture 1>. Keep the reference character's face, hair and clothing. Follow the source performance's pose, gaze, expression and movement. Preserve the scene and the other people.`；作者测过的配方是 Ref2VA int8 + 本 LoRA 1.0 + `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16` 1.0、8 步、CFG 1、`er_sde` / `normal`。局限的原话：身份、源时序、表情、遮挡和切镜仍会漂；工具导出时保留源视频的原声，「这是应用的功能，不能说明 LoRA 能准确重现声音或口型是准的」。
+- 仓库里的示例工作流 `examples/H3-Character-Swap-Relay-V2.api.json`：45 个节点。核心节点有 `SAM3_Detect` / `SAM3_VideoTrack` / `SAM3_TrackToMask`、`StartLoop` / `EndLoop`、`MiniMaxH3ReferenceToVideo`、`MiniMaxH3AddGuide`、`MiniMaxH3SigmaShift`（12 / 3）、`ModelAttentionBackend`、`SelectCLIPDevice` 等，0.37.2 的源码里都有；另有 12 种 `H3Relay*` 节点来自作者的节点包。提示词写的是 `Replace the selected person with the reference character. Preserve source performance, scene and audio timing.`，`ref_image_size` 是 `match`。
+- `akatz-ai/h3-relay` 2.0.4（提交 `8ff1f13`，2026-12-19）：`pyproject.toml` 写 `requires-comfyui >=0.37.0`，平台分类只有 Linux，依赖只有 `av>=17`。README 写明验证环境是 ComfyUI 提交 `79be670e`（2026-09-25，在 0.37.2 和 0.38.0 两个发布之间）、前端 1.53.6、Linux、RTX 4090；24 GB 上「全部常驻显存放不下」，要用包里的两个节点（Text Stage Memory、Sampling Workspace）按正常卸载才跑得完。换人工作流另要 SAM 3.1（`Comfy-Org/sam3.1` → `checkpoints/sam3.1_multiplex_fp16.safetensors`）。Windows：验证记录里只有在 Wine 下试安装和源视频预处理的一段，没有在 Windows 上跑模型。
+- 官方模板 `video_minimax_h3_character_swap`（上面「ComfyUI 核心」一节已记）用到 `MiniMaxH3ContextWindows` 和 `MiniMaxH3LatentUpscaleWithModel`，0.37.2 打不开。
+- 替代路线 `Comfy-Org/Wan-Animate-2`（HF，Apache-2.0，2026-09-23 更新）：官方模板 `video_wan_animate2`（GitHub `Comfy-Org/workflow_templates` 主分支）加载五个文件——`diffusion_models/wan_animate_2_int8_convrot.safetensors`（16,653,175,528 字节，sha256 `0580ecdd…`）、`loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors`（738,005,744，`85c4a61c…`）、`text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors`（6,735,906,897，`c3355d30…`）、`clip_vision/clip_vision_h.safetensors`（1,264,219,396，`64a7ef76…`）、`vae/Wan2_1_VAE_bf16.safetensors`（253,806,278，`1ab9a32c…`）。模板有 34 种节点，除了前端自己的 `MarkdownNote`，其余 33 种在 0.37.2 的源码里都找得到（只查了类在不在，没有比输入）。
+- 竖屏源配 16:9 画布：模型卡、作者的说明、官方模板都没有提；官方模板和作者的工具都是画布照源视频设。
+
+### 顺手验证的几条命令
+
+- 手机视频截段并转 24 fps：`-frames:v 124 -shortest` 出来正好 124 帧、音频同长；`-t 5.167` 出来是 125 帧。
+- 竖屏裁成 1344×768：`crop=iw:trunc(iw*768/1344/2)*2:0:<y>,scale=1344:768`，1080×1920 的画面留下 616 像素高。
+- `export_capcut_draft.py --name <另一个名字>` 导出第二份草稿，第一份逐字节不变；`edit/<集>.exports.json` 每种出口只记最后一次。
+
+### 这一轮脚本里又改了什么
+
+见 `evals/results/iteration-17-mid-production-questions.md`。和上游有关的两条：预览认得「FL2V 的 Turbo 挂在 Ref2VA 上」是换人 LoRA 作者的配对，不再建议把 shift 改成 6 / 3；片段记录的 ComfyUI 版本和服务器不同时预览会说明。
+
 ## 等测试环境的事项
 
 下面四件都要一台真实的 ComfyUI 0.37.2 才能做完；在那之前 skill 的默认行为没有变（新加的选项不写就不生效）。
