@@ -42,6 +42,16 @@ says so and names the two ways on: see both sides (contact_sheet.py --edl) and c
 even them out (mix_episode.py --match-scenes). An entry with "match": false set by hand is left out of that comparison
 (the light changes there on purpose) and keeps the mark when the entry is built again.
 
+Hand-offs. A segment whose storyboard `first_frame` is a picture taken out of the clip before it
+(extract_tail_frame.py) opens on that picture, so the film has to leave the earlier clip AT the frame the picture
+shows: every frame shown after it is followed by a step back. The script finds that frame by comparing the picture
+file with the last two seconds of the earlier clip (h3lib/handoff.py; needs ffmpeg, skipped without it) and says
+how many frames run past it ("hand-off:" lines). --cut-at-handoff ends the earlier segment there ("out_frame" =
+that frame + 1, recorded as "handoff" in the entry) - unless one of its lines is not timed yet or ends after that
+frame, which it says instead of cutting. Give the option on every rebuild that should keep the cut: the rule alone
+would run the clip to its end again. A picture that no frame of that stretch shows (a painted first frame, a
+frame of another clip) is no hand-off and is passed over in silence.
+
 Needs ffprobe on PATH. Standard library only.
 """
 from __future__ import annotations
@@ -56,6 +66,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True      # keep the skill folder free of __pycache__
 sys.path.insert(0, str(Path(__file__).parent / "h3lib"))
 import edl as edl_lib  # noqa: E402
+import handoff  # noqa: E402
 import look  # noqa: E402
 import takes as take_records  # noqa: E402
 import titles as title_lib  # noqa: E402
@@ -197,18 +208,112 @@ def keep_hand_edits(new: dict, before: dict | None, picked: bool, rule) -> list[
         return ", ".join(([f"frames [{values['in_frame']}, {values['out_frame']})"] if frames else [])
                          + ([f"L-cut {values['l_cut']} s"] if l_differs else []))
 
+    made_for = before.get("handoff") if isinstance(before.get("handoff"), dict) else None
     if picked and same_length:
         new.update({k: v for k, v in was.items() if v is not None})
+        if made_for:
+            new["handoff"] = made_for
         said.append(f"the cut of the earlier entry stays ({told(frames_differ, was)}; the rule gives {told(frames_differ, now)}): "
                     f"the new clip has the same {new.get('frames_total')} frames, so --pick replaced the clip and left the edit. "
                     f"--overwrite applies the rule again")
         return said
+    if made_for and not l_differs and was["in_frame"] == now["in_frame"] and was["out_frame"] == int(made_for.get("frame", -2)) + 1:
+        return said        # that end was the hand-off frame (--cut-at-handoff), not a hand: the hand-off lines deal with it
     by_hand = (was["in_frame"], was["out_frame"]) != rule(int(before.get("frames_total") or 0))   # not what the rule writes
     if by_hand or l_differs:
         why = "this clip has another length" if not same_length else "--overwrite applies the rule again"
         said.append(f"the earlier entry had {told(by_hand, was)} on a clip of {before.get('frames_total')} frames, which is not what "
                     f"the rule gives - set by hand? This entry is built by the rule ({told(by_hand, now)}, "
                     f"{new.get('frames_total')} frames; {why}): set it again if the earlier value was meant")
+    return said
+
+
+def line_ends(entry: dict, earlier: dict | None) -> list[tuple[str, int | None]]:
+    """[(text, the clip frame the line ends on, or None when nobody timed it)] for the lines of an entry. An entry built
+    again in this run has lost the times retime_subtitles.py wrote; the earlier entry still has them, and they hold
+    as long as it shows the same clip from the same in point."""
+    fps = float(entry.get("src_fps") or 0) or 24.0
+    first = int(entry.get("in_frame") or 0)
+    same = bool(earlier) and earlier.get("clip_sha") and earlier.get("clip_sha") == entry.get("clip_sha") \
+        and earlier.get("in_frame") == entry.get("in_frame")
+    known = {(ln.get("speaker"), ln.get("text")): ln.get("end") for ln in (earlier.get("lines") or [])} if same else {}
+    out = []
+    for ln in entry.get("lines") or []:
+        end = ln.get("end")
+        if end is None:
+            end = known.get((ln.get("speaker"), ln.get("text")))
+        out.append((str(ln.get("text") or ""), None if end is None else first + int(round(float(end) * fps))))
+    return out
+
+
+def handoffs(segments: list, ep: dict, ep_path: Path, out_path: Path, before: dict, a) -> list[str]:
+    """The joins where the later segment starts from a picture taken out of the earlier one's clip: what to say about
+    each, after cutting the earlier segment at that frame when --cut-at-handoff asks for it (see the module text)."""
+    board = {str(s.get("id")): s for s in ep.get("segments", [])}
+    said = []
+    for one, two in zip(segments, segments[1:]):
+        if title_lib.is_card(one) or title_lib.is_card(two):
+            continue                                         # a card stands between them: there is no join
+        first = (board.get(str(two.get("id"))) or {}).get("first_frame")
+        total, fps = int(one.get("frames_total") or 0), float(one.get("src_fps") or 0)
+        if not first or not isinstance(first, str) or not total or not fps or one.get("out_frame") is None:
+            continue
+        picture = handoff.resolve_picture(first, ep_path)
+        if picture is None:
+            continue
+        seg = board.get(str(one.get("id"))) or {}
+        hold = a.freeze_tail_all or bool(seg.get("shots") and seg["shots"][-1].get("end_hold"))
+        usable = total - (int(round(a.freeze_tail * fps)) if hold else 0)    # where the rule ends this clip
+        try:
+            found = handoff.find_in_clip(picture, edl_lib.resolve(out_path, one["video"]), fps, usable)
+        except OSError:                                      # no ffmpeg on PATH
+            return said
+        was = one.get("handoff") if isinstance(one.get("handoff"), dict) else None
+        if not found:
+            if was:                                          # cut for a picture that is no longer the one the next segment starts from
+                said.append(f"{one['id']} > {two['id']}: {one['id']} was ended at frame {was.get('frame')} for the picture {was.get('picture')}, "
+                            f"and no frame of its last two seconds shows {first} as it is now - the end stays where it is "
+                            f"(\"out_frame\": {one['out_frame']}); --overwrite applies the rule again")
+            continue
+        frame, out_now = int(found["frame"]), int(one["out_frame"])
+        pair = f"{one['id']} > {two['id']}"
+        if out_now == frame + 1:
+            continue                                         # it ends on the picture already
+        if out_now < frame + 1:
+            if was and int(was.get("frame", -1)) != frame:   # ended for an earlier picture; the picture was taken again
+                if a.cut_at_handoff:
+                    one["out_frame"], one["handoff"] = frame + 1, {"picture": first, "frame": frame, "for": two["id"]}
+                    said.append(f"{pair}: {first} is frame {frame} of {one['id']}'s clip now (it was frame {was.get('frame')} when "
+                                f"the segment was last ended there) - {one['id']} ends at frame {frame} now")
+                else:
+                    said.append(f"{pair}: {one['id']} ends at frame {out_now - 1}, where an earlier {first} was taken from; the "
+                                f"picture is frame {frame} of the clip now. --cut-at-handoff moves the end there")
+            continue                                         # left before the picture by hand: the user's cut
+        after = out_now - 1 - frame
+        if after < 2 or found["at_cut"] < handoff.STEP:
+            continue                                         # a frame or a step too small to see
+        where = (f"{first} is frame {frame} of {one['id']}'s clip, and {one['id']} runs on to frame {out_now - 1}: the film shows "
+                 f"{after} more frame(s) and then steps back to that picture")
+        if not a.cut_at_handoff:
+            said.append(f"{pair}: {where}. Leave {one['id']} at the picture - this command again with --cut-at-handoff "
+                        f"(or \"out_frame\": {frame + 1} in its entry, which the next rebuild does not keep)")
+            continue
+        ends = line_ends(one, before.get(str(one.get("id"))))
+        untimed = [text for text, end in ends if end is None]
+        late = [(text, end) for text, end in ends if end is not None and end > frame + 1]
+        if untimed:
+            said.append(f"{pair}: NOT cut - {where}, but the line \"{untimed[0][:16]}\" of {one['id']} is not timed yet and may be "
+                        f"spoken in those frames. Time the lines (retime_subtitles.py {out_path} ...), then run this again")
+            continue
+        if late:
+            text, end = late[0]
+            said.append(f"{pair}: NOT cut - {where}, but the line \"{text[:16]}\" of {one['id']} ends at frame {end}, after the "
+                        f"picture: ending the segment there takes the end of the line. Take the picture after the line "
+                        f"(extract_tail_frame.py) and make {two['id']} from it, or keep the step")
+            continue
+        one["out_frame"], one["handoff"] = frame + 1, {"picture": first, "frame": frame, "for": two["id"]}
+        said.append(f"{pair}: {one['id']} ends at frame {frame}, the frame {first} was taken from - [{one.get('in_frame')}, {frame + 1}), "
+                    f"{after} frame(s) less than before. The film is that much shorter: time the subtitles and mix again")
     return said
 
 
@@ -240,6 +345,9 @@ def main():
     ap.add_argument("--pick", action="append", default=[], metavar="SEG=CLIP",
                     help="use this clip for this segment instead of looking in --selects (repeatable), e.g. --pick s03=takes/ep01/s03/s03_103/out.mp4")
     ap.add_argument("--overwrite", action="store_true", help="rebuild entries even if --out already has them")
+    ap.add_argument("--cut-at-handoff", action="store_true",
+                    help="where a segment starts from a picture taken out of the clip before it (its first_frame), end that "
+                         "earlier segment at the frame the picture shows - not when one of its lines is untimed or ends later")
     ap.add_argument("--free-cut-from", metavar="EDIT_LIST",
                     help="start a cut of your own (a trailer, a recap) from this edit list: --out gets its entries, a name of its "
                          "own and the mark \"free_cut\": true. Which entries stay, in which order and from which frame to which "
@@ -529,6 +637,11 @@ def main():
             segments.insert(ids.index(after) + 1, card)
     for line in title_lib.card_notes({"segments": segments, "titles": prev.get("titles")}, out_path):
         print(f"  WARN {line}")
+    handed = handoffs(segments, ep, ep_path, out_path, before, a)
+    if handed:
+        print("hand-off: a segment that starts from a picture taken out of the clip before it -")
+        for line in handed:
+            print(f"  {line}")
 
     name = prev.get("name") or (own_name if second else ep_path.stem)
     if second and name == ep_path.stem:

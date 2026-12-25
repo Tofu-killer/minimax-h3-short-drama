@@ -1904,6 +1904,195 @@ def case_cover(root: Path) -> list[str]:
     return notes
 
 
+def case_handoff(root: Path) -> list[str]:
+    """A segment that goes on from a frame of the one before it: extract_tail_frame.py takes the sharpest of the last
+    frames when asked and always a frame the clip has; make_edl.py finds the frame the picture was taken from, says how
+    far the earlier clip runs past it, and ends it there with --cut-at-handoff unless a line would be cut."""
+    py, notes = sys.executable, []
+    tail = [py, str(HERE / "extract_tail_frame.py")]
+    build = [py, str(HERE / "make_edl.py"), "episodes/ep01.json", "--selects", "sel", "--out", "edit/ep01.edl.json"]
+    ep_path, edl_path, pic = root / "episodes/ep01.json", root / "edit/ep01.edl.json", "bible/handover/s01_last.png"
+    for folder in ("sel", "other", "h"):
+        (root / folder).mkdir(exist_ok=True)
+    src = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i"]
+    enc = ["-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-c:a", "aac"]
+
+    def sound(seconds: float) -> list[str]:
+        return ["-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=48000:duration={seconds}"]
+
+    moving = "testsrc2=s=1344x768:r=24:d="
+    made = [run(src + [moving + "4"] + sound(4) + enc + ["-shortest", "sel/s01_move.mp4"], root),
+            # the last six frames smeared, all but frame 44
+            run(src + [moving + "2"] + sound(2) + ["-vf", "boxblur=6:1:enable='between(n,42,43)+between(n,45,47)'"] + enc
+                + ["-shortest", "other/blur.mp4"], root),
+            # two seconds of picture under three seconds of sound, as an mp4 (which states its frame count) and as an mkv
+            run(src + [moving + "2"] + sound(3) + enc + ["other/long_sound.mp4"], root),
+            run(src + [moving + "2"] + sound(3) + enc + ["other/long_sound.mkv"], root),
+            # moves for two seconds, then stands still for one
+            run(src + [moving + "2"] + sound(3) + ["-vf", "tpad=stop_mode=clone:stop_duration=1"] + enc + ["-shortest", "other/still.mp4"], root)]
+    edl0 = json.loads(edl_path.read_text(encoding="utf-8"))
+    shutil.copyfile(root / edl0["segments"][1]["video"], root / "sel/s02.mp4")
+    if any(m.returncode != 0 for m in made):
+        return [f"the clips for this case could not be made: {[m.stderr.strip()[-120:] for m in made if m.returncode != 0]}"]
+
+    def entry(sid: str = "s01") -> dict:
+        return next(e for e in json.loads(edl_path.read_text(encoding="utf-8"))["segments"] if e["id"] == sid)
+
+    def board(change) -> None:
+        ep = json.loads(ep_path.read_text(encoding="utf-8"))
+        change(ep)
+        ep_path.write_text(json.dumps(ep, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    # ---- the frame itself
+    plain = run(tail + ["sel/s01_move.mp4", "--out", pic], root)
+    if plain.returncode != 0 or "it is frame 92 of 96: 3 frame(s) of the clip come after it" not in plain.stdout \
+            or "--cut-at-handoff" not in plain.stdout:
+        notes.append(f"the frame 0.2 s before the end, and what follows from it: exit {plain.returncode}: {plain.stdout.strip()[-300:]}")
+    sharp = run(tail + ["other/blur.mp4", "--out", "h/sharp.png", "--sharpest"], root)
+    for n in (44, 45):                                       # the frames by their number, to compare the picture with
+        run(["ffmpeg", "-v", "error", "-y", "-i", "other/blur.mp4", "-vf", f"select='eq(n,{n})'", "-frames:v", "1", f"h/truth{n}.png"], root)
+    same, other = (picture_gap("h/sharp.png", f"h/truth{n}.png", None, "iw:ih:0:0", root) for n in (44, 45))
+    if sharp.returncode != 0 or "(the sharpest of the last 6)" not in sharp.stdout or "it is frame 44 of 48" not in sharp.stdout \
+            or not 0 <= same <= 6 or other < 40:
+        notes.append(f"--sharpest on a clip whose last frames are smeared, all but frame 44: exit {sharp.returncode}, the picture "
+                     f"differs from frame 44 by {same} and from frame 45 by {other} (0-255): {sharp.stdout.strip()[-300:]}")
+    even = run(tail + ["sel/s01_move.mp4", "--out", "h/even.png", "--sharpest"], root)
+    if even.returncode != 0 or "it is frame 95 of 96" not in even.stdout:
+        notes.append(f"--sharpest where the last frames are all as sharp (the last one, nothing given up): {even.stdout.strip()[-260:]}")
+    held_back = run(tail + ["other/blur.mp4", "--out", "h/held.png", "--sharpest", "4", "--trim-freeze", "1.0", "--no-trimmed-clip"], root)
+    if "(the sharpest of the last 4)" not in held_back.stdout or "it is frame 23 of 48 (the last 1s are the freeze)" not in held_back.stdout:
+        notes.append(f"--sharpest with a declared freeze chooses among the last frames before the freeze: {held_back.stdout.strip()[-260:]}")
+    one = run(tail + ["sel/s01_move.mp4", "--out", "h/one.png", "--sharpest", "1"], root)
+    both = run(tail + ["sel/s01_move.mp4", "--out", "h/both.png", "--sharpest", "--after-cut", "1"], root)
+    if one.returncode == 0 or "2 to 240" not in one.stderr or both.returncode == 0 or "give one of the two" not in both.stderr \
+            or (root / "h/one.png").exists() or (root / "h/both.png").exists():
+        notes.append(f"--sharpest 1 and --sharpest with --after-cut are refused: exit {one.returncode} / {both.returncode}: "
+                     f"{one.stderr.strip()[-100:]} | {both.stderr.strip()[-100:]}")
+    # the end is the end of the picture: --back 0 gives the last frame, and a sound track that runs on for another second
+    # moves nothing - in an mp4, which states its frame count, and in an mkv, which states none
+    last = run(tail + ["sel/s01_move.mp4", "--out", "h/last.png", "--back", "0"], root)
+    longer = [run(tail + [f"other/long_sound.{kind}", "--out", f"h/longer_{kind}.png"], root) for kind in ("mp4", "mkv")]
+    run(["ffmpeg", "-v", "error", "-y", "-ss", f"{43.5 / 24:.4f}", "-i", "other/long_sound.mp4", "-frames:v", "1", "h/by_time.png"], root)
+    gap = picture_gap("h/longer_mp4.png", "h/by_time.png", None, "iw:ih:0:0", root)
+    if last.returncode != 0 or "it is frame 95 of 96" not in last.stdout or not (root / "h/last.png").is_file() \
+            or any(r.returncode != 0 or "it is frame 44 of 48: 3 frame(s)" not in r.stdout for r in longer) \
+            or not all((root / f"h/longer_{kind}.png").is_file() for kind in ("mp4", "mkv")) or not 0 <= gap <= 6:
+        notes.append(f"--back 0 gives the last frame; a clip whose sound is a second longer than its picture gives the frame "
+                     f"0.2 s before the end of the picture (frame 44 of 48, as mp4 and as mkv): exit {last.returncode} "
+                     f"({last.stdout.strip()[-60:]}) / "
+                     + " / ".join(f"exit {r.returncode} ({(r.stderr.strip() or r.stdout.strip())[:110]})" for r in longer)
+                     + f"; the mp4's picture differs from its frame 44 by {gap} (0-255)")
+    # a file without a picture: nothing is claimed, and a picture that was there before stays what it was
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=2", "-c:a", "aac", "other/only_sound.m4a"], root)
+    (root / "h/kept.png").write_bytes(b"the file that was there before")
+    lost = run(tail + ["other/only_sound.m4a", "--out", "h/kept.png"], root)
+    if lost.returncode != 2 or "no frame of picture could be read from it - nothing was written" not in lost.stderr \
+            or (root / "h/kept.png").read_bytes() != b"the file that was there before":
+        notes.append(f"a file that has no picture: exit {lost.returncode}: {(lost.stderr.strip() or lost.stdout.strip())[-260:]}")
+
+    # ---- the cut
+    quiet = run(build + ["--overwrite"], root)
+    if quiet.returncode != 0 or "hand-off" in quiet.stdout:
+        notes.append(f"no segment has a first_frame yet: exit {quiet.returncode}: {quiet.stdout.strip()[-200:]}")
+    board(lambda ep: ep["segments"][1].__setitem__("first_frame", pic))
+    said = run(build + ["--overwrite"], root)
+    if "s01 > s02: bible/handover/s01_last.png is frame 92 of s01's clip, and s01 runs on to frame 95: the film shows 3 more frame(s)" \
+            not in said.stdout or "--cut-at-handoff" not in said.stdout or entry()["out_frame"] != 96:
+        notes.append(f"the earlier clip runs three frames past the picture the next one starts from: {said.stdout.strip()[-400:]}")
+    cut = run(build + ["--cut-at-handoff"], root)
+    e = entry()
+    if "s01 ends at frame 92" not in cut.stdout or e["out_frame"] != 93 or (e.get("handoff") or {}).get("frame") != 92 \
+            or "185 frames" not in cut.stdout:
+        notes.append(f"--cut-at-handoff: out_frame {e.get('out_frame')}, record {e.get('handoff')}: {cut.stdout.strip()[-300:]}")
+    again = run(build, root)
+    by_rule = run(build + ["--overwrite"], root)
+    if "hand-off" in again.stdout or "s01 runs on to frame 95" not in by_rule.stdout or "set by hand" in by_rule.stdout \
+            or entry()["out_frame"] != 96:
+        notes.append(f"a kept entry stays cut in silence; built by the rule again it runs to its end, which is said (and not "
+                     f"called a hand edit): {again.stdout.strip()[-160:]} | {by_rule.stdout.strip()[-300:]}")
+
+    # a line of the earlier segment: not timed, ending after the picture, ending before it
+    board(lambda ep: ep["segments"][0]["shots"][0].__setitem__("dialogue", [{"speaker": ep["characters"][0]["id"], "text": "等一下"}]))
+
+    def timed(end: float | None) -> None:
+        edl = json.loads(edl_path.read_text(encoding="utf-8"))
+        for ln in edl["segments"][0]["lines"]:
+            ln.update({"start": max(0.0, end - 0.8), "end": end})
+        edl_path.write_text(json.dumps(edl, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    untimed = run(build + ["--overwrite", "--cut-at-handoff"], root)
+    if "NOT cut" not in untimed.stdout or "is not timed yet" not in untimed.stdout or entry()["out_frame"] != 96:
+        notes.append(f"a line that nobody timed may be spoken in those frames: {untimed.stdout.strip()[-300:]}")
+    timed(3.85)
+    late = run(build + ["--cut-at-handoff"], root)
+    late_rebuilt = run(build + ["--overwrite", "--cut-at-handoff"], root)
+    if any("NOT cut" not in r.stdout or 'the line "等一下" of s01 ends at frame 94, after the picture' not in r.stdout
+           for r in (late, late_rebuilt)) or entry()["out_frame"] != 96:
+        notes.append(f"a line that ends after the picture is not cut off (kept entry, and an entry built again, whose times are "
+                     f"the earlier entry's): {late.stdout.strip()[-260:]} | {late_rebuilt.stdout.strip()[-260:]}")
+    timed(1.5)
+    early = run(build + ["--overwrite", "--cut-at-handoff"], root)
+    if "s01 ends at frame 92" not in early.stdout or entry()["out_frame"] != 93:
+        notes.append(f"a line that ends before the picture is no obstacle (its time is the earlier entry's - the entry was built "
+                     f"again): {early.stdout.strip()[-300:]}")
+    board(lambda ep: ep["segments"][0]["shots"][0].pop("dialogue"))
+    run(build + ["--overwrite", "--cut-at-handoff"], root)
+
+    # the picture taken again: earlier, then later
+    run(tail + ["sel/s01_move.mp4", "--out", pic, "--back", "0.5"], root)
+    earlier = run(build, root)
+    moved = run(build + ["--cut-at-handoff"], root)
+    if "is frame 84 of s01's clip, and s01 runs on to frame 92: the film shows 8 more frame(s)" not in earlier.stdout \
+            or entry()["out_frame"] != 85:
+        notes.append(f"the picture taken again from an earlier frame: {earlier.stdout.strip()[-260:]} | out_frame {entry()['out_frame']}")
+    run(tail + ["sel/s01_move.mp4", "--out", pic], root)
+    later = run(build, root)
+    back = run(build + ["--cut-at-handoff"], root)
+    if "s01 ends at frame 84, where an earlier" not in later.stdout or "frame 92 of the clip now" not in later.stdout \
+            or "s01 ends at frame 92 now" not in back.stdout or entry()["out_frame"] != 93 or moved.returncode != 0:
+        notes.append(f"the picture taken again from a later frame than the one the segment was ended at: {later.stdout.strip()[-260:]} "
+                     f"| {back.stdout.strip()[-200:]} | out_frame {entry()['out_frame']}")
+    # a picture of another shape (a square crop of the frame) is found all the same
+    run(tail + ["sel/s01_move.mp4", "--out", pic, "--size", "768x768"], root)
+    square = run(build + ["--overwrite"], root)
+    if "is frame 92 of s01's clip" not in square.stdout:
+        notes.append(f"a hand-off picture cropped to another shape (--size 768x768): {square.stdout.strip()[-260:]}")
+    # the declared freeze: the clip ends a second early, and a picture from 1.5 s before that is still in reach
+    board(lambda ep: ep["segments"][0]["shots"][-1].__setitem__("end_hold", True))
+    held = run(tail + ["sel/s01_move.mp4", "--out", pic, "--trim-freeze", "1.0", "--back", "1.5", "--no-trimmed-clip"], root)
+    frozen = run(build + ["--overwrite"], root)
+    if "it is frame 36 of 96: 35 frame(s) of the clip come after it before the 1s freeze" not in held.stdout \
+            or "is frame 36 of s01's clip, and s01 runs on to frame 71: the film shows 35 more frame(s)" not in frozen.stdout:
+        notes.append(f"a segment with a declared freeze: {held.stdout.strip()[-200:]} | {frozen.stdout.strip()[-300:]}")
+    board(lambda ep: ep["segments"][0]["shots"][-1].pop("end_hold"))
+
+    # ---- what is no hand-off
+    # a tail that stands still: every frame is the picture, there is no step and nothing to cut
+    run(tail + ["other/still.mp4", "--out", pic], root)
+    still = run(build + ["--overwrite", "--pick", "s01=other/still.mp4", "--cut-at-handoff"], root)
+    if "hand-off" in still.stdout or entry()["out_frame"] != 72:
+        notes.append(f"a clip that stands still at its end: out_frame {entry()['out_frame']}: {still.stdout.strip()[-260:]}")
+    # the picture replaced by another one: said where a segment was ended for it, silence where none was
+    run(tail + ["sel/s01_move.mp4", "--out", pic], root)
+    run(build + ["--overwrite", "--pick", "s01=sel/s01_move.mp4", "--cut-at-handoff"], root)
+    run(src + ["smptebars=s=1344x768:d=1", "-frames:v", "1", pic], root)
+    gone = run(build + ["--cut-at-handoff"], root)
+    kept_end = entry()["out_frame"]
+    fresh = run(build + ["--overwrite", "--cut-at-handoff"], root)
+    if "s01 was ended at frame 92 for the picture" not in gone.stdout or "no frame of its last two seconds shows" not in gone.stdout \
+            or kept_end != 93 or "hand-off" in fresh.stdout or entry()["out_frame"] != 96:
+        notes.append(f"the first frame is another picture now: {gone.stdout.strip()[-260:]} | out_frame {kept_end}, then "
+                     f"{entry()['out_frame']}: {fresh.stdout.strip()[-160:]}")
+    # a card between the two segments: there is no join
+    run(tail + ["sel/s01_move.mp4", "--out", pic], root)
+    run([py, str(HERE / "add_titles.py"), "edit/ep01.edl.json", "--card-after", "s01", "三天后"], root)
+    carded = run(build + ["--cut-at-handoff"], root)
+    if carded.returncode != 0 or "hand-off" in carded.stdout or entry()["out_frame"] != 96:
+        notes.append(f"a card stands between the two segments: exit {carded.returncode}, out_frame {entry()['out_frame']}: "
+                     f"{carded.stdout.strip()[-260:]}")
+    return notes
+
+
 def case_broken_storyboard(root: Path) -> list[str]:
     """A storyboard with a slip a writing model makes - a field left out, a number written as text, an id that is in
     no list, no segments at all: the validator lists it in words and the other scripts stop with one line. None of
@@ -4055,7 +4244,11 @@ def main():
                       case_broken_storyboard),
                      ("next", "the next episode of a series (new_episode.py: what a series shares and nothing else, where the "
                               "story stood, a first segment that opens from it, assets that no longer read the same)",
-                      case_next_episode))
+                      case_next_episode),
+                     ("handoff", "a segment that goes on from a frame of the one before it (extract_tail_frame.py --sharpest "
+                                 "and a frame the clip has; make_edl.py says how far the earlier clip runs past that frame, and "
+                                 "--cut-at-handoff ends it there unless a line would be cut)",
+                      case_handoff))
             for folder, title, case in cases:
                 if trouble:
                     record(title.split(" (")[0], "FAIL", "the small episode it starts from was not made")
